@@ -55,11 +55,13 @@ seed('../src/server/lib/youtube.js', {
   resolvePublishedAt: async (args) => { pubCalls.push(args); return pubImpl ? pubImpl(args) : null; },
 });
 
-let app, lyricAiRepo, lyricVerify;
+let app, lyricAiRepo, lyricVerify, lyricManualRepo;
 before(() => {
   app = require('../src/server/routes/ai.js');
   lyricAiRepo = require('../src/server/repositories/lyricAi.js');
   lyricVerify = require('../src/server/services/lyric-verify.js');
+  // 真库 repo——song_lyric_manual 绑定行直供支路的种行/解绑面
+  lyricManualRepo = require('../src/server/repositories/lyricManual.js');
 });
 after(() => { rmSync(process.env.DATA_DIR, { recursive: true, force: true }); });
 
@@ -970,5 +972,165 @@ test('ai：lyric-verify yt_ trackId+网易词源→惰性反解携 c1；extId/�
     if (prevTp === undefined) delete process.env.TRUST_PROXY;
     else process.env.TRUST_PROXY = prevTp;
     origImpl = null; pubImpl = null; extHit = null; detailSongs = []; lyricVerify._clearDeclaredMemo();
+  }
+});
+
+// ── 手绑行直供（song_lyric_manual.ext_id 反查先行于 fetchByExtId）──
+// kugou_ 死链病灶：accesskey 不落库、出 resultCache 6h 窗 fetchByExtId 恒
+// null → 翻译/核验双腿 404「该歌曲无歌词」。绑定行即已落词文（点名绑定时
+// token 一次取词整存）——行内词文是用户绑定的原文，EXT 支直供短路；
+// 无行/空词行照旧落 fetchByExtId 兜底（级联产的外源词本无绑定行）。
+// 种行用真库 upsertManual/deleteManual——绕过路由层 SONG_ID_RES 键域
+// 白名单（'song_*' 键本域在 songmeta，此处只借持久层产绑定行形态）。
+// 独立 XFF IP 隔离限流桶（'local' 桶已被前置用例占近满）
+test('ai：kugou_ 手绑行直供——translate 复活零 fetchByExtId，译文落 extId 键', async () => {
+  aiOn = true;
+  lyricManualRepo.upsertManual('song_kgb1', {
+    extId: 'kugou_bindt01', source: 'kugou',
+    lrc: '[00:01.00]hello world\n[00:02.00]goodbye sky', plain: '', synced: true,
+  });
+  aiAnswer = { t: { '0': '你好世界', '1': '再会天空' } };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const nExt = extCalls.length;
+    const r = await json(await postTranslateIp('10.9.5.1', 'kugou_bindt01'));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.source, 'ai');
+    assert.match(r.body.tlyric, /\[00:01\.00\]你好世界/);
+    // 绑定行短路钉死：fetchByExtId 零调用；送 AI 的是绑定词文
+    assert.equal(extCalls.length, nExt);
+    assert.match(aiCalls.at(-1).user, /hello world/);
+    // 译文按词源 id 落缓存键——重放不再取词/问模型
+    assert.ok(lyricAiRepo.getCachedTranslation('kugou_bindt01', 'test-model'));
+  } finally {
+    lyricManualRepo.deleteManual('song_kgb1');
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：kugou_ 手绑行直供——verify 同活走通 AI 判定链（非 404/no-lyric 早退）', async () => {
+  aiOn = true;
+  lyricManualRepo.upsertManual('song_kgv1', {
+    extId: 'kugou_bindv01', source: 'kugou',
+    lrc: '[00:01.00]verify bound line\n[00:02.00]second bound', plain: '', synced: true,
+  });
+  aiAnswer = { ok: true };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const nExt = extCalls.length;
+    const nAi = aiCalls.length;
+    const r = await json(await postVerifyIp('10.9.5.2', {
+      id: 'kugou_bindv01', sourceTitle: 'Bound Song', sourceAuthor: 'a',
+    }));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.ok, true);
+    assert.equal(r.body.reason, undefined);   // 走通到 AI 判定而非 no-lyric 放行
+    assert.ok(aiCalls.length > nAi, '判定链应真问过模型');
+    assert.match(aiCalls.at(-1).user, /verify bound line/);
+    assert.equal(extCalls.length, nExt);      // 绑定行短路——零反查
+  } finally {
+    lyricManualRepo.deleteManual('song_kgv1');
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：解绑回死——同 id 落 fetchByExtId 兜底 404，kugou_ 不落 skip 哨兵', async () => {
+  aiOn = true;
+  lyricManualRepo.upsertManual('song_kgd1', {
+    extId: 'kugou_dead01', source: 'kugou',
+    lrc: '[00:01.00]was bound', plain: '', synced: true,
+  });
+  // 绑定→解绑迁移钉在 repo 读口：反查先行条件消失
+  assert.ok(lyricManualRepo.getByExtId('kugou_dead01'));
+  lyricManualRepo.deleteManual('song_kgd1');
+  assert.equal(lyricManualRepo.getByExtId('kugou_dead01'), null);
+  extHit = null;   // 出缓存即无取词通道的形态（与上方 :700 哨兵钉同景）
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const rt = await postTranslateIp('10.9.5.3', 'kugou_dead01');
+    assert.equal(rt.status, 404);
+    assert.ok(extCalls.includes('kugou_dead01'), '无绑定行应落回 fetchByExtId 兜底');
+    // 不写哨兵——kugou_ null 是「无取词通道」非「确证无词」（同 :700 口径）
+    assert.equal(lyricAiRepo.getCachedTranslation('kugou_dead01', 'test-model'), undefined);
+    // 无哨兵可吃——重放又走反查而非缓存早退
+    const n = extCalls.length;
+    const rt2 = await postTranslateIp('10.9.5.4', 'kugou_dead01');
+    assert.equal(rt2.status, 404);
+    assert.equal(extCalls.length, n + 1);
+  } finally {
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：lrclib_ 手绑行同样短路——「译的是用户绑的那份」语义通用', async () => {
+  aiOn = true;
+  lyricManualRepo.upsertManual('song_lrb1', {
+    extId: 'lrclib_bind01', source: 'lrclib',
+    lrc: '[00:01.00]bound foreign\n[00:02.00]bound second', plain: '', synced: true,
+  });
+  // 反查桩给另一份词——若短路失效会译到 stub 词而非绑定词，prompt 面即红
+  extHit = {
+    lrc: '[00:01.00]WRONG upstream\n[00:02.00]wrong second',
+    source: 'lrclib', extId: 'lrclib_bind01', synced: true,
+  };
+  aiAnswer = { t: { '0': '绑定一', '1': '绑定二' } };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const nExt = extCalls.length;
+    const r = await json(await postTranslateIp('10.9.5.5', 'lrclib_bind01'));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.source, 'ai');
+    assert.equal(extCalls.length, nExt);        // 非 kugou_ 源有行也先吃——省一跳上游
+    assert.match(aiCalls.at(-1).user, /bound foreign/);
+    assert.ok(!aiCalls.at(-1).user.includes('WRONG'), '模型应吃绑定词而非反查词');
+  } finally {
+    lyricManualRepo.deleteManual('song_lrb1');
+    extHit = null;
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：空词/空白词绑定行不挡兜底——getByExtId 滤行+路由 trim 双闸仍落反查', async () => {
+  aiOn = true;
+  // lrc=''+plain=''：被 getByExtId 的 WHERE (lrc!='' OR plain!='') 滤掉
+  lyricManualRepo.upsertManual('song_eb1', {
+    extId: 'ytm_ebind01', source: 'ytm', lrc: '', plain: '', synced: false,
+  });
+  assert.equal(lyricManualRepo.getByExtId('ytm_ebind01'), null);
+  // lrc 纯空白：过 SQL !='' 但被路由侧 .trim() 闸滤——同样落反查
+  lyricManualRepo.upsertManual('song_eb2', {
+    extId: 'ytm_ebind02', source: 'ytm', lrc: '   \n  ', plain: '', synced: false,
+  });
+  extHit = {
+    lrc: '[00:01.00]fb line\n[00:02.00]fb two',
+    source: 'ytm', extId: 'ytm_ebind01', synced: true,
+  };
+  aiAnswer = { t: { '0': '回退一', '1': '回退二' } };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const nExt = extCalls.length;
+    const r = await json(await postTranslateIp('10.9.5.6', 'ytm_ebind01'));
+    assert.equal(r.status, 200);
+    assert.ok(extCalls.slice(nExt).includes('ytm_ebind01'), '空词绑定行应落 fetchByExtId');
+    assert.match(aiCalls.at(-1).user, /fb line/);   // 译的是反查词不是空绑定
+    extHit = { ...extHit, extId: 'ytm_ebind02' };
+    const r2 = await json(await postTranslateIp('10.9.5.7', 'ytm_ebind02'));
+    assert.equal(r2.status, 200);
+    assert.ok(extCalls.slice(nExt).includes('ytm_ebind02'), '空白词绑定行应落 fetchByExtId');
+  } finally {
+    lyricManualRepo.deleteManual('song_eb1');
+    lyricManualRepo.deleteManual('song_eb2');
+    extHit = null;
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
   }
 });

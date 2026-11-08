@@ -70,18 +70,20 @@
           >恢复默认</button>
         </div>
 
-        <div class="lp-list" role="list" aria-label="外部词源候选">
-          <p v-if="loading" class="lp-state">
+        <!-- list 的 children 恒为 listitem——态条（检索中/失败/空）与候选项同角色；
+             aria-live+aria-busy 让检索态变化可播报（态条插入即播、busy 期读屏知正在更新） -->
+        <div class="lp-list" role="list" aria-label="外部词源候选" aria-live="polite" :aria-busy="loading">
+          <p v-if="loading" role="listitem" class="lp-state">
             <span class="pixel-loading" aria-hidden="true"></span>
             <span>正在检索外部词源…</span>
           </p>
           <template v-else-if="loadFailed">
-            <p class="lp-state">外部词源检索失败：{{ loadFailed }}</p>
-            <div class="lp-retry">
+            <p role="listitem" class="lp-state">外部词源检索失败：{{ loadFailed }}</p>
+            <div role="listitem" class="lp-retry">
               <button type="button" class="ink-btn ink-btn--sm" :disabled="busy" @click="retry">重试</button>
             </div>
           </template>
-          <p v-else-if="!candidates.length" class="lp-state">{{ emptyText }}</p>
+          <p v-else-if="!candidates.length" role="listitem" class="lp-state">{{ emptyText }}</p>
           <div v-for="c in candidates" :key="c.extId" role="listitem" class="lp-item">
             <button
               type="button"

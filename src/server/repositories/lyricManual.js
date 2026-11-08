@@ -46,4 +46,15 @@ function deleteManual(songId) {
   getDb().prepare('DELETE FROM song_lyric_manual WHERE song_id = ?').run(songId);
 }
 
-module.exports = { getManual, upsertManual, deleteManual };
+// ext_id 反查：AI 翻译/核验腿取「用户绑定的那份原文」——kugou_ 的
+// accesskey 不落库，出 resultCache 窗 fetchByExtId 恒 null；行内词文
+// 是唯一可靠原文通道，直供免上游。ext_id 非唯一键（多曲可绑同一条
+// 词）——任取有词行；'manual' 哨兵形不撞 EXT_LYRIC_ID_RE 不会被查
+function getByExtId(extId) {
+  const row = getDb()
+    .prepare("SELECT lrc, plain FROM song_lyric_manual WHERE ext_id = ? AND (lrc != '' OR plain != '') LIMIT 1")
+    .get(String(extId));
+  return row ? { lrc: row.lrc, plain: row.plain } : null;
+}
+
+module.exports = { getManual, getByExtId, upsertManual, deleteManual };

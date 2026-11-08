@@ -84,7 +84,11 @@ export const songMetaBody = z.looseObject({
 // 字节加 JSON 转义恒小于体帽，超帽吃语义化 schema 400 而非笼统
 // 413——若同 pick 支 512K 字帽，CJK ~192K 字先撞 413，schema 400
 // 永远触达不到（pick 支上游取回体量闸不在此——路由层
-// MANUAL_LYRIC_MAX_CHARS 512K 照旧）。空串/全空白/全元行不在这里
+// MANUAL_LYRIC_MAX_CHARS 512K 照旧）。已知理论面：JSON 层
+// 全转义形态（非 ASCII 逐字落成六位转义序列）会把字节撑到
+// ~6×——128K 字帽的语义化 400 对纯转义稿不可达（先撞 576K
+// 体帽 413）；真实客户端 JSON.stringify 不转义非 ASCII，
+// 纯理论面。空串/全空白/全元行不在这里
 // 拒——路由层判 400「歌词内容为空」语义更诚实
 export const lyricManualBody = z.looseObject({
   id: z.union([z.string().min(1).max(200), z.number().int().positive()]),

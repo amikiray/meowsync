@@ -1,5 +1,6 @@
 const { Hono } = require('hono');
 const lyricAiRepo = require('../repositories/lyricAi');
+const lyricManualRepo = require('../repositories/lyricManual');
 const { parseLrcLines, plainTextLines, lyricVerdictKey, judgeLyricLines, resolveYtDeclared, resolveYtPublishDate, resolveCreditGateCandidate, composerCreditRefutes, sanitizePrompt } = require('../services/lyric-verify');
 const { csrfOriginOk } = require('../lib/auth-gate');
 const { parseJsonBody } = require('../lib/validate');
@@ -14,7 +15,8 @@ const app = new Hono();
 // 词源相关端点只认网易云数字 id、qq_<songmid>（QQ 曲吃自家权威歌词做词源）
 // 与 EXT_LYRIC_ID_RE 外源词源 id（ytm_/lrclib_/kugou_/netease_——下载链
 // 外源兜底与手绑词的词键；netease_ 数字形在 fetchLyricRaw 内有专属直取
-// 支路，余者走 lyric-external.fetchByExtId 反查支路）；bv_/yt_ 轨道 id
+// 支路，余者先查 song_lyric_manual 绑定行直供、无行落
+// lyric-external.fetchByExtId 反查支路）；bv_/yt_ 轨道 id
 // 仍拒——它们没有可翻译词源，放行只会空耗一次上游调用再 404
 // 20 位上限的 bounded 形与共享无界 NETEASE_ID_RE 语义不同——直接用共享名防遮蔽
 const { NETEASE_ID_BOUNDED_RE, QQ_SONG_ID_RE, EXT_LYRIC_ID_RE, YT_TRACK_ID_RE, isLikelyChineseLyric } = require('../../shared/predicates.js');
@@ -61,10 +63,22 @@ async function fetchLyricRaw(id, signal) {
     return neteaseLyricBody(res?.body);
   }
   // 外源词源 id（ytm_/lrclib_/kugou_，及 netease_ 非数字尾段——数字形已
-  // 在上方直支截走）：下载链级联兜底的词键，反查取原文。
-  // 外源无官方译文概念——tlyric 恒空；kugou_ 出缓存查不回（accesskey 不
-  // 落 extId）归一成空词，与网易云无词同走 no-lyric 语义
+  // 在上方直支截走）：下载链级联兜底的词键，绑定行直供先行，无行反查；
+  // 外源无官方译文概念——tlyric 恒空；仍查不回（kugou_ 出缓存 accesskey
+  // 不落 extId）归一成空词，与网易云无词同走 no-lyric 语义
   if (EXT_LYRIC_ID_RE.test(id)) {
+    // 手绑行直供原文（先行）：绑定行即已落词文——kugou_ 的 accesskey
+    // 不落库，出 LRU 窗 fetchByExtId 恒 null（翻译/核验双腿曾因此
+    // 死链）；行内词文就是用户绑定的原文，零上游直达。其余源
+    // （ytm_/lrclib_/netease_ 非数字）有行也先吃——省一跳上游且保
+    // 「译/验的是用户绑的那份」语义；无行/空词照旧反查兜底（级联
+    // 产的外源词本无绑定行）。DB 抖动归无行不挡兜底
+    try {
+      const bound = lyricManualRepo.getByExtId(id);
+      if (bound && String(bound.lrc || bound.plain || '').trim()) {
+        return { lrc: String(bound.lrc || bound.plain), tlyric: '' };
+      }
+    } catch { /* DB 抖动归无绑定行 */ }
     const { fetchByExtId } = require('../services/lyric-external');
     const hit = await fetchByExtId(id, { signal });
     return { lrc: String(hit?.lrc || hit?.plain || ''), tlyric: '' };
@@ -155,7 +169,9 @@ app.post('/ai/lyric-translate', async (c) => {
     if (!lines.length) {
       // kugou_ 前缀不写哨兵：它出缓存恒 null 的语义是「无取词通道」
       // （accesskey 不落 extId）而非「确证无词」——写 skip:no-lyric 会把
-      // 取不到固化成没有 7 天。ytm_/lrclib_ 的 null 是真无词，照写哨兵
+      // 取不到固化成没有 7 天。绑定行通道已在 fetchLyricRaw 里先行——
+      // 走到这的 kugou_ null 只剩级联出窗+无绑定，豁免口径不变。
+      // ytm_/lrclib_ 的 null 是真无词，照写哨兵
       if (!id.startsWith('kugou_')) skipInsert('no-lyric');
       return fail(c, 404, '该歌曲无歌词');
     }

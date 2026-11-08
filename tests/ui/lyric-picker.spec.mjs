@@ -4,7 +4,8 @@
 //                 预览行渲染、选定→POST 绑定→applied+关窗、词源失效 404
 //                 「该词源已失效」内联留窗、恢复自动匹配解绑、Esc/遮罩三点
 //                 关窗（busy 期失效）、焦点漏窗 Tab 经 window 补网钳回端点、
-//                 卸载/重载断在飞请求；
+//                 卸载/重载断在飞请求；.lp-list ARIA 结构——态条/重试行/
+//                 候选行恒为 listitem、aria-live=polite+aria-busy 随 loading；
 //                 检索条改词重检——title=用户词/artist='' 入池（预填词回车
 //                 走自动口径）、幂等闸（比 title+artist 双槽）、在飞重入
 //                 掐断前发（候选/读口两腿同闸、旧代迟到不落不盖新代）、
@@ -256,6 +257,66 @@ describe('LyricPicker：候选列表', () => {
     await flush()
     expect(document.querySelector('.lp-state')?.textContent).toContain('没有这首歌的候选歌词')
     expect(rowEls()).toHaveLength(0)
+  })
+})
+
+describe('LyricPicker：.lp-list ARIA 结构', () => {
+  // 结构钉：role=list 的 children 恒全为 listitem——态条/重试行/候选行同角色，
+  // 防日后新增态或改行结构忘补 role（上轮深评 nit 的本轮收口钉）
+  const expectAllListitems = () => {
+    const list = document.querySelector('.lp-list')
+    expect(list).toBeTruthy()
+    expect(list.children.length).toBeGreaterThan(0)
+    for (const child of list.children) {
+      expect(child.getAttribute('role')).toBe('listitem')
+    }
+  }
+
+  it('live 区：aria-live=polite 恒在；loading 期 aria-busy=true → 完成归 false', async () => {
+    let resolveCand
+    musicApi.getLyricCandidates.mockReturnValue(new Promise(r => { resolveCand = r }))
+    mountPicker()
+    await flush()
+    const list = document.querySelector('.lp-list')
+    expect(list.getAttribute('aria-live')).toBe('polite')
+    expect(list.getAttribute('aria-busy')).toBe('true')
+    resolveCand([...CANDIDATES])
+    await flush()
+    expect(list.getAttribute('aria-busy')).toBe('false')
+  })
+
+  it('loading 态条是 listitem（children 结构钉同过）', async () => {
+    musicApi.getLyricCandidates.mockReturnValue(new Promise(() => {})) // 挂起停在检索态
+    mountPicker()
+    await flush()
+    expect(document.querySelector('.lp-state')?.textContent).toContain('正在检索外部词源')
+    expect(document.querySelector('.lp-state')?.getAttribute('role')).toBe('listitem')
+    expectAllListitems()
+  })
+
+  it('失败态：错误 p 与 .lp-retry 各为独立 listitem 行', async () => {
+    musicApi.getLyricCandidates.mockRejectedValueOnce(new Error('boom'))
+    mountPicker()
+    await flush()
+    expect(document.querySelector('.lp-state')?.getAttribute('role')).toBe('listitem')
+    expect(document.querySelector('.lp-retry')?.getAttribute('role')).toBe('listitem')
+    expectAllListitems()
+  })
+
+  it('空态 p 是 listitem', async () => {
+    musicApi.getLyricCandidates.mockResolvedValue([])
+    mountPicker()
+    await flush()
+    expect(document.querySelector('.lp-state')?.textContent).toContain('候选歌词')
+    expect(document.querySelector('.lp-state')?.getAttribute('role')).toBe('listitem')
+    expectAllListitems()
+  })
+
+  it('候选项行态：.lp-item 全为 listitem（既有角色的结构钉对照）', async () => {
+    mountPicker()
+    await flush()
+    expect(document.querySelectorAll('.lp-item')).toHaveLength(3)
+    expectAllListitems()
   })
 })
 
