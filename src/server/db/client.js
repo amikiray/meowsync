@@ -558,6 +558,9 @@ function initSchema(database) {
     // cascade/建队列查重/属主判定都按 playlist_id 过滤——队列表全表扫
     ['idx_download_queues_playlist', 'download_queues', 'playlist_id'],
     ['idx_sessions_expires', 'sessions', 'expires_at'],
+    // translate/verify 每发 ext-id 缓存未命中都经 getByExtId 反查绑定行——
+    // ext_id 非主键无索引则全表扫
+    ['idx_song_lyric_manual_ext_id', 'song_lyric_manual', 'ext_id'],
     // sync pull 的 since 增量扫走 seq 域（交付水位线），恒按 user 分域
     // 过滤——复合索引最左列必须是 user_id；ORDER BY seq 顺势吃索引序
     ['idx_sync_items_user_seq', 'sync_items', ['user_id', 'seq']]

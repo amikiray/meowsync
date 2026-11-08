@@ -104,24 +104,28 @@
           ><PixelIcon name="broadcast" :size="15" /></button>
         </div>
 
+        <!-- list 的 children 恒为 listitem——态条（检索中/失败/空/部行）与
+             候选项同角色。态条内嵌 role=status/alert 粒度播报（lp-list 同
+             款——列表本体不进 live 区，候选批插不轰炸）；.sp-resolving 在
+             list 外自带 role=status，不在本不变量域 -->
         <div class="sp-list" role="list" aria-label="媒体源候选">
-          <p v-if="loading" class="sp-state">
+          <p v-if="loading" role="listitem" class="sp-state">
             <span class="pixel-loading" aria-hidden="true"></span>
-            <span>正在检索媒体源…</span>
+            <span role="status">正在检索媒体源…</span>
           </p>
           <template v-else-if="loadFailed">
-            <p class="sp-state">媒体源检索失败：{{ loadFailed }}</p>
-            <div class="sp-retry">
+            <p role="listitem" class="sp-state"><span role="alert">媒体源检索失败：{{ loadFailed }}</span></p>
+            <div role="listitem" class="sp-retry">
               <button type="button" class="ink-btn ink-btn--sm" @click="retry">重试</button>
             </div>
           </template>
           <template v-else>
             <!-- 单源故障部行：服务端 errors 在场说明另一源照常出池——
                  提示行如实留痕但不挡列表（双源全灭是 loadFailed 不是这里） -->
-            <p v-if="errors.length" class="sp-partial" :title="partialTitle">
-              部分源检索失败：{{ partialSources }}
+            <p v-if="errors.length" role="listitem" class="sp-partial" :title="partialTitle">
+              <span role="status">部分源检索失败：{{ partialSources }}</span>
             </p>
-            <p v-if="!sortedCandidates.length" class="sp-state">{{ emptyText }}</p>
+            <p v-if="!sortedCandidates.length" role="listitem" class="sp-state"><span role="status">{{ emptyText }}</span></p>
             <div v-for="c in sortedCandidates" :key="c.source + ':' + c.mediaId" role="listitem" class="sp-item">
               <button
                 type="button"
@@ -643,8 +647,9 @@ export default {
         return
       }
       trapTabKeydown(e)
-      // ↑↓ 在候选行间循环移焦（pg-menu 同律，items 选择器换成本窗行类）
-      cycleMenuItems(e, '.sp-row:not([disabled])')
+      // ↑↓ 在候选行（失败态补 .sp-retry 重试钮——候选缺席时焦点不落空）
+      // 间循环移焦（pg-menu 同律，items 选择器换成本窗行类）
+      cycleMenuItems(e, '.sp-row:not([disabled]), .sp-retry button:not([disabled])')
     }
   }
 }

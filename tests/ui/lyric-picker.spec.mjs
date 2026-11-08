@@ -5,7 +5,9 @@
 //                 「该词源已失效」内联留窗、恢复自动匹配解绑、Esc/遮罩三点
 //                 关窗（busy 期失效）、焦点漏窗 Tab 经 window 补网钳回端点、
 //                 卸载/重载断在飞请求；.lp-list ARIA 结构——态条/重试行/
-//                 候选行恒为 listitem、aria-live=polite+aria-busy 随 loading；
+//                 候选行恒为 listitem；列表本体不进 live 区，态条内嵌
+//                 role=status/alert 粒度播报（busy 期态条独立插入照播）；
+//                 失败态 ↑↓ 循环可达 .lp-retry 重试钮；无 id 空态专属文案；
 //                 检索条改词重检——title=用户词/artist='' 入池（预填词回车
 //                 走自动口径）、幂等闸（比 title+artist 双槽）、在飞重入
 //                 掐断前发（候选/读口两腿同闸、旧代迟到不落不盖新代）、
@@ -272,44 +274,76 @@ describe('LyricPicker：.lp-list ARIA 结构', () => {
     }
   }
 
-  it('live 区：aria-live=polite 恒在；loading 期 aria-busy=true → 完成归 false', async () => {
+  it('列表本体不进 live 区：role=list/aria-label 恒在，aria-live/aria-busy 缺席', async () => {
     let resolveCand
     musicApi.getLyricCandidates.mockReturnValue(new Promise(r => { resolveCand = r }))
     mountPicker()
     await flush()
     const list = document.querySelector('.lp-list')
-    expect(list.getAttribute('aria-live')).toBe('polite')
-    expect(list.getAttribute('aria-busy')).toBe('true')
+    expect(list.getAttribute('role')).toBe('list')
+    expect(list.getAttribute('aria-label')).toBe('外部词源候选')
+    // 整列表挂 live 会让 12 候选批插轰炸读屏；aria-busy 与 live 变更同
+    // patch 翻转让 busy 期态条插入被抑制——播报粒度下沉态条内嵌 status/
+    // alert（独立 status 插入照常播），列表全程无 live/busy 属性
+    expect(list.getAttribute('aria-live')).toBeNull()
+    expect(list.getAttribute('aria-busy')).toBeNull()
     resolveCand([...CANDIDATES])
     await flush()
-    expect(list.getAttribute('aria-busy')).toBe('false')
+    expect(list.getAttribute('aria-live')).toBeNull()
+    expect(list.getAttribute('aria-busy')).toBeNull()
   })
 
-  it('loading 态条是 listitem（children 结构钉同过）', async () => {
+  it('loading 态条是 listitem + 内嵌 role=status（children 结构钉同过）', async () => {
     musicApi.getLyricCandidates.mockReturnValue(new Promise(() => {})) // 挂起停在检索态
     mountPicker()
     await flush()
-    expect(document.querySelector('.lp-state')?.textContent).toContain('正在检索外部词源')
-    expect(document.querySelector('.lp-state')?.getAttribute('role')).toBe('listitem')
+    const state = document.querySelector('.lp-state')
+    expect(state?.textContent).toContain('正在检索外部词源')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    // 态条内嵌 status 粒度播报——sp-resolving/watch-buffering 同款专属小元素
+    expect(state?.querySelector('[role="status"]')?.textContent).toContain('正在检索外部词源')
     expectAllListitems()
   })
 
-  it('失败态：错误 p 与 .lp-retry 各为独立 listitem 行', async () => {
+  it('失败态：错误 p（内嵌 role=alert）与 .lp-retry 各为独立 listitem 行', async () => {
     musicApi.getLyricCandidates.mockRejectedValueOnce(new Error('boom'))
     mountPicker()
     await flush()
-    expect(document.querySelector('.lp-state')?.getAttribute('role')).toBe('listitem')
-    expect(document.querySelector('.lp-retry')?.getAttribute('role')).toBe('listitem')
+    const state = document.querySelector('.lp-state')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    // 失败文案 assertive 播报（与 .lp-pickerr 同律）
+    expect(state?.querySelector('[role="alert"]')?.textContent).toContain('检索失败')
+    const retry = document.querySelector('.lp-retry')
+    expect(retry?.getAttribute('role')).toBe('listitem')
+    // 重试行纯 listitem——自身不挂播报语义
+    expect(retry?.querySelector('[role="status"], [role="alert"]')).toBeNull()
     expectAllListitems()
   })
 
-  it('空态 p 是 listitem', async () => {
+  it('空态 p 是 listitem + 内嵌 role=status', async () => {
     musicApi.getLyricCandidates.mockResolvedValue([])
     mountPicker()
     await flush()
-    expect(document.querySelector('.lp-state')?.textContent).toContain('候选歌词')
-    expect(document.querySelector('.lp-state')?.getAttribute('role')).toBe('listitem')
+    const state = document.querySelector('.lp-state')
+    expect(state?.textContent).toContain('候选歌词')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    expect(state?.querySelector('[role="status"]')?.textContent).toContain('候选歌词')
     expectAllListitems()
+  })
+
+  it('失败态 ↑↓ 循环移焦可达 .lp-retry 重试钮（候选缺席时焦点不落空）', async () => {
+    musicApi.getLyricCandidates.mockRejectedValueOnce(new Error('boom'))
+    mountPicker()
+    await flush()
+    const retryBtn = document.querySelector('.lp-retry button')
+    expect(retryBtn).toBeTruthy()
+    // ae 不在项集（焦点在窗体）↓ 落首项=重试钮；单项集 ↑ 回绕仍归它
+    const evDown = keydownCancelable(dialogEl(), 'ArrowDown')
+    expect(evDown.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(retryBtn)
+    const evUp = keydownCancelable(dialogEl(), 'ArrowUp')
+    expect(evUp.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(retryBtn)
   })
 
   it('候选项行态：.lp-item 全为 listitem（既有角色的结构钉对照）', async () => {
@@ -650,13 +684,19 @@ describe('LyricPicker：手动录入', () => {
     expect(entryArea().value).toBe('[00:01.00]一行\n[00:04.00]二行')
   })
 
-  it('song0 无 id：检索行/模式链同闸禁用——无 id 曲不进全禁死路面板', async () => {
+  it('song0 无 id：检索行/模式链同闸禁用+空态专属文案——无 id 曲不进全禁死路面板', async () => {
     mountPicker({ song: { name: '无id曲', ar: [] } })
     await flush()
     expect(searchInput().disabled).toBe(true)
     expect(searchGo().disabled).toBe(true)
-    // 模式链与检索行同闸律：无 id 进 entry 也是全禁死路，入口先锁
+    // 模式链与检索行同闸律：无 id 进 entry 也是全禁死路，入口先锁；
+    // 禁态原因可解释——title 与空态文案同口径，不是「检过但扑空」的误导
     expect(modeLink().disabled).toBe(true)
+    expect(modeLink().getAttribute('title')).toBe('当前歌曲不支持歌词绑定')
+    const state = document.querySelector('.lp-state')
+    expect(state?.textContent).toBe('当前歌曲不支持歌词绑定')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    expect(state?.querySelector('[role="status"]')?.textContent).toBe('当前歌曲不支持歌词绑定')
   })
 
   it('保存 → setManualLyric {id,lrc} → applied+close+成功 toast', async () => {

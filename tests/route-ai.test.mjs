@@ -55,13 +55,17 @@ seed('../src/server/lib/youtube.js', {
   resolvePublishedAt: async (args) => { pubCalls.push(args); return pubImpl ? pubImpl(args) : null; },
 });
 
-let app, lyricAiRepo, lyricVerify, lyricManualRepo;
+let app, lyricAiRepo, lyricVerify, lyricManualRepo, manualApp, getDb;
 before(() => {
   app = require('../src/server/routes/ai.js');
   lyricAiRepo = require('../src/server/repositories/lyricAi.js');
   lyricVerify = require('../src/server/services/lyric-verify.js');
   // 真库 repo——song_lyric_manual 绑定行直供支路的种行/解绑面
   lyricManualRepo = require('../src/server/repositories/lyricManual.js');
+  // pick 支绑定端点（哨兵×绑定死锁钉：POST pick → 清哨兵 → translate 复活）；
+  // 其 lyric-external 依赖同样吃上方 seed——fetchByExtId 录制桩直通
+  manualApp = require('../src/server/routes/lyric-manual.js');
+  getDb = require('../src/server/db/client.js').getDb;
 });
 after(() => { rmSync(process.env.DATA_DIR, { recursive: true, force: true }); });
 
@@ -1130,6 +1134,201 @@ test('ai：空词/空白词绑定行不挡兜底——getByExtId 滤行+路由 t
     lyricManualRepo.deleteManual('song_eb1');
     lyricManualRepo.deleteManual('song_eb2');
     extHit = null;
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+// ── 哨兵×绑定死锁与绑定行直供收口（F1/F2/F4/F5 修复轮钉）──
+// pick 支绑定=「有词」新证据：绑定成功即清该 extId 的 skip:* 哨兵——
+// 否则反查 null 固化的「无词」会压住后到的绑定词 7 天（cached0 命中
+// 哨兵直回 tlyric:null，fetchLyricRaw 根本走不到绑定行直供）。
+// POST /lyric/manual 走真路由（manualApp，fetchByExtId 吃 seed 桩）——
+// 钉的是「绑定副作用清哨兵」这条跨路由接线，不是 repo 单测能盖的
+const postManualIp = (ip, body) => manualApp.request('http://t/lyric/manual', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', 'x-forwarded-for': ip },
+  body: JSON.stringify(body),
+});
+
+test('ai：哨兵×绑定死锁——pick 绑定成功清该 extId skip 哨兵，绑定词立即可译', async () => {
+  aiOn = true;
+  extHit = null;   // 显式隔离——不靠前例 finally 残留
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  const delTr = (...ids) => getDb().prepare(
+    `DELETE FROM song_lyric_translation WHERE song_id IN (${ids.map(() => '?').join(',')})`
+  ).run(...ids);
+  try {
+    // 时序钉：先落哨兵（反查 null 固化的「无词」），再 pick 绑定——
+    // 不清哨兵则 cached0 永远先命中，绑定词够不着（死锁病灶）
+    lyricAiRepo.markTranslationSkip('lrclib_dl1', 'no-lyric');
+    // 对照行 A：真译文行（netease 官方）绑定同流程不得被清哨兵误删
+    lyricAiRepo.upsertTranslation('lrclib_dl2', '[00:01.00]官方译文', 'netease');
+    // 对照行 B：键域外哨兵不受本场绑定影响
+    lyricAiRepo.markTranslationSkip('ytm_dl3', 'no-lyric');
+    extHit = {
+      lrc: '[00:01.00]bind line one\n[00:02.00]bind line two',
+      source: 'lrclib', extId: 'lrclib_dl1', synced: true,
+    };
+    const rb = await json(await postManualIp('10.9.6.1', { id: '880300', extId: 'lrclib_dl1' }));
+    assert.equal(rb.status, 200);
+    assert.equal(rb.body.hit.extId, 'lrclib_dl1');
+    // 清哨兵钉：绑定成功即清该 extId 的 skip 行（直查库面钉行级事实）
+    const srow = getDb().prepare(
+      "SELECT model FROM song_lyric_translation WHERE song_id = 'lrclib_dl1'").get();
+    assert.ok(!srow || !String(srow.model).startsWith('skip:'), '绑定后哨兵行应已清除');
+    assert.equal(lyricAiRepo.getCachedTranslation('lrclib_dl1', 'test-model'), undefined);
+    // 死锁解除：translate 走真路径（绑定行直供→AI），非哨兵 cached:null 早退
+    aiAnswer = { t: { '0': '绑定译一', '1': '绑定译二' } };
+    const nExt = extCalls.length;
+    const r = await json(await postTranslateIp('10.9.6.2', 'lrclib_dl1'));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.source, 'ai');
+    assert.equal(r.body.cached, undefined);
+    assert.match(r.body.tlyric, /\[00:01\.00\]绑定译一/);
+    assert.equal(extCalls.length, nExt);   // 绑定行直供——零反查
+    // 对照面 A：netease 真译文行绑定后仍在——clearTranslationSkip 只清哨兵
+    extHit = { ...extHit, extId: 'lrclib_dl2' };
+    const rb2 = await json(await postManualIp('10.9.6.3', { id: '880301', extId: 'lrclib_dl2' }));
+    assert.equal(rb2.status, 200);
+    const keep = lyricAiRepo.getCachedTranslation('lrclib_dl2', 'test-model');
+    assert.ok(keep && keep.tlyric.includes('官方译文'), 'netease 真译文行不得被误删');
+    // 对照面 B：未绑定的哨兵原样留场
+    assert.ok(lyricAiRepo.getCachedTranslation('ytm_dl3', 'test-model'), '键域外哨兵不动');
+  } finally {
+    lyricManualRepo.deleteManual('880300');
+    lyricManualRepo.deleteManual('880301');
+    delTr('lrclib_dl1', 'lrclib_dl2', 'ytm_dl3');
+    extHit = null;
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：netease_数字 ext_id 绑定行不截 lyric 直支——官方 tlyric 不变量优先', async () => {
+  aiOn = true;
+  extHit = null;
+  lyricPayload = {
+    lrc: { lyric: '[00:01.00]official line' },
+    tlyric: { lyric: '[00:01.00]官方译' },
+  };
+  // 同 ext_id 绑定行在场：netease_<数字> 直支在 fetchLyricRaw 先于 EXT
+  // 支——若绑定行直供抢跑，hit 契约无 tlyric 槽官方译文即丢
+  lyricManualRepo.upsertManual('song_neb1', {
+    extId: 'netease_123456', source: 'netease',
+    lrc: '[00:01.00]BOUND-WRONG-LYRIC', plain: '', synced: true,
+  });
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const nExt = extCalls.length;
+    const r = await json(await postTranslateIp('10.9.6.4', 'netease_123456'));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.source, 'netease');
+    assert.equal(r.body.tlyric, '[00:01.00]官方译');
+    // 直支实锤：lyric 上行吃剥前缀数字键；fetchByExtId 零调用
+    const ups = apiCalls.filter(x => x.name === 'lyric');
+    assert.equal(ups.at(-1).params.id, '123456');
+    assert.equal(extCalls.length, nExt);
+    assert.ok(!String(r.body.tlyric).includes('BOUND-WRONG'), '绑定行词不得顶替官方译');
+  } finally {
+    lyricManualRepo.deleteManual('song_neb1');
+    getDb().prepare("DELETE FROM song_lyric_translation WHERE song_id = 'netease_123456'").run();
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：getByExtId 抛错归无绑定行——fetchByExtId 兜底照常走通（fail-soft）', async () => {
+  aiOn = true;
+  // 原位覆写模块对象（同引用——路由侧 lyricManualRepo.getByExtId 调用
+  // 现查现得），finally 还原
+  const origGet = lyricManualRepo.getByExtId;
+  lyricManualRepo.getByExtId = () => { throw new Error('db boom'); };
+  extHit = {
+    lrc: '[00:01.00]fb line\n[00:02.00]fb two',
+    source: 'ytm', extId: 'ytm_fsoft01', synced: true,
+  };
+  aiAnswer = { t: { '0': '回退一', '1': '回退二' } };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const r = await json(await postTranslateIp('10.9.6.5', 'ytm_fsoft01'));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.source, 'ai');
+    assert.ok(extCalls.includes('ytm_fsoft01'), 'DB 抖动应落 fetchByExtId 兜底');
+    assert.match(r.body.tlyric, /\[00:01\.00\]回退一/);
+  } finally {
+    lyricManualRepo.getByExtId = origGet;
+    extHit = null;
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：绑定行按请求 extId 精确反查——他键绑定词不进本曲 prompt', async () => {
+  aiOn = true;
+  // 他键绑定行在场（ext_id=ytm_xid0）——查询键是 ytm_xid9，反查不得
+  // 捞到 X 行；词文隔离靠 ext_id 等值键
+  lyricManualRepo.upsertManual('song_xid1', {
+    extId: 'ytm_xid0', source: 'ytm',
+    lrc: '[00:01.00]SECRET-ROW-X-LYRIC', plain: '', synced: true,
+  });
+  extHit = {
+    lrc: '[00:01.00]own line y\n[00:02.00]own second',
+    source: 'ytm', extId: 'ytm_xid9', synced: true,
+  };
+  aiAnswer = { t: { '0': '本词一', '1': '本词二' } };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    const r = await json(await postTranslateIp('10.9.6.6', 'ytm_xid9'));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.source, 'ai');
+    assert.ok(extCalls.includes('ytm_xid9'), '无本键绑定行应落 fetchByExtId');
+    assert.match(aiCalls.at(-1).user, /own line y/);
+    assert.ok(!aiCalls.at(-1).user.includes('SECRET-ROW-X-LYRIC'),
+      '他键绑定词不得进本曲翻译 prompt');
+  } finally {
+    lyricManualRepo.deleteManual('song_xid1');
+    extHit = null;
+    if (prevTp === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTp;
+  }
+});
+
+test('ai：plain-only 绑定行——verify 经 plainTextLines 进判定（非 no-lyric）；translate 404 纯文本不可译', async () => {
+  aiOn = true;
+  extHit = null;
+  // lrc='' 纯文本词文只在 plain 槽——getByExtId (lrc!='' OR plain!='')
+  // 照供，fetchLyricRaw 归一成 lrc 透回
+  lyricManualRepo.upsertManual('song_ptl1', {
+    extId: 'lrclib_ptl1', source: 'lrclib',
+    lrc: '', plain: '纯文本词一\n词二', synced: false,
+  });
+  aiAnswer = { ok: false };
+  const prevTp = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    // verify：绑定行直供 plain 词文——parseLrcLines 零行落 plainTextLines
+    // 兜底进判定链（ok:false 只能来自真判定，no-lyric 早退恒 ok:true）
+    const nAi = aiCalls.length;
+    const rv = await json(await postVerifyIp('10.9.6.7', {
+      id: 'lrclib_ptl1', sourceTitle: '某曲', sourceAuthor: 'a',
+    }));
+    assert.equal(rv.status, 200);
+    assert.equal(rv.body.ok, false);
+    assert.equal(rv.body.reason, undefined);
+    assert.ok(aiCalls.length > nAi, '应真问过模型而非 no-lyric 放行');
+    assert.match(aiCalls.at(-1).user, /纯文本词一/);
+    // translate：无时间戳词文 parseLrcLines 返零——纯文本不可译 404 口径
+    // （顺带钉「不可译≠无词」的哨兵语义边界）
+    const rt = await postTranslateIp('10.9.6.8', 'lrclib_ptl1');
+    assert.equal(rt.status, 404);
+  } finally {
+    lyricManualRepo.deleteManual('song_ptl1');
+    getDb().prepare("DELETE FROM song_lyric_translation WHERE song_id = 'lrclib_ptl1'").run();
     if (prevTp === undefined) delete process.env.TRUST_PROXY;
     else process.env.TRUST_PROXY = prevTp;
   }

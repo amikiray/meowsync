@@ -492,3 +492,72 @@ test('DELETE 清手录行：删后 repo/GET 均 404，再删幂等 200', async (
   assert.equal((await getM('880126', ip)).status, 404);
   assert.equal((await del('880126', ip)).status, 200);   // 幂等
 });
+
+// ── getByExtId 反查收口（F2/F4 修复轮钉）──
+
+test('repo getByExtId：同 ext_id 多行取最新绑定快照（updated_at DESC, rowid DESC）', () => {
+  // 直 SQL INSERT 显式时间戳绕过 upsertManual 的 CURRENT_TIMESTAMP——
+  // 模拟上游漂移期两次 pick 分词文：确定性取最新行而非任意行，
+  // 显示链/翻译链不劈叉
+  const ins = getDb().prepare(`INSERT INTO song_lyric_manual
+    (song_id, ext_id, source, lrc, plain, synced, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  ins.run('song_ob1', 'ytm_ord01', 'ytm', '[00:01.00]旧快照词', '', 1, '2020-01-01 00:00:00');
+  ins.run('song_ob2', 'ytm_ord01', 'ytm', '[00:01.00]新快照词', '', 1, '2020-06-01 00:00:00');
+  // rowid DESC 兜底同秒并发：同 updated_at 两行取后落库行
+  ins.run('song_ob3', 'ytm_ord02', 'ytm', '[00:01.00]同秒先行', '', 1, '2020-03-01 00:00:00');
+  ins.run('song_ob4', 'ytm_ord02', 'ytm', '[00:01.00]同秒后行', '', 1, '2020-03-01 00:00:00');
+  try {
+    const hit = repo.getByExtId('ytm_ord01');
+    assert.ok(hit);
+    assert.match(hit.lrc, /新快照词/);
+    assert.doesNotMatch(hit.lrc, /旧快照词/);
+    const hit2 = repo.getByExtId('ytm_ord02');
+    assert.match(hit2.lrc, /同秒后行/);
+  } finally {
+    for (const sid of ['song_ob1', 'song_ob2', 'song_ob3', 'song_ob4']) {
+      repo.deleteManual(sid);
+    }
+  }
+});
+
+test('repo getByExtId：ext_id=manual 手录行库内兜底不外泄（哨兵纵深）', () => {
+  // 调用方正则（EXT_LYRIC_ID_RE/STRICT_RE）本已闸死 'manual' 形——
+  // WHERE ext_id <> 'manual' 是库内第二道纵深：未来忘闸的第二调用点
+  // 也不会把手录私密词文喂进 AI prompt
+  repo.upsertManual('880140', {
+    extId: 'manual', source: 'manual',
+    lrc: '手录私密词一\n手录私密词二', plain: '手录私密词一\n手录私密词二', synced: false,
+  });
+  try {
+    assert.equal(repo.getByExtId('manual'), null, "'manual' 哨兵形不得经反查外泄");
+    // 同曲读口归一照旧（getManual 哨兵闸不受反查闸影响）
+    const row = repo.getManual('880140');
+    assert.equal(row.extId, null);
+    assert.match(row.lrc, /手录私密词一/);
+  } finally { repo.deleteManual('880140'); }
+});
+
+test('POST pick：上游回包 extId 未过 STRICT_RE → 回落已验入参不落死键', async () => {
+  const ip = nextIp();
+  reset([['lrclib.net/api/get/bad1', () => J({
+    // 畸形/敌对回包：条目 id 含空格——lrclib_${it.id} 产的 extId 过不了
+    // STRICT_RE；尽信会落死键（getByExtId(请求形) 永远 miss，绑定静默失效）
+    id: 'garbage id with spaces', trackName: '曲', artistName: '艺人',
+    syncedLyrics: '[00:01.00]回验词一\n[00:02.00]回验词二',
+  })]]);
+  const r = await json(await post({ id: '880141', extId: 'lrclib_bad1' }, ip));
+  assert.equal(r.status, 200);
+  // 落库 ext_id=已验请求形——不是上游回包的垃圾形
+  assert.equal(r.body.hit.extId, 'lrclib_bad1');
+  const row = repo.getManual('880141');
+  assert.equal(row.extId, 'lrclib_bad1');
+  assert.match(repo.getByExtId('lrclib_bad1').lrc, /回验词一/);
+  // 对照：合法回包 extId（STRICT_RE 过闸）仍照收不误
+  reset([['lrclib.net/api/get/42', () => J({
+    id: 42, trackName: '曲', artistName: '艺人', syncedLyrics: '[00:01.00]合法词',
+  })]]);
+  const r2 = await json(await post({ id: '880142', extId: 'lrclib_42' }, ip));
+  assert.equal(r2.status, 200);
+  assert.equal(repo.getManual('880142').extId, 'lrclib_42');
+});

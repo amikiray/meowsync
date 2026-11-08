@@ -10,7 +10,10 @@
 //                 b23·bili2233 短链/包裹分享文本交远端 resolve→同一条
 //                 POST（快照透传、kind 分诊内联、busy/abort 同闸），谓词
 //                 不收照旧内联错、空串禁按；Esc/遮罩三点/busy 闸/卸载断链；
-//                 检索条改词重检/恢复默认/失败重试复打手动词/幂等闸
+//                 检索条改词重检/恢复默认/失败重试复打手动词/幂等闸；
+//                 .sp-list ARIA 结构——children 恒为 listitem、态条内嵌
+//                 status/alert 粒度播报（lp-list 同款收口）；失败态 ↑↓
+//                 循环可达 .sp-retry 重试钮
 //   musicApi 契约 — 真 wrapper 走假 http 层：getManualUnlock HTTP 404→
 //                 null、getUnlockCandidates 参数形与 keyword 省略、
 //                 pick/clear 调用形状与业务码闸（与 api-contract 谱同型，
@@ -93,6 +96,13 @@ const typeIn = (el, q) => {
 }
 const submitSearch = () => keydown(searchInput(), 'Enter')
 const click = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+// 要断言 preventDefault 是否被吃必须自造 cancelable 事件——keydown 帮手
+// 的默认形态 cancelable:false，defaultPrevented 恒 false 不可证
+const keydownCancelable = (el, key) => {
+  const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+  el.dispatchEvent(ev)
+  return ev
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -282,6 +292,83 @@ describe('SourcePicker：候选列表', () => {
     expect(sfc).toContain('coverErrs.set(')
     expect(sfc).not.toContain('coverErrs.has(')
     expect(sfc).not.toContain('coverErrs.add(')
+  })
+})
+
+describe('SourcePicker：.sp-list ARIA 结构', () => {
+  // 结构钉：role=list 的 children 恒全为 listitem——态条（检索中/失败/
+  // 空/部行）与候选行同角色（lp-list 同款帮手），防日后新增态或改行
+  // 结构忘补 role；态条内嵌 role=status/alert 是播报粒度钉
+  const expectAllListitems = () => {
+    const list = document.querySelector('.sp-list')
+    expect(list).toBeTruthy()
+    expect(list.children.length).toBeGreaterThan(0)
+    for (const child of list.children) {
+      expect(child.getAttribute('role')).toBe('listitem')
+    }
+  }
+
+  it('loading 态条：listitem 壳 + 内嵌 role=status（children 结构钉同过）', async () => {
+    musicApi.getUnlockCandidates.mockReturnValue(new Promise(() => {})) // 挂起停在检索态
+    mountPicker()
+    await flush()
+    const state = document.querySelector('.sp-state')
+    expect(state?.textContent).toContain('正在检索媒体源')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    expect(state?.querySelector('[role="status"]')?.textContent).toContain('正在检索媒体源')
+    expectAllListitems()
+  })
+
+  it('失败态：错误 p（内嵌 role=alert）与 .sp-retry 各为独立 listitem 行', async () => {
+    musicApi.getUnlockCandidates.mockRejectedValueOnce(new Error('boom'))
+    mountPicker()
+    await flush()
+    const state = document.querySelector('.sp-state')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    expect(state?.querySelector('[role="alert"]')?.textContent).toContain('检索失败')
+    const retry = document.querySelector('.sp-retry')
+    expect(retry?.getAttribute('role')).toBe('listitem')
+    // 重试行纯 listitem——自身不挂播报语义
+    expect(retry?.querySelector('[role="status"], [role="alert"]')).toBeNull()
+    expectAllListitems()
+  })
+
+  it('空态 p：listitem 壳 + 内嵌 role=status', async () => {
+    musicApi.getUnlockCandidates.mockImplementation(async ({ keyword }) => feed([], { keyword }))
+    mountPicker()
+    await flush()
+    const state = document.querySelector('.sp-state')
+    expect(state?.textContent).toContain('候选媒体源')
+    expect(state?.getAttribute('role')).toBe('listitem')
+    expect(state?.querySelector('[role="status"]')?.textContent).toContain('候选媒体源')
+    expectAllListitems()
+  })
+
+  it('失败态 ↑↓ 循环移焦可达 .sp-retry 重试钮（候选缺席时焦点不落空）', async () => {
+    musicApi.getUnlockCandidates.mockRejectedValueOnce(new Error('boom'))
+    mountPicker()
+    await flush()
+    const retryBtn = document.querySelector('.sp-retry button')
+    expect(retryBtn).toBeTruthy()
+    // ae 不在项集（焦点在窗体）↓ 落首项=重试钮；单项集 ↑ 回绕仍归它
+    const evDown = keydownCancelable(dialogEl(), 'ArrowDown')
+    expect(evDown.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(retryBtn)
+    const evUp = keydownCancelable(dialogEl(), 'ArrowUp')
+    expect(evUp.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(retryBtn)
+  })
+
+  it('部行+候选行态：.sp-partial（内嵌 role=status）与 .sp-item 全为 listitem', async () => {
+    musicApi.getUnlockCandidates.mockResolvedValue(
+      feed(CANDIDATES, { errors: [{ source: 'youtube', msg: 'yt 风控' }] }))
+    mountPicker()
+    await flush()
+    const partial = document.querySelector('.sp-partial')
+    expect(partial?.getAttribute('role')).toBe('listitem')
+    expect(partial?.querySelector('[role="status"]')?.textContent).toContain('部分源检索失败')
+    expect(document.querySelectorAll('.sp-item')).toHaveLength(3)
+    expectAllListitems()
   })
 })
 

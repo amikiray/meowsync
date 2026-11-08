@@ -70,20 +70,24 @@
           >恢复默认</button>
         </div>
 
-        <!-- list 的 children 恒为 listitem——态条（检索中/失败/空）与候选项同角色；
-             aria-live+aria-busy 让检索态变化可播报（态条插入即播、busy 期读屏知正在更新） -->
-        <div class="lp-list" role="list" aria-label="外部词源候选" aria-live="polite" :aria-busy="loading">
+        <!-- list 的 children 恒为 listitem——态条（检索中/失败/空）与候选项同角色。
+             态条内嵌 role=status/alert 粒度播报——列表本体不进 live 区（12 候选
+             批插会轰炸）；busy 期态条是独立 status 插入照常播报 -->
+        <div class="lp-list" role="list" aria-label="外部词源候选">
           <p v-if="loading" role="listitem" class="lp-state">
             <span class="pixel-loading" aria-hidden="true"></span>
-            <span>正在检索外部词源…</span>
+            <span role="status">正在检索外部词源…</span>
           </p>
           <template v-else-if="loadFailed">
-            <p role="listitem" class="lp-state">外部词源检索失败：{{ loadFailed }}</p>
+            <p role="listitem" class="lp-state"><span role="alert">外部词源检索失败：{{ loadFailed }}</span></p>
             <div role="listitem" class="lp-retry">
               <button type="button" class="ink-btn ink-btn--sm" :disabled="busy" @click="retry">重试</button>
             </div>
           </template>
-          <p v-else-if="!candidates.length" role="listitem" class="lp-state">{{ emptyText }}</p>
+          <p v-else-if="!candidates.length" role="listitem" class="lp-state"><span role="status">{{ emptyText }}</span></p>
+          <!-- v-for 不进 v-if 链：重检（loading）期旧候选与 loading 态条同屏共存
+               是 stale-while-revalidate 的有意取舍——不清空旧池防闪空/跳动，
+               挂回链内会丢掉这层共存 -->
           <div v-for="c in candidates" :key="c.extId" role="listitem" class="lp-item">
             <button
               type="button"
@@ -144,6 +148,7 @@
             type="button"
             class="lp-mode"
             :disabled="busy || !song0?.id"
+            :title="!song0?.id ? '当前歌曲不支持歌词绑定' : (busy ? '操作进行中，请稍候' : null)"
             @click="toggleEntryMode"
           >{{ mode === 'entry' ? '返回候选列表' : '手动录入歌词' }}</button>
           <button
@@ -220,9 +225,12 @@ export default {
     isDefaultQuery() {
       return this.query.trim() === this.defaultQuery()
     },
-    // 空态分口径：手动检索的空池念用户词（「kw」没有候选），自动首载的空
-    // 池维持原曲面文案——同一份空列表两种语境，一刀切会误导「哪次检索扑空」
+    // 空态分口径：无 id 曲 load 早退落此态——「没有候选」会误导成「检过
+    // 但扑空」，给「不支持绑定」的专属文案（与检索行/模式链的禁态解释同
+    // 口径）；手动检索的空池念用户词（「kw」没有候选），自动首载的空池
+    // 维持原曲面文案——同一份空列表多种语境，一刀切会误导「哪次检索扑空」
     emptyText() {
+      if (!this.song0?.id) return '当前歌曲不支持歌词绑定'
       return this.lastFeed?.manual
         ? `「${this.lastFeed.title}」没有候选歌词`
         : '外部词源没有这首歌的候选歌词'
@@ -530,10 +538,13 @@ export default {
         return
       }
       trapTabKeydown(e)
-      // ↑↓ 在候选行间循环移焦（pg-menu 同律，items 选择器换成本窗行类）——
-      // 仅 candidates 态启用：entry 态 textarea 里的 ↑↓ 是文本编辑键，
+      // ↑↓ 在候选行（失败态补 .lp-retry 重试钮——候选缺席时焦点不落空）
+      // 间循环移焦（pg-menu 同律，items 选择器换成本窗行类）——仅
+      // candidates 态启用：entry 态 textarea 里的 ↑↓ 是文本编辑键，
       // 抢去导航会吃掉光标移行
-      if (this.mode === 'candidates') cycleMenuItems(e, '.lp-row:not([disabled])')
+      if (this.mode === 'candidates') {
+        cycleMenuItems(e, '.lp-row:not([disabled]), .lp-retry button:not([disabled])')
+      }
     }
   }
 }

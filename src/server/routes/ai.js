@@ -170,7 +170,9 @@ app.post('/ai/lyric-translate', async (c) => {
       // kugou_ 前缀不写哨兵：它出缓存恒 null 的语义是「无取词通道」
       // （accesskey 不落 extId）而非「确证无词」——写 skip:no-lyric 会把
       // 取不到固化成没有 7 天。绑定行通道已在 fetchLyricRaw 里先行——
-      // 走到这的 kugou_ null 只剩级联出窗+无绑定，豁免口径不变。
+      // 走到这的 kugou_ null 只剩级联出窗+无绑定，或绑定行词文无时间
+      // 戳（直供经 parseLrcLines 返零——不可译≠无词，不落哨兵恰好不
+      // 固化假「无词」，是有意非漏判），豁免口径不变。
       // ytm_/lrclib_ 的 null 是真无词，照写哨兵
       if (!id.startsWith('kugou_')) skipInsert('no-lyric');
       return fail(c, 404, '该歌曲无歌词');

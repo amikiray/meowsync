@@ -49,10 +49,16 @@ function deleteManual(songId) {
 // ext_id 反查：AI 翻译/核验腿取「用户绑定的那份原文」——kugou_ 的
 // accesskey 不落库，出 resultCache 窗 fetchByExtId 恒 null；行内词文
 // 是唯一可靠原文通道，直供免上游。ext_id 非唯一键（多曲可绑同一条
-// 词）——任取有词行；'manual' 哨兵形不撞 EXT_LYRIC_ID_RE 不会被查
+// 词）——ORDER BY updated_at DESC, rowid DESC 确定性取最新绑定快照
+// （同 ext_id 多行词文分叉时显示链/翻译链不劈叉；rowid DESC 兜底
+// 同秒并发写）。ext_id <> 'manual' 哨兵纵深：调用方正则本已闸死
+// 'manual' 形，库内再兜一层——未来第二调用点忘闸时手录私密词文
+// 不外泄进 AI prompt
 function getByExtId(extId) {
   const row = getDb()
-    .prepare("SELECT lrc, plain FROM song_lyric_manual WHERE ext_id = ? AND (lrc != '' OR plain != '') LIMIT 1")
+    .prepare(`SELECT lrc, plain FROM song_lyric_manual
+      WHERE ext_id = ? AND ext_id <> 'manual' AND (lrc != '' OR plain != '')
+      ORDER BY updated_at DESC, rowid DESC LIMIT 1`)
     .get(String(extId));
   return row ? { lrc: row.lrc, plain: row.plain } : null;
 }

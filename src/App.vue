@@ -418,10 +418,10 @@
                 @click="addPickedSong(song)"
               >{{ pickerTakenIds.has(String(song.id)) || songPickerAdded.has(String(song.id)) ? '已在单' : '添加' }}</button>
             </div>
-            <p v-if="!songPickerResults.length && !songPickerSearching" class="atp-empty">
+            <p v-if="!songPickerResults.length && !songPickerSearching" class="atp-empty" role="listitem">
               输入歌名搜索，或直接粘贴歌曲链接 / ID / B 站 BV 号 / YouTube 链接
             </p>
-            <p v-if="songPickerSearching" class="atp-empty">搜索中…</p>
+            <p v-if="songPickerSearching" class="atp-empty" role="listitem">搜索中…</p>
           </div>
         </div>
       </div>

@@ -28,6 +28,7 @@ const { csrfOriginOk } = require('../lib/auth-gate');
 const { parseJsonBody } = require('../lib/validate');
 const { fail } = require('../lib/http-error');
 const lyricManualRepo = require('../repositories/lyricManual');
+const lyricAiRepo = require('../repositories/lyricAi');
 const { searchLyricCandidates, fetchByExtId } = require('../services/lyric-external');
 const { lyricManualBody } = require('../../shared/contracts.js');
 const { parseLrc, plainLyricLines } = require('../../shared/lrc.js'); // CJS require(ESM)
@@ -209,10 +210,21 @@ app.post('/lyric/manual', async (c) => {
       lrc: String(hit.lrc),
       plain: String(hit.plain || ''),
       source: String(hit.source || ''),
-      extId: String(hit.extId || extId),
+      // hit.extId 优先于入参但不可尽信——lrclib 支回的是上游回包字段
+      // （lrclib_${it.id} 未验形），畸形/错位回包会落死键
+      // （getByExtId(请求形) 永远 miss，绑定静默失效）。过 STRICT_RE
+      // 才信上游回包，否则回落已验入参
+      extId: EXT_LYRIC_ID_STRICT_RE.test(String(hit.extId || ''))
+        ? String(hit.extId) : extId,
       synced: Boolean(hit.synced),
     };
     lyricManualRepo.upsertManual(id, stored);
+    // 绑定=「有词」新证据：清该 extId 的 skip:* 哨兵——反查 null 固化
+    // 的「无词」不得压住后到的绑定词（否则 cached0 命中哨兵直回
+    // tlyric:null，绑定词被 7 天 TTL 锁死）。只清哨兵——真译文/官方
+    // 行绝不动。fail-soft：绑定已落库，清哨兵失败不翻成功响应
+    try { lyricAiRepo.clearTranslationSkip(stored.extId); }
+    catch (e) { console.warn('[lyric-manual] 清翻译哨兵失败:', e?.message || e); }
     return c.json({ code: 200, hit: stored });
   } catch (e) {
     if (e?.aborted || c.req.raw.signal?.aborted) return c.body(null, 499);

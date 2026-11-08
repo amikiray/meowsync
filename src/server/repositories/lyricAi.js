@@ -53,6 +53,19 @@ function markTranslationSkip(songId, reason) {
      WHERE song_lyric_translation.model LIKE 'skip:%'`).run(songId, `skip:${reason}`);
 }
 
+// 清 skip 哨兵专用（song_lyric_translation.song_id 是词源 id 键域）：
+// 「有词」新证据到场时调用——POST /lyric/manual pick 支绑定成功即清该
+// extId 的哨兵（反查 null 固化的「无词」不得压住后到的绑定词，否则
+// cached0 命中哨兵直回 tlyric:null、绑定词被 7 天 TTL 锁死）。
+// WHERE model LIKE 'skip:%' 只清哨兵行——同 PK 上的真译文行
+// （AI 盐键/官方 netease/qq）绝不误删
+function clearTranslationSkip(songId) {
+  return getDb().prepare(
+    `DELETE FROM song_lyric_translation
+     WHERE song_id = ? AND model LIKE 'skip:%'`
+  ).run(String(songId)).changes;
+}
+
 // kind 是自由判别列：'lyric'（词归属核验）/ 'unlock'（解锁候选判定）。
 // vkey 由各调用域自定——词归属是 <词源id>@<模型>@<源签名>，解锁是
 // <曲id>@yt_<videoId>@<模型>；同一 PK 下不同 kind 互不干扰
@@ -83,6 +96,7 @@ const upsertLyricVerdict = (vkey, ok, detail) => upsertVerdict(vkey, 'lyric', ok
 
 module.exports = {
   getCachedTranslation, upsertTranslation, markTranslationSkip,
+  clearTranslationSkip,
   getVerdict, upsertVerdict, getLyricVerdict, upsertLyricVerdict,
   deleteUnlockVerdicts, TRANSLATE_PROMPT_VERSION, translationModelKey,
 };
