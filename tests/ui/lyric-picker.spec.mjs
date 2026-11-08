@@ -6,10 +6,14 @@
 //                 关窗（busy 期失效）、卸载/重载断在飞请求；
 //                 检索条改词重检——title=用户词/artist='' 入池（预填词回车
 //                 走自动口径）、幂等闸（比 title+artist 双槽）、在飞重入
-//                 掐断前发、loading 不锁输入、失败态重试复打手动词、
-//                 恢复默认回填+重检、分口径空态文案
+//                 掐断前发（候选/读口两腿同闸、旧代迟到不落不盖新代）、
+//                 loading 不锁输入、失败态重试复打手动词、
+//                 恢复默认回填+重检、分口径空态文案；
+//                 手动录入模式——模式链往返草稿保活、{id,lrc} 保存→applied+
+//                 关窗、空白键闸/busy 全闸、绑定词底稿预填、400 内联留窗、
+//                 entry 态 ↑↓ 不被行导航抢
 //   musicApi 契约 — 真 wrapper 走假 http 层：getManualLyric HTTP 404→null、
-//                 pick/clear 调用形状与业务码闸（与 api-contract 谱同型，
+//                 pick/set/clear 调用形状与业务码闸（与 api-contract 谱同型，
 //                 收本文件避开其文件域）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount } from '@vue/test-utils'
@@ -19,6 +23,7 @@ const { musicApi, toast } = vi.hoisted(() => ({
     getLyricCandidates: vi.fn(async () => []),
     getManualLyric: vi.fn(async () => null),
     pickManualLyric: vi.fn(async () => ({})),
+    setManualLyric: vi.fn(async () => ({})),
     clearManualLyric: vi.fn(async () => ({})),
   },
   toast: vi.fn(() => 1),
@@ -85,12 +90,30 @@ const typeQuery = (q) => {
 }
 const submitSearch = () => keydown(searchInput(), 'Enter')
 const click = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+// 手动录入模式控件面：模式链是页脚第一链（.lp-mode——.lp-clear 是清除链
+// 专属类名，勿混选择器）；textarea 直喂同 v-model 约定
+const modeLink = () => document.querySelector('.lp-mode')
+const entryArea = () => document.querySelector('.lp-entry textarea')
+const entrySave = () => document.querySelector('.lp-entry-actions .ink-btn')
+const typeEntry = (t) => {
+  const el = entryArea()
+  el.value = t
+  el.dispatchEvent(new Event('input', { bubbles: true }))
+}
+// 要断言 preventDefault 是否被吃必须自造 cancelable 事件——keydown 帮手
+// 的默认形态 cancelable:false，defaultPrevented 恒 false 不可证
+const keydownCancelable = (el, key) => {
+  const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+  el.dispatchEvent(ev)
+  return ev
+}
 
 beforeEach(() => {
   vi.clearAllMocks()
   musicApi.getLyricCandidates.mockResolvedValue([...CANDIDATES])
   musicApi.getManualLyric.mockResolvedValue(null)
   musicApi.pickManualLyric.mockResolvedValue({ code: 200 })
+  musicApi.setManualLyric.mockResolvedValue({ code: 200 })
   musicApi.clearManualLyric.mockResolvedValue({ code: 200 })
 })
 afterEach(() => {
@@ -372,6 +395,38 @@ describe('LyricPicker：检索条', () => {
     expect(firstSignal.aborted).toBe(true)
   })
 
+  it('manualP 读口同闸：重入掐旧代后，旧代迟到的归一 null 不盖新代已写真值', async () => {
+    // 上一条候选腿钉的 manualP 腿对照：load() 重入重铸 _aborter，旧 signal
+    // 被掐——manualP 的 .catch(()=>null) 把读口失败/未绑过都归一成「正常
+    // 落地 null」，无 !signal.aborted 闸则旧代迟到的 null 会盖掉新代已写
+    // 的真值（manualHit 洗没 → 页脚清除链/文案变体被撤、entry 底稿灌不上）
+    let resolveOld
+    musicApi.getManualLyric
+      .mockReturnValueOnce(new Promise(r => { resolveOld = r })) // 首代读口挂起
+      .mockResolvedValue({ lrc: '[00:01.00]新代手录词', source: 'manual', extId: null, synced: true })
+    mountPicker()
+    await flush()
+    const oldSignal = musicApi.getManualLyric.mock.calls[0][1]
+    expect(oldSignal.aborted).toBe(false)
+    // 改词重检触发 load() 重入（loading 不锁检索条）——旧 _aborter 被掐
+    typeQuery('重入词')
+    submitSearch()
+    await flush()
+    expect(musicApi.getManualLyric).toHaveBeenCalledTimes(2)
+    expect(oldSignal.aborted).toBe(true)
+    // 新代读口已落真值：清除链按 source='manual' 出文案变体
+    expect(document.querySelector('.lp-clear')?.textContent).toBe('清除手动录入的歌词')
+    // 旧代迟到落地（resolve null——读口失败经 .catch(()=>null) 同归此路）：
+    // signal 已 aborted，写位被闸跳过，新代真值不被盖
+    resolveOld(null)
+    await flush()
+    expect(document.querySelector('.lp-clear')?.textContent).toBe('清除手动录入的歌词')
+    // 进 entry 底稿仍是新代词——manualHit 整体未被旧代洗掉
+    click(modeLink())
+    await flush()
+    expect(entryArea().value).toBe('[00:01.00]新代手录词')
+  })
+
   it('候选检索 loading 不锁检索条（busy 闸只盖 pick/clearManual）', async () => {
     musicApi.getLyricCandidates.mockReturnValue(new Promise(() => {})) // 挂起停在检索态
     mountPicker()
@@ -443,6 +498,202 @@ describe('LyricPicker：选定/解绑', () => {
     expect(musicApi.clearManualLyric).toHaveBeenCalledWith('yt_abc')
     expect(w.emitted('applied')).toEqual([['yt_abc']])
     expect(w.emitted('close')).toHaveLength(1)
+  })
+})
+
+describe('LyricPicker：手动录入', () => {
+  it('模式链往返：entry 面板替换检索条+候选列表、草稿保活、aria-label 随模式切', async () => {
+    mountPicker()
+    await flush()
+    // 页脚恒渲染：无手动绑定时模式链也在（.lp-mode——.lp-clear 仍缺席）
+    expect(modeLink()?.textContent).toBe('手动录入歌词')
+    expect(document.querySelector('.lp-clear')).toBeNull()
+    click(modeLink())
+    await flush()
+    // entry 面板接管主区：textarea 在场且聚焦，检索条/候选列表退场
+    expect(entryArea()).toBeTruthy()
+    expect(entryArea().getAttribute('aria-label')).toBe('歌词文本')
+    expect(document.activeElement).toBe(entryArea())
+    expect(searchInput()).toBeNull()
+    expect(document.querySelector('.lp-list')).toBeNull()
+    expect(dialogEl().getAttribute('aria-label')).toBe('手动录入歌词')
+    expect(modeLink().textContent).toBe('返回候选列表')
+    typeEntry('[00:01.00]一行\n[00:04.00]二行')
+    await flush()
+    // 往返候选列表草稿不清——entryText 挂 data 不随模式收
+    click(modeLink())
+    await flush()
+    expect(rowEls()).toHaveLength(3)
+    expect(dialogEl().getAttribute('aria-label')).toBe('手动匹配歌词')
+    click(modeLink())
+    await flush()
+    expect(entryArea().value).toBe('[00:01.00]一行\n[00:04.00]二行')
+  })
+
+  it('保存 → setManualLyric {id,lrc} → applied+close+成功 toast', async () => {
+    const w = mountPicker()
+    await flush()
+    click(modeLink())
+    await flush()
+    typeEntry('词文一行\n词文二行')
+    await flush()
+    click(entrySave())
+    await flush()
+    expect(musicApi.setManualLyric).toHaveBeenCalledWith({ id: 'yt_abc', lrc: '词文一行\n词文二行' })
+    expect(w.emitted('applied')).toEqual([['yt_abc']])
+    expect(w.emitted('close')).toHaveLength(1)
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('已保存'), 'success')
+  })
+
+  it('空白/纯空白 entryText 保存键禁用；saveEntry 内闸同防', async () => {
+    mountPicker()
+    await flush()
+    click(modeLink())
+    await flush()
+    expect(entrySave().disabled).toBe(true)
+    typeEntry('   ')
+    await flush()
+    expect(entrySave().disabled).toBe(true)
+    // jsdom 不挡 disabled 点击——方法内的 !entryText.trim() 闸是真防线
+    click(entrySave())
+    await flush()
+    expect(musicApi.setManualLyric).not.toHaveBeenCalled()
+    typeEntry('有词')
+    await flush()
+    expect(entrySave().disabled).toBe(false)
+  })
+
+  it('busy（保存在飞）期模式链/清除链/保存键/textarea 全闸，Esc 关窗失效', async () => {
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: '[00:01]x', source: 'kugou', extId: 'k_1', synced: true,
+    })
+    let resolveSave
+    musicApi.setManualLyric.mockReturnValue(new Promise(r => { resolveSave = r }))
+    const w = mountPicker()
+    await flush()
+    click(modeLink())
+    await flush()
+    typeEntry('词')
+    await flush()
+    click(entrySave())
+    await flush()
+    expect(entrySave().disabled).toBe(true)
+    expect(entryArea().disabled).toBe(true)
+    expect(modeLink().disabled).toBe(true)
+    expect(document.querySelector('.lp-clear').disabled).toBe(true) // 清除链同闸
+    keydown(dialogEl(), 'Escape')
+    expect(w.emitted('close')).toBeUndefined()
+    resolveSave({ code: 200 })
+    await flush()
+    expect(w.emitted('applied')).toEqual([['yt_abc']])
+    expect(w.emitted('close')).toHaveLength(1)
+  })
+
+  it('已绑手录词（source:manual）：清除链文案变体 + 进 entry 预填绑定词作底稿', async () => {
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: '[00:01.00]旧手录词', source: 'manual', extId: null, synced: true,
+    })
+    mountPicker()
+    await flush()
+    expect(document.querySelector('.lp-clear')?.textContent).toBe('清除手动录入的歌词')
+    click(modeLink())
+    await flush()
+    expect(entryArea().value).toBe('[00:01.00]旧手录词')
+    // 底稿只预填一次（_entrySeeded）：改成自己的稿往返不被灌回
+    typeEntry('改过的词')
+    await flush()
+    click(modeLink()) // 回候选
+    await flush()
+    click(modeLink()) // 再进 entry
+    await flush()
+    expect(entryArea().value).toBe('改过的词')
+  })
+
+  it('候选源绑定的清除链仍是「恢复自动匹配」文案；外源词同样可作 entry 底稿', async () => {
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: '[00:01]x', source: 'kugou', extId: 'k_9', synced: true,
+    })
+    mountPicker()
+    await flush()
+    expect(document.querySelector('.lp-clear')?.textContent).toBe('恢复自动匹配（解除手动绑定）')
+    click(modeLink())
+    await flush()
+    // 预填不限 'manual' 源——任何源的当前绑定词都可作编辑底稿
+    expect(entryArea().value).toBe('[00:01]x')
+  })
+
+  it('读口先行不候慢腿：候选扇出挂起期进 entry，迟到的手录 hit 照样补灌底稿', async () => {
+    // candidates 慢腿恒挂起（外源扇出 1-45s 的最坏面）——manualHit 是本地
+    // DB 读 ~ms，赋值挂 Promise.all 会被慢腿门控到 settle：修前用户在此时
+    // 窗内秒点「手动录入歌词」撞 manualHit=null 空框（底稿静默落空），页脚
+    // 清除链/文案变体同样被拖延迟
+    musicApi.getLyricCandidates.mockReturnValue(new Promise(() => {}))
+    let resolveManual
+    musicApi.getManualLyric.mockReturnValue(new Promise(r => { resolveManual = r }))
+    mountPicker()
+    await flush()
+    // 读口未回 + 候选挂起期秒进 entry——模式链只闸 busy 不闸 loading
+    click(modeLink())
+    await flush()
+    expect(entryArea().value).toBe('') // 此刻尚无底稿可灌
+    expect(document.querySelector('.lp-clear')).toBeNull() // hit 未落，清除链未现
+    // 读口落地：manualHit 写位 + maybeSeedEntry 补灌——全程不等候选慢腿
+    resolveManual({ lrc: '[00:01.00]手录底稿', source: 'manual', extId: null, synced: true })
+    await flush()
+    expect(entryArea().value).toBe('[00:01.00]手录底稿')
+    expect(document.querySelector('.lp-clear')?.textContent).toBe('清除手动录入的歌词')
+  })
+
+  it('保存撞 400 → pickError 内联留窗改稿；其它错误 → error toast', async () => {
+    const err = new Error('歌词内容为空')
+    err.response = { status: 400, data: { message: '歌词内容为空' } }
+    musicApi.setManualLyric.mockRejectedValueOnce(err)
+    const w = mountPicker()
+    await flush()
+    click(modeLink())
+    await flush()
+    typeEntry('词')
+    await flush()
+    click(entrySave())
+    await flush()
+    expect(document.querySelector('.lp-pickerr')?.textContent).toBe('歌词内容为空')
+    expect(w.emitted('applied')).toBeUndefined()
+    expect(w.emitted('close')).toBeUndefined()
+    expect(entryArea()).toBeTruthy() // 窗留在 entry 态可改稿
+    // 200 体内的业务码 400（bizCode 打标）同样走内联
+    const biz = new Error('绑定歌词失败')
+    biz.bizCode = 400
+    musicApi.setManualLyric.mockRejectedValueOnce(biz)
+    click(entrySave())
+    await flush()
+    expect(document.querySelector('.lp-pickerr')?.textContent).toBe('绑定歌词失败')
+    expect(w.emitted('applied')).toBeUndefined()
+    // 非 400 → error toast，仍留窗
+    musicApi.setManualLyric.mockRejectedValueOnce(new Error('boom'))
+    click(entrySave())
+    await flush()
+    expect(toast).toHaveBeenCalledWith('boom', 'error')
+    expect(w.emitted('applied')).toBeUndefined()
+    expect(w.emitted('close')).toBeUndefined()
+  })
+
+  it('entry 态 ↑↓ 不被行导航抢（preventDefault 未吃、焦点留 textarea）；candidates 态 ↓ 照常移焦行', async () => {
+    mountPicker()
+    await flush()
+    // 对照组：candidates 态 ↓ 被行导航消费——preventDefault + 焦点落首行
+    const ev0 = keydownCancelable(dialogEl(), 'ArrowDown')
+    expect(ev0.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(rowEls()[0])
+    click(modeLink())
+    await flush()
+    expect(document.activeElement).toBe(entryArea())
+    // entry 态 textarea 内的 ↑↓ 是文本编辑键——行导航不吃
+    const ev1 = keydownCancelable(entryArea(), 'ArrowDown')
+    expect(ev1.defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(entryArea())
+    const ev2 = keydownCancelable(entryArea(), 'ArrowUp')
+    expect(ev2.defaultPrevented).toBe(false)
+    expect(document.activeElement).toBe(entryArea())
   })
 })
 
@@ -545,6 +796,23 @@ describe('musicApi：手动词绑定契约', () => {
 
     http.post.mockResolvedValueOnce({ code: 400 })
     await expect(real.pickManualLyric({ id: 's1', extId: 'x' }))
+      .rejects.toMatchObject({ bizCode: 400 })
+  })
+
+  it('setManualLyric：POST 体 {id,lrc}；hit 归一与 bizCode 闸同 pickManualLyric', async () => {
+    const real = (await vi.importActual('../../src/api/music.js')).musicApi
+    http.post.mockResolvedValueOnce({
+      code: 200,
+      // 手录回包：source='manual'、extId 读口归一 null（库内 'manual' 占位不外透）
+      hit: { lrc: '手录词', plain: '手录词', source: 'manual', extId: null, synced: false }
+    })
+    const hit = await real.setManualLyric({ id: 's1', lrc: '手录词' })
+    expect(http.post).toHaveBeenLastCalledWith('/lyric/manual',
+      { id: 's1', lrc: '手录词' }, expect.anything())
+    expect(hit).toMatchObject({ source: 'manual', extId: null, synced: false })
+
+    http.post.mockResolvedValueOnce({ code: 400 })
+    await expect(real.setManualLyric({ id: 's1', lrc: '  ' }))
       .rejects.toMatchObject({ bizCode: 400 })
   })
 

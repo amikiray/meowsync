@@ -13,7 +13,7 @@
         class="atp-dialog lp-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="手动匹配歌词"
+        :aria-label="mode === 'entry' ? '手动录入歌词' : '手动匹配歌词'"
         tabindex="-1"
         @click.stop
         @keydown="onDialogKeydown"
@@ -30,6 +30,7 @@
           ><PixelIcon name="close" :size="13" /></button>
         </div>
 
+        <template v-if="mode === 'candidates'">
         <!-- 检索条：改词重检候选池。词与自动派生口径同串（预填词回车）走自动
              形态入池；词偏离自动口径才走手动形态——title=整串用户词、
              artist=''，服务端 title/artist 本是自由检索词（candQueryForms
@@ -100,17 +101,52 @@
             </button>
           </div>
         </div>
+        </template>
+
+        <!-- 手动录入面板：粘词直存手动绑定（与候选点名同一写口同一优先级，
+             保存即 source='manual'）。textarea 内 ↑↓ 留给文本编辑——
+             onDialogKeydown 的行导航只在 candidates 态启用 -->
+        <div v-if="mode === 'entry'" class="lp-entry">
+          <div class="lp-entry-field">
+            <textarea
+              ref="entryEl"
+              v-model="entryText"
+              aria-label="歌词文本"
+              placeholder="逐行粘贴歌词——带 [mm:ss.xx] 时间戳即滚动词，无时间戳按纯文本显示"
+              spellcheck="false"
+              :disabled="busy || !song0?.id"
+            ></textarea>
+          </div>
+          <p class="lp-hint">保存为手动录入词——压过自动匹配，可清除恢复</p>
+          <div class="lp-entry-actions">
+            <button
+              type="button"
+              class="ink-btn ink-btn--sm"
+              :disabled="busy || !song0?.id || !entryText.trim()"
+              @click="saveEntry"
+            >保存</button>
+          </div>
+        </div>
 
         <p v-if="pickError" class="lp-pickerr" role="alert">{{ pickError }}</p>
 
-        <!-- 已存在手动绑定才露「恢复自动匹配」：解绑后词载链回落自动级联 -->
-        <div v-if="hasManual" class="lp-foot">
+        <!-- 页脚恒渲染：模式链 candidates↔entry 往返（entryText 草稿挂 data
+             保活）；第二链只在已有手动绑定时露——手录行（source='manual'）
+             与候选绑定行共用解除语义，文案按绑定型分 -->
+        <div class="lp-foot">
           <button
+            type="button"
+            class="lp-mode"
+            :disabled="busy"
+            @click="toggleEntryMode"
+          >{{ mode === 'entry' ? '返回候选列表' : '手动录入歌词' }}</button>
+          <button
+            v-if="hasManual"
             type="button"
             class="lp-clear"
             :disabled="busy"
             @click="clearManual"
-          >恢复自动匹配（解除手动绑定）</button>
+          >{{ manualHit?.source === 'manual' ? '清除手动录入的歌词' : '恢复自动匹配（解除手动绑定）' }}</button>
         </div>
       </div>
     </div>
@@ -150,9 +186,15 @@ export default {
       candidates: [],
       loading: true,
       loadFailed: '',
-      hasManual: false,
+      // 现有手动绑定整 hit（load 读口存整不只存 boolean——页脚清除链按
+      // source 分文案、entry 预填拿 lrc 底稿都靠它）；null=未绑过
+      manualHit: null,
       busy: false,
       pickError: '',
+      // 双模式：'candidates'=候选词源点名 / 'entry'=手动录入粘贴。
+      // entryText 草稿挂 data——模式往返不清稿，close 才弃
+      mode: 'candidates',
+      entryText: '',
       // 检索框现值——开窗预填自动派生词（mounted 置），提交后保留作
       // 「当前检索词」读数不另开指示条
       query: '',
@@ -164,6 +206,9 @@ export default {
   computed: {
     songName() {
       return this.song0?.name || this.song0?.title || ''
+    },
+    hasManual() {
+      return Boolean(this.manualHit)
     },
     // 「恢复默认」只在词偏离自动派生口径时露——trim 后比较，尾部空格不唤醒
     isDefaultQuery() {
@@ -314,17 +359,29 @@ export default {
       }
       // 候选扇出 + 现有绑定读口并行开跑。两条腿都套 Promise.resolve() 再起——
       // 桩缺席（测试/契约漂移）的同步 TypeError 落进 promise 链才被 catch
-      // 兜住；读口失败归 false（页脚「恢复自动匹配」藏起），候选失败归
+      // 兜住；读口失败归 null（页脚清除链藏起），候选失败归
       // loadFailed 错误态——「没绑过」与「检索挂了」是两种结局不能混
       const manualP = Promise.resolve()
         .then(() => musicApi.getManualLyric(song.id, signal))
-        .then(hit => Boolean(hit)).catch(() => false)
+        .catch(() => null)
+        .then(hit => {
+          // 读口先行不候慢腿：编辑主路径开窗秒进也要有底稿——本地 DB 读
+          // ~ms 的 hit 若挂 Promise.all 等外源扇出（1-45s）才赋值，秒进
+          // entry 的用户会撞上 manualHit=null 的空框。落地即写 manualHit
+          // 并补一次预填（maybeSeedEntry 自带 mode/幂等双闸），页脚清除链
+          // 与文案变体同样随它先现不候候选。abort 复查照旧——关窗/重载不回写
+          if (!signal.aborted) {
+            this.manualHit = hit || null
+            this.maybeSeedEntry()
+          }
+        })
       const candP = Promise.resolve()
         .then(() => musicApi.getLyricCandidates(feed, signal))
         .then(list => ({ list })).catch(err => ({ err }))
-      const [hasManual, candResult] = await Promise.all([manualP, candP])
+      // Promise.all 只保「load() resolve 时两腿俱寂」的时序不变量（卸载/测试
+      // 语义照旧）——manualHit 的赋值早已挂在 manualP 自己的 then 链上
+      const [, candResult] = await Promise.all([manualP, candP])
       if (signal.aborted) return
-      this.hasManual = hasManual
       if (candResult.err) {
         const e = candResult.err
         // 中止错误（关窗/重载拆掉在飞请求）不入错误态——窗可能已在收
@@ -376,6 +433,54 @@ export default {
         this.busy = false
       }
     },
+    // entry 底稿预填闸（toggleEntryMode 与 load 的 manualP 读口共用同一份
+    // 口径——两边同闸不复制）：任何源的当前绑定词都可作编辑底稿（保存即转
+    // source='manual'）。mode 闸保证「人已进 entry」才灌——读口先到而人还
+    // 在候选列表时只留 manualHit，待模式链进 entry 由 toggle 那侧灌；
+    // _entrySeeded 旗保证只预填一次——往返模式/迟到读口都不把用户已改/已
+    // 清的稿灌回
+    maybeSeedEntry() {
+      if (this.mode !== 'entry' || this._entrySeeded || this.entryText || !this.manualHit?.lrc) return
+      this.entryText = this.manualHit.lrc
+      this._entrySeeded = true
+    },
+    // 模式链往返：candidates ↔ entry。busy（绑定/保存在飞）期模式也锁——
+    // 切走面板结果落点还在，但控件语境换掉会误导「刚才那发落在哪」
+    toggleEntryMode() {
+      if (this.busy) return
+      if (this.mode === 'entry') {
+        this.mode = 'candidates'
+        this.pickError = ''
+        return
+      }
+      this.mode = 'entry'
+      this.pickError = ''
+      this.maybeSeedEntry()
+      this.$nextTick(() => this.$refs.entryEl?.focus({ preventScroll: true }))
+    },
+    // 手录词保存：POST /lyric/manual {id,lrc} 落绑定 → applied 上行（父链
+    // 热重载词载链）。400（空词/全元行/歧义等语义化拒收）内联留窗改稿；
+    // 其余错误出 toast 不关窗——草稿还在，用户可改可退
+    async saveEntry() {
+      if (this.busy || !this.song0?.id || !this.entryText.trim()) return
+      this.busy = true
+      this.pickError = ''
+      try {
+        await musicApi.setManualLyric({ id: this.song0.id, lrc: this.entryText })
+        toast('已保存手动录入的歌词', 'success')
+        this.$emit('applied', this.song0.id)
+        this.$emit('close')
+      } catch (e) {
+        const status = e?.response?.status ?? e?.bizCode
+        if (status === 400) {
+          this.pickError = apiErrorMessage(e)
+        } else {
+          toast(apiErrorMessage(e), 'error')
+        }
+      } finally {
+        this.busy = false
+      }
+    },
     requestClose() {
       // busy 期关窗通道全熄：绑定提交在飞，关了也没有结果落点
       if (this.busy) return
@@ -399,8 +504,10 @@ export default {
         return
       }
       trapTabKeydown(e)
-      // ↑↓ 在候选行间循环移焦（pg-menu 同律，items 选择器换成本窗行类）
-      cycleMenuItems(e, '.lp-row:not([disabled])')
+      // ↑↓ 在候选行间循环移焦（pg-menu 同律，items 选择器换成本窗行类）——
+      // 仅 candidates 态启用：entry 态 textarea 里的 ↑↓ 是文本编辑键，
+      // 抢去导航会吃掉光标移行
+      if (this.mode === 'candidates') cycleMenuItems(e, '.lp-row:not([disabled])')
     }
   }
 }
@@ -540,11 +647,64 @@ export default {
   font-size: 11px;
   color: var(--accent-magenta-ink, var(--ink));
 }
+/* 录入面板：与候选列表同槽位（flex:1 吃饱弹体）。文本域盒是 pg-field
+   同族发丝盒+focus-within 环的多行移植——全局 pg-field 锁 36px 单行高
+   用不了，发丝/环同款自写；字档随弹内 mono 11px 读数律 */
+.lp-entry {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  overflow-y: auto;
+}
+.lp-entry-field {
+  flex: none;
+  border: var(--hairline);
+  background: var(--paper);
+}
+.lp-entry-field:focus-within { outline: 2px solid currentColor; outline-offset: -1px; }
+.lp-entry-field textarea {
+  display: block;
+  width: 100%;
+  height: min(200px, 34vh); /* 弹体 420px 帽内留头/脚/钮位；矮屏随视口收 */
+  overflow-y: auto;
+  resize: none; /* 弹内可滚盒——拖柄改的是盒高不改需求，还会顶出页脚 */
+  background: transparent;
+  border: 0;
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink);
+  outline: none;
+}
+.lp-entry-field textarea::placeholder { color: var(--ink-64); }
+.lp-entry-field textarea:disabled { opacity: .45; }
+@media (pointer: coarse) {
+  /* iOS 聚焦防缩放与 lp-search-field 同律：<16px 触发整页 zoom */
+  .lp-entry-field textarea { font-size: 16px; }
+}
+/* 提示行：lp-state 同款像素风小字（mono 11px ink-64），左对齐收边距 */
+.lp-hint {
+  flex: none; /* 极端矮窗下不被 .lp-entry 的 flex 收缩压变形 */
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-64);
+}
+.lp-entry-actions {
+  flex: none; /* 同 lp-hint——保存钮行保有形 */
+  display: flex;
+  justify-content: flex-end;
+}
 .lp-foot {
   border-top: var(--hairline-soft);
   flex: none;
 }
-.lp-clear {
+/* 模式链与清除链同款的居中弱墨文本钮 */
+.lp-clear, .lp-mode {
   display: block;
   width: 100%;
   padding: 8px 12px;
@@ -556,10 +716,10 @@ export default {
   text-align: center;
   cursor: pointer;
 }
-.lp-clear:hover:not(:disabled) { color: var(--ink); }
-.lp-clear:focus-visible {
+.lp-clear:hover:not(:disabled), .lp-mode:hover:not(:disabled) { color: var(--ink); }
+.lp-clear:focus-visible, .lp-mode:focus-visible {
   outline: 1px solid var(--ink);
   outline-offset: -1px;
 }
-.lp-clear:disabled { opacity: .45; cursor: default; }
+.lp-clear:disabled, .lp-mode:disabled { opacity: .45; cursor: default; }
 </style>

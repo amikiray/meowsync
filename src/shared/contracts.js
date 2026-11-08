@@ -68,15 +68,28 @@ export const songMetaBody = z.looseObject({
   )
 });
 
-// POST /lyric/manual：手选词源绑定。id 是本站轨道/词源键（形态集合由
-// 路由层 SONG_ID_RES 把关——netease 数字/file_/qq_/bv_/yt_/ext 词源 id），
-// extId 是外源词源 id（EXT_LYRIC_ID_STRICT_RE 在路由层），token 是词源
-// 私有取词凭证（kugou accesskey——候选池透出，pick 时原样回传；上限
-// 200 与 fetchByExtId 的 /^[\w-]{1,200}$/ 收口同口径，超长在服务层必拒）
-export const lyricManualPickBody = z.looseObject({
+// POST /lyric/manual 并集契约：点名支 {id, extId, token?} 与手录支
+// {id, lrc} 收在同一端点同桶同 CSRF 闸。id 是本站轨道/词源键（形态
+// 集合由路由层 SONG_ID_RES 把关——netease 数字/file_/qq_/bv_/yt_/ext
+// 词源 id），extId 是外源词源 id（EXT_LYRIC_ID_STRICT_RE 在路由层），
+// token 是词源私有取词凭证（kugou accesskey——候选池透出，pick 时
+// 原样回传；上限 200 与 fetchByExtId 的 /^[\w-]{1,200}$/ 收口同口径，
+// 超长在服务层必拒）。extId/lrc 互斥与双缺判定带业务语义（歧义
+// 400「extId 与 lrc 不可同发」/双缺 400「缺少 extId 或 lrc」），
+// 由路由层给语义化文案；schema 只收形状与体量。lrc 字帽 128K 字
+// （≈1500+ 行词，10× 真实体量头量，超限整拒不截断——半截词比
+// 「取词失败」更误导）——必须收在路由层 POST 体帽
+// （MANUAL_LYRIC_MAX_CHARS+64K=576K 字节）内：最坏 CJK UTF-8 ~384K
+// 字节加 JSON 转义恒小于体帽，超帽吃语义化 schema 400 而非笼统
+// 413——若同 pick 支 512K 字帽，CJK ~192K 字先撞 413，schema 400
+// 永远触达不到（pick 支上游取回体量闸不在此——路由层
+// MANUAL_LYRIC_MAX_CHARS 512K 照旧）。空串/全空白/全元行不在这里
+// 拒——路由层判 400「歌词内容为空」语义更诚实
+export const lyricManualBody = z.looseObject({
   id: z.union([z.string().min(1).max(200), z.number().int().positive()]),
-  extId: z.string().min(1).max(200),
-  token: z.string().max(200).optional()
+  extId: z.string().min(1).max(200).optional(),
+  token: z.string().max(200).optional(),
+  lrc: z.string().max(128 * 1024).optional()
 });
 
 // POST /unlock/manual：手选媒体源绑定。id 是本站轨道 id（网易数值或

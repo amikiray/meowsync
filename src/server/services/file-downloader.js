@@ -1608,10 +1608,16 @@ async function downloadLyrics(songId, outputPath, signal, providerData) {
       // 外源产物落盘留痕：补轴词/外源同步词与官方词同形无法区分词源——
       // 首部插 LRC 元行（[re:]=制作工具、[ve:]=版本，标准 id 标签位）把
       // extId/补轴方式烙进工件。parseLrcLines/mergeLrcTrans/前端
-      // parseLyrics 只认时间戳行——元行各层透传无副作用
-      text = `[re:MeowSync ${hit.extId}]`
+      // parseLyrics 只认时间戳行——元行各层透传无副作用。
+      // 烙记指针 extId || source：外源行 extId 恒在场（行为逐位不变）；
+      // 手录绑定行（source='manual'）读口 extId 已归 null——烙 source
+      // 成 [re:MeowSync manual]，工件照样留痕「词是人录的」
+      text = `[re:MeowSync ${hit.extId || hit.source}]`
         + `${alignedBy ? `\n[ve:align-${alignedBy}]` : ''}\n${text}`;
-      // AI 译文缓存键同样挂 extId——ai.js 词源白名单扩展后下载链零改动受益
+      // AI 译文缓存键同样挂 extId——ai.js 词源白名单扩展后下载链零改动受益。
+      // 手录行 extId=null：song_id = NULL 恒无行 → ?.tlyric → || '' 安全
+      // （'manual' 本不在 /ai 词源白名单，有键也读不出——null 是更诚实的
+      // 「无缓存键」形态）
       const extTrans = lyricAiRepo.getCachedTranslation(hit.extId)?.tlyric || '';
       const written = writeLrcFile(mergeLrcTrans(text, extTrans));
       // 补轴产物的质量档透出给调用方/日志（alignedBy='llm'|'heuristic'）

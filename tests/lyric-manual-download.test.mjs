@@ -140,3 +140,30 @@ test('downloadLyrics：绑定行词文空白 → 落回级联（手动层不锁�
   assert.equal(extCalls.length, 1, '空白绑定行应落回级联');
   assert.equal(readFileSync(out, 'utf-8'), '[re:MeowSync lrclib_casc]\n[00:01.00]级联词');
 });
+
+test('downloadLyrics：手录绑定行（source=manual，ext_id 占位读口归 null）→ 烙 [re:MeowSync manual]', async () => {
+  // 手录支落库形态：source='manual'、ext_id 字面量 'manual'（NOT NULL
+  // 列占位）——读口 getManual 归一成 extId=null，落盘烙记走
+  // hit.extId || hit.source 兜底成 'manual'；AI 译文键 getCachedTranslation
+  // (null) SQL = NULL 恒无行 → || '' 安全
+  bind('yt_typedman001', {
+    extId: 'manual', source: 'manual',
+    lrc: '[00:01.00]手录词\n[00:02.00]手录词二',
+    plain: '手录词\n手录词二', synced: true,
+  });
+  extCalls.length = 0;
+  verifyCalls.length = 0;
+  neCalls.length = 0;
+  const out = outFor('manual-typed');
+  const r = await fd.downloadLyrics('yt_typedman001', out, null, {
+    youtube: { videoId: 'typedman001', title: 't', author: 'a' },
+  });
+  assert.equal(r.path, out);
+  // 首行烙 [re:MeowSync manual]（归一后形态），词文是手录行词文
+  // ——不是级联桩的「级联词」也不是网易桩词
+  assert.equal(readFileSync(out, 'utf-8'),
+    '[re:MeowSync manual]\n[00:01.00]手录词\n[00:02.00]手录词二');
+  assert.equal(extCalls.length, 0, '手录绑定在场不该触发外源级联');
+  assert.equal(verifyCalls.length, 0, '手录终审不该被归属核验复核');
+  assert.equal(neCalls.length, 0, 'yt_ 支路的网易 lyric 端点也不该碰');
+});

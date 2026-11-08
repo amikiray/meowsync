@@ -1260,6 +1260,7 @@ export function usePlayer({
         currentLyricIndex.value = 0
         lyricOffsetMs.value = 0
         lyricOwnerKey.value = null
+        lyricOwnerManual = false // 「屏上词=手动绑定」账随词态同清——与 ownerKey 一本账
         if (currentAbortController === myController) currentAbortController = null
         savePlayerStateToStorage()
       }
@@ -1318,6 +1319,10 @@ export function usePlayer({
       // 失配不再碰锁，这里不清则 lyricFetching 卡 true，新曲工具条
       // 死锁到旧请求 settle 才放
       lyricFetching.value = false
+      // 「屏上词来自手动绑定」账随新加载代清零——本代尚未判词属前不背
+      // 旧代的账；手动支命中时 applyExternalLyricHit 会在落账点重写它
+      // （不复位则旧代手动终态泄漏进本代，align 补发闸错跳/错放）
+      lyricOwnerManual = false
       // loadingLyrics 顶部置位（旧版散在各支 try 内）：hydrateMatchBinding
       // 的 RTT 窗内旧词仍挂屏上且无加载态——顶置让窗内即进 loading。
       // 终态各支 try/finally 照旧复位；stale 早退留给新代（或看门狗
@@ -1558,6 +1563,11 @@ export function usePlayer({
       if (admit && !admit({ synced, rows })) return { applied: false, synced, rows }
       lyricOffsetMs.value = meta?.offsetMs ?? 0
       lyricOwnerKey.value = rows.length ? extLyricId : null
+      // 「屏上词=手动绑定」账落位（manual 支=手动匹配点名/手录词——用户
+      // 显式选定即终态）：alignCurrentLyrics 补发闸凭它整跳 postProcess；
+      // 外源/自动支 manual=false 同点复位——手动「获取歌词」盖掉手动绑
+      // 定词后旧账不残留
+      lyricOwnerManual = manual
       lyrics.value = rows
       currentLyricIndex.value = synced ? 0 : -1
       const seq = ++lyricProcSeq
@@ -2072,6 +2082,13 @@ export function usePlayer({
     // 写的是「正在显示的这份词」的校准，不会跨歌写污。无词源曲不给校准
     const LYRIC_OFFSET_MAX = 5 * 60 * 1000
     const lyricOwnerKey = ref(null)
+    // 「屏上这份词来自手动绑定（用户显式选定/手录）」持久账：手动绑定词
+    // =用户终审——postProcess 任何入点都不许再验/再贴（核验否决会藏词+
+    // 触发 rematch、翻译腿会按时间窗把上游译文错贴进用户词文）。加载期
+    // skipVerify 与 alignCurrentLyrics 补发期整跳同一份语义。plain let
+    // （非 ref）：只被词务闭包读，不上屏——写位在 applyExternalLyricHit
+    // 落账点，复位在 loadLyrics 新代顶部
+    let lyricOwnerManual = false
     let lyricOffsetSaveTimer = null
     let pendingLyricSave = null
     const flushLyricOffsetSave = () => {
@@ -2217,8 +2234,12 @@ export function usePlayer({
         startLyricSync()
         // 纯文本批次此前在 postProcess「无有限戳无挂载点」闸早退，AI
         // 核验/翻译永久错过——补轴成行集有戳后按原词属主键重发一轮补位。
-        // ownsLyric 归属闸要求 lyricOwnerKey 非空：已 null 化就不发
-        if (lyricOwnerKey.value) {
+        // ownsLyric 归属闸要求 lyricOwnerKey 非空：已 null 化就不发。
+        // 手动绑定词（lyricOwnerManual）整跳——用户显式选定/手录的词即
+        // 终审：补发不带 skipVerify 的一轮会让 verify 腿否决藏词+触发
+        // rematch、translate 腿拉上游译文按时间窗错贴进用户词文；加载期
+        // skipVerify 与这里整跳同一份语义
+        if (lyricOwnerKey.value && !lyricOwnerManual) {
           void postProcessLyrics(song, lyricOwnerKey.value, seq)
             .catch(e => console.warn('AI 歌词后处理异常:', e))
         }

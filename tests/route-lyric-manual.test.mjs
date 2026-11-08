@@ -1,6 +1,8 @@
 // routes/lyric-manual.js 冒烟：GET 未绑 404 / POST 点名绑定（服务端按
-// extId 重取词文整行落库——kugou_ 须携 token=accesskey）/ DELETE 幂等
-// 解绑 / id·extId 白名单闸 / CSRF 写闸 / 写桶限流。
+// extId 重取词文整行落库——kugou_ 须携 token=accesskey）/ POST 手录绑定
+// （{id, lrc} 词文即用户文本零上游跳——synced ≥2 戳行判定、\r\n/Cf 归一、
+// ext_id 'manual' 占位读口归 null）/ DELETE 幂等解绑 / id·extId 白名单闸 /
+// CSRF 写闸 / 写桶限流。
 // 真库 + 真 service + fetch 桩——绑定持久化语义桩测不出。
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,10 +23,11 @@ seed('../src/server/lib/ai.js', {
 });
 
 const svc = require('../src/server/services/lyric-external.js');
-let app, repo;
+let app, repo, getDb;
 before(() => {
   app = require('../src/server/routes/lyric-manual.js');
   repo = require('../src/server/repositories/lyricManual.js');
+  getDb = require('../src/server/db/client.js').getDb;
 });
 after(() => {
   delete process.env.TRUST_PROXY;
@@ -81,10 +84,12 @@ test('POST /lyric/manual 入参闸：坏 id/坏 extId/缺键 → 400；异源 Or
   assert.equal((await post({ id: 'bad id', extId: 'lrclib_1' })).status, 400);
   assert.equal((await post({ id: '880101', extId: 'spotify_1' })).status, 400);   // 源白名单外
   assert.equal((await post({ id: '880101', extId: 'lrclib_../../x' })).status, 400); // 脏尾段
-  assert.equal((await post({ id: '880101' })).status, 400);                      // 缺 extId（schema）
+  assert.equal((await post({ id: '880101' })).status, 400);                      // extId/lrc 双缺 → 400
   assert.equal((await post({ extId: 'lrclib_1' })).status, 400);                 // 缺 id
-  // CSRF：异源 Origin 的写请求 403；DELETE 同闸
+  // CSRF：异源 Origin 的写请求 403——pick/手录两支同闸；DELETE 同闸
   assert.equal((await post({ id: '880101', extId: 'lrclib_1' },
+    nextIp(), { origin: 'http://evil.example' })).status, 403);
+  assert.equal((await post({ id: '880101', lrc: '[00:01.00]词' },
     nextIp(), { origin: 'http://evil.example' })).status, 403);
   assert.equal((await del('880101', nextIp(), { origin: 'http://evil.example' })).status, 403);
   // GET 是只读端点——异源 Origin 不拦（与全站 GET 同口径）
@@ -234,6 +239,179 @@ test('写桶限流：lyric-manual:write 15/min——第 16 发 429', async () =>
   last = await json(await post({ id: '880108', extId: 'spotify_bad' }, ip));
   assert.equal(last.status, 429);
   assert.equal(last.body.code, 429);
+  // 手录支同写桶——桶满后 {id,lrc} 也 429（限流在分支判定之前）
+  assert.equal((await post({ id: '880108', lrc: '词' }, ip)).status, 429);
   // DELETE 与 POST 共桶——写配额已尽的 IP 上 DELETE 也 429
   assert.equal((await del('880108', ip)).status, 429);
+});
+
+// ── 手录支（{id, lrc}）：词文即用户文本零上游跳 ──
+
+test('POST 手录 LRC（≥2 戳行）→ 200：source=manual / extId 读口 null / synced=true / plain 剥戳滤元行', async () => {
+  const ip = nextIp();
+  calls.length = 0;
+  const lrc = '[ti:手录题]\n[ar:手录人]\n[00:01.00]录词一\n[00:02.50]录词二\n[00:03.00]录词三';
+  const r = await json(await post({ id: '880120', lrc }, ip));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.code, 200);
+  assert.equal(r.body.hit.source, 'manual');
+  assert.equal(r.body.hit.extId, null);            // 无外源指针——读口归一后形态直回
+  assert.equal(r.body.hit.synced, true);           // 3 戳行 → 滚动词
+  assert.equal(r.body.hit.lrc, lrc);               // 词文原样整存（元行保留在 lrc 里）
+  assert.equal(r.body.hit.plain, '录词一\n录词二\n录词三'); // plain 剥戳+滤元行
+  // 持久层：ext_id 列 NOT NULL——库内以字面量 'manual' 占位；
+  // 读口 getManual 归一成 null 再透（占位记永不外泄）
+  const raw = getDb().prepare(
+    'SELECT ext_id, source, synced FROM song_lyric_manual WHERE song_id = ?').get('880120');
+  assert.equal(raw.ext_id, 'manual');
+  assert.equal(raw.source, 'manual');
+  assert.equal(raw.synced, 1);
+  const row = repo.getManual('880120');
+  assert.equal(row.extId, null);
+  assert.equal(row.source, 'manual');
+  assert.equal(row.synced, true);
+  assert.equal(row.plain, '录词一\n录词二\n录词三');
+  // GET 回包同形——占位记不透出
+  const g = await json(await getM('880120', ip));
+  assert.equal(g.status, 200);
+  assert.equal(g.body.hit.extId, null);
+  assert.equal(g.body.hit.source, 'manual');
+  assert.equal(g.body.hit.synced, true);
+  // 零上游跳——手录支一个 fetch 都不该发
+  assert.equal(calls.length, 0);
+});
+
+test('POST 手录纯文本（无戳）→ synced:false，lrc 原样、plain 同文；token 不顶用仍走手录支', async () => {
+  const r = await json(await post({
+    id: '880121', lrc: '纯文一行\n纯文二行', token: 'ak-9',
+  }));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.hit.source, 'manual');
+  assert.equal(r.body.hit.extId, null);
+  assert.equal(r.body.hit.synced, false);          // 无戳 → 静态行兜底
+  assert.equal(r.body.hit.lrc, '纯文一行\n纯文二行');
+  assert.equal(r.body.hit.plain, '纯文一行\n纯文二行');
+  const row = repo.getManual('880121');
+  assert.equal(row.synced, false);
+  assert.equal(row.plain, '纯文一行\n纯文二行');
+});
+
+test('POST 手录散戳单判不翻：正文夹单个 [mm:ss] → synced:false（防一戳吞全文）', async () => {
+  // 无戳行夹一个散戳——若整份判 synced，其余无戳行播放面会被当无词
+  // 吞掉；1 戳行不坐实「这是 LRC」，synced:false 走 plain 静态行兜底
+  const r = await json(await post({
+    id: '880122',
+    lrc: '第一行词\n第二行提到 [01:23] 这个时间\n第三行词',
+  }));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.hit.synced, false);
+  assert.equal(r.body.hit.plain, '第一行词\n第二行提到 [01:23] 这个时间\n第三行词');
+});
+
+test('POST 手录归一化：\\r\\n/裸\\r → \\n、Cf 零宽剥除；空白/全元行/纯戳无词 → 400「歌词内容为空」', async () => {
+  const ip = nextIp();
+  // Windows 粘贴 \r\n、老 Mac 裸 \r 统一成 \n；富文本复制夹带的
+  // ZWSP（\u200B）/BOM（\uFEFF）剥除——不剥会让行首戳失配
+  const r = await json(await post({
+    id: '880123',
+    lrc: '\uFEFF[00:01.00]甲\r\n[00:02.00]乙\r[00:03.00]\u200B丙',
+  }, ip));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.hit.lrc, '[00:01.00]甲\n[00:02.00]乙\n[00:03.00]丙');
+  assert.equal(r.body.hit.plain, '甲\n乙\n丙');
+  assert.equal(r.body.hit.synced, true);           // 归一后 3 戳行 → 滚动词
+  // 全空白（含 Cf 剥完后只剩空白）→ 400
+  const blank = await json(await post({ id: '880123', lrc: '  \n\t\r\n\u200B\uFEFF  ' }, ip));
+  assert.equal(blank.status, 400);
+  assert.equal(blank.body.message, '歌词内容为空');
+  // 空串也走手录支判空（lrc 键在场即 hasLrc）
+  const emptyStr = await json(await post({ id: '880123', lrc: '' }, ip));
+  assert.equal(emptyStr.status, 400);
+  assert.equal(emptyStr.body.message, '歌词内容为空');
+  // 全元行输入——非空白但剥完无词文 → 同文案 400
+  const metaOnly = await json(await post({
+    id: '880123', lrc: '[ti:题]\n[ar:人]\n[al:辑]',
+  }, ip));
+  assert.equal(metaOnly.status, 400);
+  assert.equal(metaOnly.body.message, '歌词内容为空');
+  // 纯戳无词——戳行在但行身无词，plain 剥空 → 400
+  const stampOnly = await json(await post({
+    id: '880123', lrc: '[00:01.00]\n[00:02.00]   ',
+  }, ip));
+  assert.equal(stampOnly.status, 400);
+  assert.equal(stampOnly.body.message, '歌词内容为空');
+  // 400 不落库——前面那次成功绑定仍是当前行
+  assert.equal(repo.getManual('880123').lrc, '[00:01.00]甲\n[00:02.00]乙\n[00:03.00]丙');
+});
+
+test('POST 分支闸：extId+lrc 同发 → 400 歧义不收；lrc 非 string/超帽 → schema 400', async () => {
+  const both = await json(await post({ id: '880124', extId: 'lrclib_1', lrc: '词' }));
+  assert.equal(both.status, 400);
+  assert.match(both.body.message, /不可同发/);
+  const none = await json(await post({ id: '880124' }));
+  assert.equal(none.status, 400);
+  assert.match(none.body.message, /缺少 extId 或 lrc/);
+  // lrc schema 字帽 128K（与 pick 支 512K 库容闸不同源——入参帽须收
+  // 在 POST 体帽字节量内，语义化 400 才恒可达；恰值边界钉在下一例）
+  const over = await json(await post({ id: '880124', lrc: 'a'.repeat(128 * 1024 + 1) }));
+  assert.equal(over.status, 400);
+  // 非 string lrc schema 收（数字/布尔同拒）
+  assert.equal((await post({ id: '880124', lrc: 123 })).status, 400);
+  // 超帽/拒收面零落库
+  assert.equal(repo.getManual('880124'), null);
+});
+
+test('POST 手录 lrc 字帽边界：128K+1 字 CJK → schema 400 不落库；恰 128K 收进手录支', async () => {
+  // 帽值+可达性双钉：CJK 顶格字节账 128K 字 UTF-8 ~384K 字节 < 体帽
+  // 576K——帽若松回 512K 字，~192K 字 CJK 先撞 413，本例 400/200 都
+  // 拿不到（一个笼统 413 盖掉全部语义化判定）
+  const over = await json(await post({
+    id: '880127', lrc: '词'.repeat(128 * 1024 + 1),
+  }));
+  assert.equal(over.status, 400);
+  assert.equal(repo.getManual('880127'), null, 'schema 层拒不落库');
+  // 恰 128K 过帽——单行纯文本走手录支落库（synced:false 兜底）
+  const at = await json(await post({ id: '880127', lrc: '词'.repeat(128 * 1024) }));
+  assert.equal(at.status, 200);
+  assert.equal(at.body.hit.source, 'manual');
+  assert.equal(at.body.hit.synced, false);
+  assert.equal(repo.getManual('880127').lrc.length, 128 * 1024);
+});
+
+test('POST 手录↔点名双向覆盖：同曲同一写桶 upsert，last-write-wins', async () => {
+  const ip = nextIp();
+  reset([
+    ['lrclib.net/api/get/7', () => J({
+      id: 7, trackName: '曲', artistName: '艺人', syncedLyrics: '[00:01.00]点名词',
+    })],
+  ]);
+  // pick → typed：手录压点名绑定
+  assert.equal((await post({ id: '880125', extId: 'lrclib_7' }, ip)).status, 200);
+  assert.equal(repo.getManual('880125').source, 'lrclib');
+  const r2 = await json(await post({
+    id: '880125', lrc: '[00:01.00]手录词一\n[00:02.00]手录词二',
+  }, ip));
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.hit.source, 'manual');
+  const row1 = repo.getManual('880125');
+  assert.equal(row1.source, 'manual');
+  assert.equal(row1.extId, null);
+  assert.match(row1.lrc, /手录词一/);
+  // typed → pick：再点名压手录绑定（同 song_id 主键 upsert）
+  const r3 = await json(await post({ id: '880125', extId: 'lrclib_7' }, ip));
+  assert.equal(r3.status, 200);
+  const row2 = repo.getManual('880125');
+  assert.equal(row2.source, 'lrclib');
+  assert.equal(row2.extId, 'lrclib_7');
+  assert.match(row2.lrc, /点名词/);
+});
+
+test('DELETE 清手录行：删后 repo/GET 均 404，再删幂等 200', async () => {
+  const ip = nextIp();
+  assert.equal((await post({ id: '880126', lrc: '手录词' }, ip)).status, 200);
+  assert.equal(repo.getManual('880126').source, 'manual');
+  assert.equal((await del('880126', ip)).status, 200);
+  assert.equal(repo.getManual('880126'), null);
+  assert.equal((await getM('880126', ip)).status, 404);
+  assert.equal((await del('880126', ip)).status, 200);   // 幂等
 });

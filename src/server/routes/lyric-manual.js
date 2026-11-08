@@ -10,6 +10,10 @@
 //     点名绑定：服务端按 extId 重取词文整行落库（词文必须落库——kugou_
 //     词源 accesskey 不落 extId，无 refetch 通道，token 是 download 唯一
 //     凭证；只存指针重读拿不出词）
+//   POST   /lyric/manual {id, lrc}
+//     手录绑定：词文即用户文本零上游跳——[mm:ss] 戳行 ≥2 判 synced
+//     滚动词，否则按纯文本静态行落库兜底；source 记 'manual'、库内
+//     ext_id 以字面量 'manual' 占位（NOT NULL 列），读口外透 null
 //   DELETE /lyric/manual?id=
 //     解绑：幂等 200（没绑过也回 200——「目标状态=无绑定」已达成）
 // 与 /lyric/external 同挂 /lyric 首段下：首段 'lyric' 在 ALLOWED_APIS
@@ -22,7 +26,8 @@ const { parseJsonBody } = require('../lib/validate');
 const { fail } = require('../lib/http-error');
 const lyricManualRepo = require('../repositories/lyricManual');
 const { searchLyricCandidates, fetchByExtId } = require('../services/lyric-external');
-const { lyricManualPickBody } = require('../../shared/contracts.js');
+const { lyricManualBody } = require('../../shared/contracts.js');
+const { parseLrc, plainLyricLines } = require('../../shared/lrc.js'); // CJS require(ESM)
 const {
   NETEASE_ID_RE, FILE_TRACK_ID_RE, QQ_SONG_ID_RE,
   BV_TRACK_ID_RE, YT_TRACK_ID_RE, EXT_LYRIC_ID_STRICT_RE,
@@ -42,7 +47,10 @@ const songIdOk = (id) => SONG_ID_RES.some(re => re.test(id));
 // 落库词文体量闸（字符数）：pick 是「上游取啥存啥」的整存面——上游被劫/
 // 畸形回包吐出超大载荷时，落库行与 GET 回包都得吞它（上游响应体 2MB
 // 闸在 fetch 层，但单字段仍可逼近）。512K 字已远超真实歌词体量；超限
-// 拒绝不截断——半截词比「取词失败」更误导（用户以为绑成却拿到残词）
+// 拒绝不截断——半截词比「取词失败」更误导（用户以为绑成却拿到残词）。
+// 兼作 POST 体帽基数（+64K=576K 字节）；手录支入参字帽不在此——
+// contracts.js lyricManualBody.lrc 收 128K 字，须小过本帽字节量，
+// 超帽才恒落语义化 schema 400 而非笼统 413
 const MANUAL_LYRIC_MAX_CHARS = 512 * 1024;
 
 // GET /lyric/candidates —— 候选池检索。未鉴权即直连上游扇出——限流防把
@@ -98,7 +106,8 @@ app.get('/lyric/manual', (c) => {
   return c.json({ code: 200, hit });
 });
 
-// POST /lyric/manual {id, extId, token?} —— 点名绑定
+// POST /lyric/manual —— 同端点两支：{id, extId, token?} 点名绑定 /
+// {id, lrc} 手录绑定（词文即用户文本，零上游跳）。同写桶同 CSRF 闸
 app.post('/lyric/manual', async (c) => {
   // 写请求 CSRF 纵深（与 songmeta/lyric-align 同口径）：session 写经
   // authGate 查过，但 DOWNLOAD_TOKEN 旁路/开放部署不经那一道——无登录
@@ -109,11 +118,56 @@ app.post('/lyric/manual', async (c) => {
   if (!rateLimit(c, 'lyric-manual:write', 15)) {
     return c.json({ code: 429, message: '请求太频繁' }, 429);
   }
-  const { data: body, error } = await parseJsonBody(c, lyricManualPickBody, 16 * 1024);
+  // 并集契约 + 体帽 576K 字节（512K 基数 + 64K JSON 转义/字段开销）：
+  // 手录支 lrc schema 字帽收 128K 字——最坏 CJK ~384K 字节加转义恒在
+  // 体帽内，超帽吃语义化 400 而非笼统 413；pick 支 tiny body 同口
+  // 不受影响（413/schema 400 都在进分支前收掉）
+  const { data: body, error } = await parseJsonBody(
+    c, lyricManualBody, MANUAL_LYRIC_MAX_CHARS + 64 * 1024);
   if (error) return error;
   const id = String(body.id ?? '').trim();
   const extId = String(body.extId ?? '').trim();
   if (!songIdOk(id)) return c.json({ code: 400, message: '非法 songId' }, 400);
+  // 分支闸：extId 取 trim 后非空（空白串不算点名），lrc 以「string 键
+  // 在场」计——空串也走手录支判「歌词内容为空」，语义比「缺少 lrc」
+  // 诚实（用户确实发了词文字段，只是内容是空）
+  const hasLrc = typeof body.lrc === 'string';
+  const hasExt = extId.length > 0;
+  if (hasLrc && hasExt) {
+    return c.json({ code: 400, message: 'extId 与 lrc 不可同发' }, 400);
+  }
+  if (!hasLrc && !hasExt) {
+    return c.json({ code: 400, message: '缺少 extId 或 lrc' }, 400);
+  }
+  if (hasLrc) {
+    // 手录支：词文即用户文本。归一 \r\n?→\n（Windows 粘贴/老 Mac 换行
+    // 杂形统一成 LRC 行结构）+ 剥 Cf 零宽字符（富文本复制常夹
+    // ZWSP/BOM——留着会让行首戳失配、词文藏不可见噪音）
+    const text = String(body.lrc)
+      .replace(/\r\n?/g, '\n')
+      .replace(/\p{Cf}/gu, '');
+    if (!text.trim()) {
+      return c.json({ code: 400, message: '歌词内容为空' }, 400);
+    }
+    // synced 闸：parseLrc 产行 ≥2 才算滚动词——手录文本夹一个散
+    // [mm:ss] 不能把整份判成 synced 吞掉其余无戳行；1 戳/无戳归
+    // synced:false 走 plainLyricLines 静态行兜底（时间戳被剥照常显
+    // 行——宁 plain 不丢词）。parseLrc 本已滤空文本戳行，「一行戳+
+    // 无词」也不产行
+    const synced = parseLrc(text).length >= 2;
+    const plain = plainLyricLines(text).map((l) => l.text).join('\n');
+    // 全元行/纯戳无词输入——非空白但剥完无词文，与空白同语义 400
+    if (!plain.trim()) {
+      return c.json({ code: 400, message: '歌词内容为空' }, 400);
+    }
+    // 手录词无外源指针：ext_id NOT NULL 列以字面量 'manual' 占位落库，
+    // 读口 getManual 归一成 null 再透——回包直接给归一后形态
+    const stored = {
+      lrc: text, plain, source: 'manual', extId: 'manual', synced,
+    };
+    lyricManualRepo.upsertManual(id, stored);
+    return c.json({ code: 200, hit: { ...stored, extId: null } });
+  }
   if (!EXT_LYRIC_ID_STRICT_RE.test(extId)) {
     return c.json({ code: 400, message: '非法 extId' }, 400);
   }

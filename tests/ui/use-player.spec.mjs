@@ -2381,6 +2381,126 @@ describe('usePlayer：手动绑定词支（loadLyrics 置顶覆盖层）', () =>
     await vi.waitFor(() => expect(aiApi.translateLyric).toHaveBeenCalledWith('lrclib_5'))
     expect(aiApi.verifyLyric).not.toHaveBeenCalled()
   })
+
+  it('手录词命中（source:manual/extId:null）：词落行、属主键回落 song.id、postProcess 整条跳过', async () => {
+    aiApi.status.mockResolvedValue({ enabled: true })
+    parseLyrics.mockImplementation(() => [{ time: 1, text: '手录词' }])
+    // 手录绑定无外源指针——读口 extId 归一 null（库内 'manual' 只是
+    // NOT NULL 列占位）；hit 形状与外源绑定同构，行集落地走既有收口
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: '[00:01.00]手录词', source: 'manual', extId: null, synced: true,
+    })
+    const { player } = makePlayer()
+    await player.playSong(bvSong())
+    expect(player.lyrics.value).toEqual([{ time: 1, text: '手录词' }])
+    expect(musicApi.getExternalLyric).not.toHaveBeenCalled()
+    // extId 缺席 → 词属主键回落 song.id：meta 校准挂曲维度不写串台
+    expect(downloadsApi.getSongMeta).toHaveBeenCalledWith('bv_BV1xx411c7mD')
+    // hit.extId null → applyExternalLyricHit 的 postProcess 闸整条跳过：
+    // bv_ 属主键不在 /ai 白名单，status/verify/translate 一跳不发（连
+    // 白打 400 都省——与手动支 skipVerify 的「翻译照常」不同，这里全熄）
+    await new Promise(r => setTimeout(r, 0))
+    expect(aiApi.status).not.toHaveBeenCalled()
+    expect(aiApi.verifyLyric).not.toHaveBeenCalled()
+    expect(aiApi.translateLyric).not.toHaveBeenCalled()
+  })
+
+  it('手录绑定词补轴：align 补发点整跳 postProcess——「用户终审」不许再验/再贴', async () => {
+    aiApi.status.mockResolvedValue({ enabled: true })
+    // 手录纯文本词（无戳才可补轴）：extId:null → 词属主键回落 song.id——
+    // 数字 id 在 /ai 白名单内，修前补发的 postProcess 会真发 verify/
+    // translate（译文按时间窗错贴进用户词文）。manual 账落位后整跳
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: 'typed line one\ntyped line two', source: 'manual', extId: null, synced: false,
+    })
+    const { player } = makePlayer()
+    await player.playSong(song(7))
+    howls.at(-1).fire('onload')
+    expect(player.lyrics.value.every(l => !Number.isFinite(l.time))).toBe(true)
+    // 加载期 extId 闸本已全跳 postProcess——清零只核补发点的外发
+    aiApi.status.mockClear()
+
+    musicApi.lyricAlign.mockResolvedValue({
+      code: 200, lrc: '[00:01.00]typed line one\n[00:04.00]typed line two',
+    })
+    parseLyrics.mockImplementation(() => [
+      { time: 1, text: 'typed line one' }, { time: 4, text: 'typed line two' },
+    ])
+    await player.alignCurrentLyrics()
+    await new Promise(r => setTimeout(r, 0))
+    expect(toast).toHaveBeenCalledWith('已生成滚动歌词', 'success')
+    // 修前这里 postProcess(song, 7, seq) 不带 skipVerify——status 先打一发、
+    // translate 腿随后把上游译文贴进用户词文。手动绑定词=用户终审：加载期
+    // skipVerify 与补发期整跳同一份语义，一跳不发
+    expect(aiApi.status).not.toHaveBeenCalled()
+    expect(aiApi.verifyLyric).not.toHaveBeenCalled()
+    expect(aiApi.translateLyric).not.toHaveBeenCalled()
+  })
+
+  it('点名绑定词补轴同样整跳：verify 腿不许否决用户显式选定的词', async () => {
+    aiApi.status.mockResolvedValue({ enabled: true })
+    // 点名绑定（extId 在场 → 属主键挂白名单形态）：加载期 postProcess 带
+    // skipVerify 已跳核验；修前补发丢 manual 语义会重发无 skipVerify 的一轮——
+    // bv_ 曲 ext 在场，verify 腿能否决藏词并触发 rematch 换绑
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: 'picked line one\npicked line two', source: 'kugou', extId: 'kugou_5', synced: false,
+    })
+    const { player } = makePlayer()
+    await player.playSong(bvSong())
+    howls.at(-1).fire('onload')
+    expect(player.lyrics.value.every(l => !Number.isFinite(l.time))).toBe(true)
+    // 加载期 postProcess 确已跑过（skipVerify 跳核验、无戳闸跳翻译）——
+    // 清零只核补发点
+    await vi.waitFor(() => expect(aiApi.status).toHaveBeenCalled())
+    await new Promise(r => setTimeout(r, 0))
+    aiApi.status.mockClear()
+
+    musicApi.lyricAlign.mockResolvedValue({
+      code: 200, lrc: '[00:01.00]picked line one\n[00:04.00]picked line two',
+    })
+    parseLyrics.mockImplementation(() => [
+      { time: 1, text: 'picked line one' }, { time: 4, text: 'picked line two' },
+    ])
+    await player.alignCurrentLyrics()
+    await new Promise(r => setTimeout(r, 0))
+    expect(aiApi.status).not.toHaveBeenCalled()
+    expect(aiApi.verifyLyric).not.toHaveBeenCalled()
+    expect(aiApi.translateLyric).not.toHaveBeenCalled()
+  })
+
+  it('对照：手动绑词被「获取歌词」外源命中盖掉后，补轴恢复 postProcess 补发（manual 账不残留）', async () => {
+    aiApi.status.mockResolvedValue({ enabled: true })
+    // 先落手录绑定词（manual 账=true），再经 manualFetchLyrics 用外源命中
+    // 盖掉——applyExternalLyricHit(manual:false) 同落账点把账复位，补发闸
+    // 不 lingering 旧代手动终态
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: 'typed line\ntyped line two', source: 'manual', extId: null, synced: false,
+    })
+    const { player } = makePlayer()
+    await player.playSong(song(7))
+    howls.at(-1).fire('onload')
+    expect(player.lyrics.value.every(l => !Number.isFinite(l.time))).toBe(true)
+
+    musicApi.getExternalLyric.mockResolvedValue({
+      lrc: 'fetched line\nfetched line two', source: 'kugou', extId: 'kugou_8', synced: false,
+    })
+    await player.manualFetchLyrics()
+    expect(player.lyrics.value.every(l => !Number.isFinite(l.time))).toBe(true)
+    // 外源批次的 postProcess 在无戳闸早退——status 打过一发；清零只核补发点
+    await vi.waitFor(() => expect(aiApi.status).toHaveBeenCalled())
+    await new Promise(r => setTimeout(r, 0))
+    aiApi.status.mockClear(); aiApi.translateLyric.mockClear()
+
+    musicApi.lyricAlign.mockResolvedValue({
+      code: 200, lrc: '[00:01.00]fetched line\n[00:04.00]fetched line two',
+    })
+    parseLyrics.mockImplementation(() => [
+      { time: 1, text: 'fetched line' }, { time: 4, text: 'fetched line two' },
+    ])
+    await player.alignCurrentLyrics()
+    // 屏上已是外源词（非手动绑定）——补发点照发，翻译腿按词属主键补位
+    await vi.waitFor(() => expect(aiApi.translateLyric).toHaveBeenCalledWith('kugou_8'))
+  })
 })
 
 describe('usePlayer：AI 自动翻译的中文语境闸（isLikelyChineseLyric）', () => {

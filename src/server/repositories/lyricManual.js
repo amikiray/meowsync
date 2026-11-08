@@ -1,5 +1,6 @@
 // song_lyric_manual：手选词源绑定表——用户在 /lyric/candidates 候选池里
-// 点名挑的那条词（修同名错配/错词），一首歌一条当前绑定、重挑覆盖。
+// 点名挑的那条词（修同名错配/错词），或直接手录粘贴的那份词文
+// （source='manual'），一首歌一条当前绑定、重挑覆盖（两支互压）。
 // 词文随绑定整存：kugou_ 词源的 accesskey 不落 ext_id（无 refetch 通道），
 // 只存指针会在重读时拿不出词——与级联结果同构的 {lrc, plain, source,
 // extId, synced} 全量落库
@@ -11,7 +12,14 @@ function getManual(songId) {
     .prepare('SELECT ext_id, source, lrc, plain, synced FROM song_lyric_manual WHERE song_id = ?')
     .get(songId);
   return row ? {
-    extId: row.ext_id,
+    // 手录词（source='manual'）无外源指针——ext_id 列 NOT NULL，库内以
+    // 字面量 'manual' 占位，读口归一成 null 再透，占位记永不外泄：
+    // 播放层 hit?.extId || song.id 回落按曲词属主键（校准落本曲 meta
+    // 不跨曲串台，'manual' 形态也不撞 songmeta 词源白名单）；
+    // if (hit?.extId) postProcess 闸自动跳过——AI 核验/翻译对白名单外
+    // 词源 id 本就打 400，null 连那一跳都省；下载链烙记行走
+    // hit.extId || hit.source 兜底成 'manual'
+    extId: row.source === 'manual' ? null : row.ext_id,
     source: row.source,
     lrc: row.lrc,
     plain: row.plain,

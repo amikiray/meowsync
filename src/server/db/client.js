@@ -420,7 +420,8 @@ function initSchema(database) {
     -- 词源键）；同一歌只留一条当前绑定，重挑覆盖
     CREATE TABLE IF NOT EXISTS song_lyric_manual (
       song_id TEXT PRIMARY KEY,       -- 本站轨道/词源键（与 song_lyric_meta 同域）
-      ext_id TEXT NOT NULL,           -- 手选词源 id（ytm_/lrclib_/kugou_）
+      ext_id TEXT NOT NULL,           -- 手选词源 id（ytm_/lrclib_/kugou_）或 'manual'
+                                      -- 占位（手录词无外源指针，读口归一 null 外透）
       source TEXT NOT NULL,
       lrc TEXT NOT NULL DEFAULT '',
       plain TEXT NOT NULL DEFAULT '',

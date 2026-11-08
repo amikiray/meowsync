@@ -413,6 +413,33 @@ export const musicApi = {
     }
   },
 
+  // 手动录词提交：POST /lyric/manual {id, lrc}——与候选点名同一写口同一
+  // 绑定表（并集 schema：extId/lrc 二选一）。服务端剥元行判词型（≥2 戳
+  // 行才算滚动词，散单戳/无戳按纯文本）落手动绑定行（source='manual'，
+  // 库内 ext_id 列占位 'manual'、读口归一 null——手录词无外源指针），
+  // 回包与 pick/GET 同构 {hit:{…}}。语义化拒收（空词/全元行/extId+lrc
+  // 歧义双发）回 400：status 透传给调用方内联留窗改稿；200 体内的业务
+  // 码（含防御性漂移）打标 bizCode 透出。归一形与 pickManualLyric 同构
+  setManualLyric: async ({ id, lrc }, abortSignal = null) => {
+    const response = await api.post('/lyric/manual', { id, lrc }, {
+      signal: abortSignal, timeout: 30000
+    })
+    const data = unwrapBody(response)
+    if (data.code !== 200) {
+      const err = new Error(data.message || '绑定歌词失败')
+      err.bizCode = data.code
+      throw err
+    }
+    const hit = data.hit && typeof data.hit === 'object' ? data.hit : data
+    return {
+      lrc: typeof hit.lrc === 'string' ? hit.lrc : null,
+      plain: typeof hit.plain === 'string' ? hit.plain : null,
+      source: hit.source ?? null,
+      extId: hit.extId ?? null,
+      synced: hit.synced !== false
+    }
+  },
+
   // 解手动绑词：DELETE /lyric/manual?id=——恢复自动匹配语义（词载链
   // 回落 netease/QQ/外源级联）。code!==200 照常抛给调用方出 toast
   clearManualLyric: async (id, abortSignal = null) => {
