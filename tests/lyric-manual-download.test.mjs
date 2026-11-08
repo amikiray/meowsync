@@ -4,13 +4,15 @@
 //     （用户终审压过全部自动词源，与播放链 getManualLyric 覆盖层同口径）
 //   · 未绑定对照臂：级联照常出词落盘（writeExtHit 尾段重构的回归钉）
 //   · 绑定行词文空白（畸形行）→ 落回自动链——手动层是覆盖层不锁死词载
+//   · 手录 unsynced 行夹元行 → 补轴喂 plain 槽剥后文本不喂原稿 lrc
+//     （[ti:] 元行不得被补成定时词行——屏显走 plain 与工件一致）
 // 真库绑定行 + 桩化 lyric-external/netease-api/lyric-verify/qq/lyric-align：
 // 短路语义靠「桩一次没被摸到」钉死，落盘内容断全串。
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
-import { readFileSync, rmSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { seed, tmpDataDir } from './helpers.mjs';
 
 process.env.DATA_DIR = tmpDataDir('meowsync-dlmanual-');
@@ -58,16 +60,24 @@ seed('../src/server/lib/qq.js', {
   BEST_LADDER: ['M500'],
   QUALITY_TIERS: { M500: { ext: 'm4a' } },
 });
-// 纯文本补轴桩：不真起 ffmpeg/LLM（录参判补轴是否触发）
+// 纯文本补轴桩：不真起 ffmpeg/LLM——录参判补轴是否触发+喂进去的文本
+// 形态；alignImpl 可覆写让补轴真产词（ffmpeg/LLM 真身在 lyric-align
+// 测试钉，这里只钉「喂 plain 不喂原稿 lrc」的入参语义）
+let alignImpl = async () => null;
 const alignCalls = [];
 seed('../src/server/services/lyric-align.js', {
-  alignAudioToLrc: async (a) => { alignCalls.push(a); return null; },
+  alignAudioToLrc: async (a) => { alignCalls.push(a); return alignImpl(a); },
 });
 
-let fd, lyricManualRepo;
+let fd, lyricManualRepo, downloadTasksRepo, playlistsRepo, DOWNLOAD_BASE_DIR;
 before(() => {
   fd = require('../src/server/services/file-downloader.js');
   lyricManualRepo = require('../src/server/repositories/lyricManual.js');
+  // 补轴相位的任务行寻址需要真库：任务行 audioPath 即 extSongContext
+  // 上下文源（盘上无档不触发补轴）
+  downloadTasksRepo = require('../src/server/repositories/downloadTasks.js');
+  playlistsRepo = require('../src/server/repositories/playlists.js');
+  DOWNLOAD_BASE_DIR = require('../src/server/services/download-fs.js').DOWNLOAD_BASE_DIR;
 });
 after(() => { rmSync(process.env.DATA_DIR, { recursive: true, force: true }); });
 
@@ -166,4 +176,47 @@ test('downloadLyrics：手录绑定行（source=manual，ext_id 占位读口归 
   assert.equal(extCalls.length, 0, '手录绑定在场不该触发外源级联');
   assert.equal(verifyCalls.length, 0, '手录终审不该被归属核验复核');
   assert.equal(neCalls.length, 0, 'yt_ 支路的网易 lyric 端点也不该碰');
+});
+
+test('downloadLyrics：手录 unsynced 行夹 [ti:] 元行 → 补轴喂 plain 剥后文本，元行不落盘成词行', async () => {
+  // 手录 unsynced 行的 lrc 槽是用户原稿，可夹 [ti:]/[ar:] 元行与散戳；
+  // plain 槽才是剥后词行文本。旧实现把原稿 lrc 喂 alignPlainLrc——
+  // 按 \n 切行不滤元行，[ti:歌名] 会被补成定时词行落盘（屏显走
+  // plain 看不到它，工件与屏显不一致）。盘上造真音频工件让补轴触发，
+  // alignCalls 录制入参钉「喂的是 plain」
+  const songId = 'yt_plainmeta01';
+  const pl = playlistsRepo.upsertPlaylist({
+    neteasePlaylistId: 'local_pl_manalign', name: 'al',
+  });
+  const audio = join(DOWNLOAD_BASE_DIR, 'manalign', 'audio', 'yt_plainmeta01.m4a');
+  mkdirSync(dirname(audio), { recursive: true });
+  writeFileSync(audio, Buffer.alloc(2048));
+  const t = downloadTasksRepo.createTask({
+    playlistId: pl.id, queueId: null, songId, songName: 'n', artist: 'a',
+  });
+  downloadTasksRepo.updateTask(t.id, { audioPath: audio });
+  bind(songId, {
+    extId: 'manual', source: 'manual', synced: false,
+    lrc: '[ti:歌名]\n纯词一\n纯词二', plain: '纯词一\n纯词二',
+  });
+  alignCalls.length = 0;
+  alignImpl = async ({ lines }) => ({
+    lrc: lines.map((l, i) => `[00:0${i + 1}.00]${l}`).join('\n'),
+    alignedBy: 'heuristic',
+  });
+  const out = outFor('manual-plainalign');
+  const r = await fd.downloadLyrics(songId, out, null, {
+    youtube: { videoId: 'plainmeta01', title: 't', author: 'a' },
+  });
+  assert.equal(r.alignedBy, 'heuristic');
+  // 最强断言：喂给对齐的行集是 plain 剥后文本——元行不进轴
+  assert.equal(alignCalls.length, 1, '盘上有音频工件应触发补轴');
+  assert.deepEqual(alignCalls[0].lines, ['纯词一', '纯词二'],
+    '补轴入参应是 plain 槽词行——[ti:] 元行不得进轴');
+  // 落盘产物：烙记 + 补轴行，「歌名」元行词不在、只有两条词行
+  const body = readFileSync(out, 'utf-8');
+  assert.equal(body,
+    '[re:MeowSync manual]\n[ve:align-heuristic]\n[00:01.00]纯词一\n[00:02.00]纯词二');
+  assert.ok(!body.includes('歌名'), '落盘产物不得含 [ti:] 元行词');
+  alignImpl = async () => null; // 复位——后续用例不受影响
 });

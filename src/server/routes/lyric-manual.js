@@ -13,7 +13,10 @@
 //   POST   /lyric/manual {id, lrc}
 //     手录绑定：词文即用户文本零上游跳——[mm:ss] 戳行 ≥2 判 synced
 //     滚动词，否则按纯文本静态行落库兜底；source 记 'manual'、库内
-//     ext_id 以字面量 'manual' 占位（NOT NULL 列），读口外透 null
+//     ext_id 以字面量 'manual' 占位（NOT NULL 列），读口外透 null。
+//     入稿归一只动行结构与显式噪音（\r\n?/\u2028\u2029→\n、
+//     ZWSP/BOM 类与 Cc 控制符剥除）——不做 \p{Cf} 全类剥除：
+//     ZWJ/旗帜 tag/bidi 记号是正字字符，剥了拆 emoji/毁 RTL 正字
 //   DELETE /lyric/manual?id=
 //     解绑：幂等 200（没绑过也回 200——「目标状态=无绑定」已达成）
 // 与 /lyric/external 同挂 /lyric 首段下：首段 'lyric' 在 ALLOWED_APIS
@@ -35,12 +38,17 @@ const {
 
 const app = new Hono();
 
-// song_id 词归属键白名单：与 routes/songmeta.js 同一份谓词集——数字网易、
-// file_ 上传、qq_/bv_/yt_ 轨道、外源词源 id（词属主键同样可手选绑词），
-// 形态集合跟词源 id 族同步演进不散养
+// song_id 词归属键白名单：键域收窄到**轨道 id**——数字网易、file_ 上传、
+// qq_/bv_/yt_ 轨道。本表所有读口（usePlayer getManualLyric(song.id)、
+// file-downloader getManual(任务轨道 id)、LyricPicker song0.id）都以轨道
+// id 查——ext 词源 id（ytm_/lrclib_/kugou_/netease_ 形态）写行 200 收下
+// 也永不消费（死行/幽灵行+用户困惑），故不收进本表白名单。词属主键域
+// 属 songmeta（校准键挂词源 id 合法——那里 EXT_LYRIC_ID_STRICT_RE 仍在
+// SONG_ID_RES 内），不属本绑定表，两份键域自此刻意不同集。
+// EXT_LYRIC_ID_STRICT_RE import 保留——POST pick 支 extId 严校还用
 const SONG_ID_RES = [
   NETEASE_ID_RE, FILE_TRACK_ID_RE, QQ_SONG_ID_RE,
-  BV_TRACK_ID_RE, YT_TRACK_ID_RE, EXT_LYRIC_ID_STRICT_RE,
+  BV_TRACK_ID_RE, YT_TRACK_ID_RE,
 ];
 const songIdOk = (id) => SONG_ID_RES.some(re => re.test(id));
 
@@ -140,12 +148,20 @@ app.post('/lyric/manual', async (c) => {
     return c.json({ code: 400, message: '缺少 extId 或 lrc' }, 400);
   }
   if (hasLrc) {
-    // 手录支：词文即用户文本。归一 \r\n?→\n（Windows 粘贴/老 Mac 换行
-    // 杂形统一成 LRC 行结构）+ 剥 Cf 零宽字符（富文本复制常夹
-    // ZWSP/BOM——留着会让行首戳失配、词文藏不可见噪音）
+    // 手录支：词文即用户文本。归一顺序——换行结构在最前（\r\n? 与
+    // Unicode 行分隔符 \u2028\u2029 统一成 \n 的 LRC 行结构），显式
+    // 噪音集其次，Cc 控制符最后（\x0D 已被换行归一吃掉不重复剥）。
+    // 噪音集是「显式枚举」而非 \p{Cf} 全类剥除：Cf 含 ZWJ U+200D /
+    // ZWNJ U+200C / 旗帜 tag 块 U+E0020-E007F / LRM·RLM bidi 记号——
+    // 这些是正字字符，剥掉会拆 emoji ZWJ 序列（👨‍👩‍👧→👨👩👧）、
+    // 塌旗帜（🏴󠁧󠁢󠁥󠁮󠁧󠁿→🏴）、毁波斯/阿拉伯正字与 RTL 混排，
+    // 落库不可逆。真噪音（ZWSP/BOM/WORD JOINER/SOFT HYPHEN/蒙古元音
+    // 分隔）才剥——留着会让行首戳失配、词文藏不可见噪音
     const text = String(body.lrc)
       .replace(/\r\n?/g, '\n')
-      .replace(/\p{Cf}/gu, '');
+      .replace(/[\u2028\u2029]/g, '\n')    // Unicode 行分隔符同归 LRC 行结构
+      .replace(/[\u200B\uFEFF\u2060\u00AD\u180E]/g, '') // 显式噪音集：ZWSP U+200B/BOM U+FEFF/WORD JOINER U+2060/SOFT HYPHEN U+00AD/蒙古元音分隔 U+180E——留 ZWNJ/ZWJ/tag/bidi（正字字符）
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, ''); // Cc 控制符剥除：NUL/ESC(ANSI)/DEL/C1——保 \n(\x0A) 与 \t(\x09)
     if (!text.trim()) {
       return c.json({ code: 400, message: '歌词内容为空' }, 400);
     }

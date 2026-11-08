@@ -102,7 +102,7 @@ import { downloadsApi } from '../../src/api/downloads.js'
 import { aiApi } from '../../src/api/ai.js'
 import { syncApi } from '../../src/api/sync.js'
 import { toast } from '../../src/lib/feedback.js'
-import { usePlayer, notifyRemoteSeek, notifyUnlockManualChange } from '../../src/composables/usePlayer.js'
+import { usePlayer, notifyRemoteSeek, notifyUnlockManualChange, notifyLyricManualChange } from '../../src/composables/usePlayer.js'
 import { initSync, pullFromServer, resetSyncState } from '../../src/lib/sync.js'
 import { LS_KEYS } from '../../src/lib/storage.js'
 
@@ -2500,6 +2500,124 @@ describe('usePlayer：手动绑定词支（loadLyrics 置顶覆盖层）', () =>
     await player.alignCurrentLyrics()
     // 屏上已是外源词（非手动绑定）——补发点照发，翻译腿按词属主键补位
     await vi.waitFor(() => expect(aiApi.translateLyric).toHaveBeenCalledWith('kugou_8'))
+  })
+
+  it('对照：解绑热重载走主支后补轴恢复 postProcess 补发（loadLyrics 新代顶部 manual 账复位生效）', async () => {
+    aiApi.status.mockResolvedValue({ enabled: true })
+    // 手录纯文本绑定词先落地：lyricOwnerManual=true（extId:null → 属主键
+    // 回落 song.id=7）。本例变异目标=L1325 复位行——摘了它主支落地不再
+    // 经 applyExternalLyricHit 落账点，stale true 会一直挂到补发闸
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: 'typed line one\ntyped line two', source: 'manual', extId: null, synced: false,
+    })
+    const { player } = makePlayer()
+    await player.playSong(song(7))
+    howls.at(-1).fire('onload')
+    expect(player.lyrics.value.every(l => !Number.isFinite(l.time))).toBe(true)
+
+    // 解绑热重载：读口归 null → notifyLyricManualChange 重走 loadLyrics。
+    // 数字曲不进外源支——主支网易腿 getLyrics(7) 直落行集（不经
+    // applyExternalLyricHit），manual 账只剩新代顶部一处复位
+    musicApi.getManualLyric.mockResolvedValue(null)
+    musicApi.getLyrics.mockResolvedValue({
+      lyrics: [{ time: Infinity, text: 'net line one' }, { time: Infinity, text: 'net line two' }],
+    })
+    notifyLyricManualChange(7)
+    await vi.waitFor(() => expect(musicApi.getLyrics).toHaveBeenCalledWith(7, null))
+    await vi.waitFor(() => expect(player.lyrics.value[0]?.text).toBe('net line one'))
+    // 主支落地的 postProcess 确已跑过（无戳闸早退）——清零只核补发点
+    await vi.waitFor(() => expect(aiApi.status).toHaveBeenCalled())
+    aiApi.status.mockClear()
+
+    musicApi.lyricAlign.mockResolvedValue({
+      code: 200, lrc: '[00:01.00]net line one\n[00:04.00]net line two',
+    })
+    parseLyrics.mockImplementation(() => [
+      { time: 1, text: 'net line one' }, { time: 4, text: 'net line two' },
+    ])
+    await player.alignCurrentLyrics()
+    // 复位生效：屏上已是主支自动词——补发闸照发 postProcess（status 真外发，
+    // 翻译腿按属主键 7 补位）；stale true 残留会整跳补发，本例转红
+    await vi.waitFor(() => expect(aiApi.status).toHaveBeenCalled())
+    await vi.waitFor(() => expect(aiApi.translateLyric).toHaveBeenCalledWith(7))
+  })
+})
+
+describe('usePlayer：手动词绑定变更槽（notifyLyricManualChange）', () => {
+  // WatchView LyricPicker 选词/解绑 applied 后上行本槽——只对正播同曲
+  // 热重载（loadLyrics 顶部手动支自会取到新绑定）；异 id / 无正播曲 /
+  // 卸载摘槽后信号零消费，与 onLyricRematch 归属判同口径
+  it('正播同曲：词载链热重载——getManualLyric 重打、新绑定词直落（String 归属判）', async () => {
+    // 首载无绑定 → 自动链空词；选词 applied 上行本槽 → loadLyrics 重走
+    // 手动支取到新绑定直落（signal=null 热载口径）
+    const { player } = makePlayer()
+    await player.playSong(song(7))
+    howls.at(-1).fire('onload')
+    expect(musicApi.getManualLyric).toHaveBeenCalledWith(7, expect.anything())
+    expect(player.lyrics.value).toEqual([]) // 自动链空词
+
+    parseLyrics.mockImplementation(() => [{ time: 1, text: '新绑词' }])
+    musicApi.getManualLyric.mockResolvedValue({
+      lrc: '[00:01.00]新绑词', source: 'kugou', extId: 'kugou_9', synced: true,
+    })
+    musicApi.getManualLyric.mockClear()
+    notifyLyricManualChange('7') // String 归属判——'7' 等价数值 id 7
+    await vi.waitFor(() => expect(player.lyrics.value).toEqual([{ time: 1, text: '新绑词' }]))
+    // 词载链整链重走：手动读口重打、词属主键挂新 extId、加载态收干净
+    expect(musicApi.getManualLyric).toHaveBeenCalledWith(7, null)
+    expect(downloadsApi.getSongMeta).toHaveBeenCalledWith('kugou_9')
+    expect(player.loadingLyrics.value).toBe(false)
+  })
+
+  it('异 id / 无正播曲 → loadLyrics 零重走（归属判丢弃）', async () => {
+    const { player } = makePlayer()
+    await player.playSong(song(7))
+    howls.at(-1).fire('onload')
+    musicApi.getManualLyric.mockClear()
+    musicApi.getLyrics.mockClear()
+    musicApi.getExternalLyric.mockClear()
+
+    notifyLyricManualChange(999) // 非当前曲——信号被丢弃
+    await new Promise(r => setTimeout(r, 0))
+    expect(musicApi.getManualLyric).not.toHaveBeenCalled()
+    expect(musicApi.getLyrics).not.toHaveBeenCalled()
+    expect(musicApi.getExternalLyric).not.toHaveBeenCalled()
+    expect(player.lyrics.value).toEqual([])
+
+    // 无正播曲（currentSong==null）——全新实例同丢弃
+    const { player: p2 } = makePlayer()
+    notifyLyricManualChange(7)
+    await new Promise(r => setTimeout(r, 0))
+    expect(musicApi.getManualLyric).not.toHaveBeenCalled()
+    expect(musicApi.getLyrics).not.toHaveBeenCalled()
+    expect(p2.currentSong.value).toBeNull()
+  })
+
+  it('卸载摘槽：notify 落零调用（单槽生命周期）', async () => {
+    // 槽位由 onBeforeUnmount 摘——谱面无组件宿主时需真 mount 一个壳
+    const { mount } = await import('@vue/test-utils')
+    let hosted = null
+    const wrapper = mount({
+      setup() { hosted = makePlayer().player; return () => null },
+    })
+    await hosted.playSong(song(7))
+    howls.at(-1).fire('onload')
+    musicApi.getManualLyric.mockClear()
+
+    notifyLyricManualChange(7) // 在位：同曲信号照常吃——词载链整链重走
+    // （手动读口归 null → 主支网易腿）到落地再清零，别让在途尾调用混进卸载段
+    await vi.waitFor(() => expect(musicApi.getLyrics).toHaveBeenCalledWith(7, null))
+    await new Promise(r => setTimeout(r, 0))
+    musicApi.getManualLyric.mockClear()
+    musicApi.getLyrics.mockClear()
+    musicApi.getExternalLyric.mockClear()
+
+    wrapper.unmount() // 摘自己的槽——再 notify 处理器已 null
+    notifyLyricManualChange(7)
+    await new Promise(r => setTimeout(r, 0))
+    expect(musicApi.getManualLyric).not.toHaveBeenCalled()
+    expect(musicApi.getLyrics).not.toHaveBeenCalled()
+    expect(musicApi.getExternalLyric).not.toHaveBeenCalled()
   })
 })
 

@@ -19,7 +19,7 @@
         @keydown="onDialogKeydown"
       >
         <div class="pg-menu-head flex items-center justify-between gap-2">
-          <span class="truncate min-w-0">手动匹配歌词<template v-if="songName"> · {{ songName }}</template></span>
+          <span class="truncate min-w-0">{{ mode === 'entry' ? '手动录入歌词' : '手动匹配歌词' }}<template v-if="songName"> · {{ songName }}</template></span>
           <button
             type="button"
             class="pg-icobtn pg-icobtn--bare pg-icobtn--sm shrink-0"
@@ -49,7 +49,7 @@
               autocomplete="off"
               spellcheck="false"
               :disabled="busy || !song0?.id"
-              @keydown.enter.prevent="runSearch"
+              @keydown.enter="onSearchEnter"
             />
           </div>
           <button
@@ -78,7 +78,7 @@
           <template v-else-if="loadFailed">
             <p class="lp-state">外部词源检索失败：{{ loadFailed }}</p>
             <div class="lp-retry">
-              <button type="button" class="ink-btn ink-btn--sm" @click="retry">重试</button>
+              <button type="button" class="ink-btn ink-btn--sm" :disabled="busy" @click="retry">重试</button>
             </div>
           </template>
           <p v-else-if="!candidates.length" class="lp-state">{{ emptyText }}</p>
@@ -105,12 +105,15 @@
 
         <!-- 手动录入面板：粘词直存手动绑定（与候选点名同一写口同一优先级，
              保存即 source='manual'）。textarea 内 ↑↓ 留给文本编辑——
-             onDialogKeydown 的行导航只在 candidates 态启用 -->
+             onDialogKeydown 的行导航只在 candidates 态启用。maxlength 与
+             lrc schema 的 128K 字帽同值——客户端侧先闸，超帽稿不送服务端
+             吃 zod 英文 400 上屏 -->
         <div v-if="mode === 'entry'" class="lp-entry">
           <div class="lp-entry-field">
             <textarea
               ref="entryEl"
               v-model="entryText"
+              maxlength="131072"
               aria-label="歌词文本"
               placeholder="逐行粘贴歌词——带 [mm:ss.xx] 时间戳即滚动词，无时间戳按纯文本显示"
               spellcheck="false"
@@ -132,12 +135,13 @@
 
         <!-- 页脚恒渲染：模式链 candidates↔entry 往返（entryText 草稿挂 data
              保活）；第二链只在已有手动绑定时露——手录行（source='manual'）
-             与候选绑定行共用解除语义，文案按绑定型分 -->
+             与候选绑定行共用解除语义，文案按绑定型分。模式链 busy/无 id 双闸
+             与检索行同律——无 id 曲放进 panel 也是全禁死路，入口先锁 -->
         <div class="lp-foot">
           <button
             type="button"
             class="lp-mode"
-            :disabled="busy"
+            :disabled="busy || !song0?.id"
             @click="toggleEntryMode"
           >{{ mode === 'entry' ? '返回候选列表' : '手动录入歌词' }}</button>
           <button
@@ -233,9 +237,16 @@ export default {
     this._onWinKeyCapture = (e) => {
       const d = this.$refs.dialogEl
       if (!d || d.contains(e.target)) return
-      e.preventDefault()
+      // 冒泡屏蔽先行：漏出窗的键一律不放给 App 全局热键——Tab 也不例外
+      // （屏蔽与是否消费是两事，消费与否由下面分支自决）
       e.stopPropagation()
-      // 漏出窗的键照旧全吞（防穿透 App 全局热键），唯 Esc 例外——点过遮罩
+      // Tab 漏窗=回收进窗不是吞掉——键盘用户的回窗通道：点遮罩把焦点洗回
+      // body（或 busy 期聚焦钮被 disable 掉焦）后，Tab 若也被吞死键盘就再
+      // 回不到窗内（死锁）。不先 preventDefault——消费与否交 trap 内部判：
+      // ae 落出可聚焦集才钳回首/末项（FullscreenPlayer window 补网同款）
+      if (e.key === 'Tab') { trapTabKeydown(e, d); return }
+      e.preventDefault()
+      // 漏出窗的其余键照旧全吞（防穿透 App 全局热键），唯 Esc 例外——点过遮罩
       // 焦点洗回 body 后关窗通道不能死，路由去 requestClose（busy 闸照管）
       if (e.key === 'Escape') this.requestClose()
     }
@@ -290,6 +301,14 @@ export default {
     defaultQuery() {
       const f = this.deriveFeed()
       return `${f.title || ''} ${f.artist || ''}`.trim()
+    },
+    // 检索框 Enter：IME 合成中（拼音候选窗选词）的 Enter 归输入法结算——
+    // 不 preventDefault 不触发半成品检索（TopNavigation onSearchEnter /
+    // SongFormDialog 各输入行同闸先例）；非合成态 Enter 才挡默认并提交
+    onSearchEnter(e) {
+      if (e.isComposing || e.keyCode === 229) return
+      e.preventDefault()
+      this.runSearch()
     },
     // 改词重检，两形态分家：词与自动派生口径同串（预填词原样回车）→ 自动
     // 形态入池——「提交预填词」语义是重打自动检索；若打成手动形则框显自动
@@ -437,8 +456,9 @@ export default {
     // 口径——两边同闸不复制）：任何源的当前绑定词都可作编辑底稿（保存即转
     // source='manual'）。mode 闸保证「人已进 entry」才灌——读口先到而人还
     // 在候选列表时只留 manualHit，待模式链进 entry 由 toggle 那侧灌；
-    // _entrySeeded 旗保证只预填一次——往返模式/迟到读口都不把用户已改/已
-    // 清的稿灌回
+    // _entrySeeded 旗+entryText 空稿双闸——只灌一次且空稿才灌：已打 1 字符
+    // 即视为改稿不灌；先于首灌的清空与未打字不可区分（窗口为 manualP 本地
+    // 读的 ms 级迟达）——那扇窄窗里迟到读口补灌是取舍内行为，不另开脏标
     maybeSeedEntry() {
       if (this.mode !== 'entry' || this._entrySeeded || this.entryText || !this.manualHit?.lrc) return
       this.entryText = this.manualHit.lrc
@@ -496,8 +516,12 @@ export default {
       this._selfUp = false
     },
     onDialogKeydown(e) {
-      // 窗内键一律截停——不再放给 App 全局热键（本窗不在其四窗冻结链）
+      // 窗内键一律截停——不再放给 App 全局热键（本窗不在其四窗冻结链）。
+      // 冒泡屏蔽是安全网不能丢：composition 键也不该漏给 App 热键，照旧先行
       e.stopPropagation()
+      // IME 合成中（拼音候选窗选词）的键归输入法——候选窗 Esc 不关窗丢稿、
+      // ↑↓ 是候选导航不是行导航：放行不消费（TopNavigation/App 同闸先例）
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
         this.requestClose()
@@ -517,7 +541,10 @@ export default {
 /* 弹体：沿用 atp-dialog 纸面基底，拓宽到候选行可读的 440px */
 .lp-dialog {
   width: min(440px, calc(100vw - 24px));
+  /* vh 先行 dvh 兜底——atp-dialog 基底同款双写：iOS 动态工具栏态 100vh
+     高估可视高，dvh 随实际可视口收缩 */
   max-height: min(420px, calc(100vh - 48px));
+  max-height: min(420px, calc(100dvh - 48px));
 }
 /* 检索条：头行与候选列表间的改词入口。field 吃全局 pg-field（纸面发丝
    盒 + focus-within 环——聚焦语言与 lp-clear:focus-visible 同族），本层

@@ -12,14 +12,17 @@ function getManual(songId) {
     .prepare('SELECT ext_id, source, lrc, plain, synced FROM song_lyric_manual WHERE song_id = ?')
     .get(songId);
   return row ? {
-    // 手录词（source='manual'）无外源指针——ext_id 列 NOT NULL，库内以
-    // 字面量 'manual' 占位，读口归一成 null 再透，占位记永不外泄：
+    // 手录词无外源指针——ext_id 列 NOT NULL，库内以字面量 'manual'
+    // 占位，读口归一成 null 再透，占位记永不外泄。归一闸按「库里存了
+    // 什么占位」判（ext_id === 'manual'）而非「source 列贴了什么签」：
+    // 未来第二个占位源/手工脏行（source 非精确 'manual' 但 ext_id 仍是
+    // 'manual'）照样归一，防 'manual' 字面值泄成 extLyricId 跨曲串台。
     // 播放层 hit?.extId || song.id 回落按曲词属主键（校准落本曲 meta
     // 不跨曲串台，'manual' 形态也不撞 songmeta 词源白名单）；
     // if (hit?.extId) postProcess 闸自动跳过——AI 核验/翻译对白名单外
     // 词源 id 本就打 400，null 连那一跳都省；下载链烙记行走
     // hit.extId || hit.source 兜底成 'manual'
-    extId: row.source === 'manual' ? null : row.ext_id,
+    extId: row.ext_id === 'manual' ? null : row.ext_id,
     source: row.source,
     lrc: row.lrc,
     plain: row.plain,

@@ -1,8 +1,9 @@
 // routes/lyric-manual.js 冒烟：GET 未绑 404 / POST 点名绑定（服务端按
 // extId 重取词文整行落库——kugou_ 须携 token=accesskey）/ POST 手录绑定
-// （{id, lrc} 词文即用户文本零上游跳——synced ≥2 戳行判定、\r\n/Cf 归一、
-// ext_id 'manual' 占位读口归 null）/ DELETE 幂等解绑 / id·extId 白名单闸 /
-// CSRF 写闸 / 写桶限流。
+// （{id, lrc} 词文即用户文本零上游跳——synced ≥2 戳行判定、\r\n/\u2028
+// 换行归一 + 显式噪音集/Cc 控制符剥除（ZWJ/旗帜 tag/bidi 正字字符原样
+// 保留）、ext_id 'manual' 占位读口归 null）/ DELETE 幂等解绑 /
+// id·extId 白名单闸（song_id 键域收窄到轨道 id）/ CSRF 写闸 / 写桶限流。
 // 真库 + 真 service + fetch 桩——绑定持久化语义桩测不出。
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -76,12 +77,23 @@ test('GET /lyric/manual：未绑 → 404；非法 id → 400', async () => {
   assert.equal(unbound.body.code, 404);
   assert.equal((await getM('bad id!')).status, 400);       // 空格脏形态
   assert.equal((await getM('notavalididform')).status, 400);
-  // 词属主键全形收——ext 词源 id 也合法（与 songmeta 同一份谓词集）
-  assert.equal((await getM('lrclib_' + 'x'.repeat(40))).status, 404); // 形态合法但未绑
+  // ext 词源 id 不在本表键域——SONG_ID_RES 收窄到轨道 id：读口全以
+  // 轨道 id 查（词属主键域属 songmeta 不属本绑定表），词源 id 形态
+  // 是非法 id 直接 400 而非「合法未绑」404
+  assert.equal((await getM('lrclib_' + 'x'.repeat(40))).status, 400);
+  assert.equal((await getM('ytm_abc123def45')).status, 400);
 });
 
 test('POST /lyric/manual 入参闸：坏 id/坏 extId/缺键 → 400；异源 Origin → 403', async () => {
   assert.equal((await post({ id: 'bad id', extId: 'lrclib_1' })).status, 400);
+  // 键域收窄到轨道 id：ext 词源 id 形态（netease_/ytm_/lrclib_）不进
+  // song_id 白名单——写行永不消费的死行；pick/手录两支同闸 400 不落库
+  assert.equal((await post({ id: 'netease_123', lrc: '词' })).status, 400);
+  assert.equal((await post({ id: 'ytm_x', lrc: '词' })).status, 400);
+  assert.equal((await post({ id: 'lrclib_7', extId: 'lrclib_1' })).status, 400);
+  assert.equal(repo.getManual('netease_123'), null, 'ext id 拒收不落库');
+  assert.equal(repo.getManual('ytm_x'), null);
+  assert.equal((await del('netease_123')).status, 400);                // DELETE 同键域闸
   assert.equal((await post({ id: '880101', extId: 'spotify_1' })).status, 400);   // 源白名单外
   assert.equal((await post({ id: '880101', extId: 'lrclib_../../x' })).status, 400); // 脏尾段
   assert.equal((await post({ id: '880101' })).status, 400);                      // extId/lrc 双缺 → 400
@@ -308,7 +320,7 @@ test('POST 手录散戳单判不翻：正文夹单个 [mm:ss] → synced:false�
   assert.equal(r.body.hit.plain, '第一行词\n第二行提到 [01:23] 这个时间\n第三行词');
 });
 
-test('POST 手录归一化：\\r\\n/裸\\r → \\n、Cf 零宽剥除；空白/全元行/纯戳无词 → 400「歌词内容为空」', async () => {
+test('POST 手录归一化：\\r\\n/裸\\r → \\n、显式噪音集剥除；空白/全元行/纯戳无词 → 400「歌词内容为空」', async () => {
   const ip = nextIp();
   // Windows 粘贴 \r\n、老 Mac 裸 \r 统一成 \n；富文本复制夹带的
   // ZWSP（\u200B）/BOM（\uFEFF）剥除——不剥会让行首戳失配
@@ -320,7 +332,7 @@ test('POST 手录归一化：\\r\\n/裸\\r → \\n、Cf 零宽剥除；空白/�
   assert.equal(r.body.hit.lrc, '[00:01.00]甲\n[00:02.00]乙\n[00:03.00]丙');
   assert.equal(r.body.hit.plain, '甲\n乙\n丙');
   assert.equal(r.body.hit.synced, true);           // 归一后 3 戳行 → 滚动词
-  // 全空白（含 Cf 剥完后只剩空白）→ 400
+  // 全空白（含噪音集剥完后只剩空白）→ 400
   const blank = await json(await post({ id: '880123', lrc: '  \n\t\r\n\u200B\uFEFF  ' }, ip));
   assert.equal(blank.status, 400);
   assert.equal(blank.body.message, '歌词内容为空');
@@ -342,6 +354,71 @@ test('POST 手录归一化：\\r\\n/裸\\r → \\n、Cf 零宽剥除；空白/�
   assert.equal(stampOnly.body.message, '歌词内容为空');
   // 400 不落库——前面那次成功绑定仍是当前行
   assert.equal(repo.getManual('880123').lrc, '[00:01.00]甲\n[00:02.00]乙\n[00:03.00]丙');
+});
+
+test('POST 手录归一化（续）：\\u2028/\\u2029 → \\n 成行；Cc 控制符剥除；纯 \\x00 → 400', async () => {
+  const ip = nextIp();
+  // Unicode 行分隔符 \u2028/\u2029 同归 \n——富文本粘贴的段分隔
+  // 并进 LRC 行结构（归成行不是剥字）
+  const uls = await json(await post({ id: '880129', lrc: '一\u2028二\u2029三' }, ip));
+  assert.equal(uls.status, 200);
+  assert.equal(uls.body.hit.lrc, '一\n二\n三');
+  assert.equal(uls.body.hit.plain, '一\n二\n三');
+  // Cc 剥除：NUL \x00/ESC \x1b（ANSI 转义头）/DEL \x7f/C1 \x85
+  // 掉落库——\n(\x0A) 与 \t(\x09) 保留
+  const cc = await json(await post({ id: '880130', lrc: '\x00词一\x1b\n\t词二\x7f\x85' }, ip));
+  assert.equal(cc.status, 200);
+  assert.equal(cc.body.hit.lrc, '词一\n\t词二');
+  assert.equal(cc.body.hit.plain, '词一\n词二');
+  assert.ok(!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(repo.getManual('880130').lrc),
+    '落库词文不得残留 Cc 控制符');
+  // 纯 \x00 输入——Cc 剥完即空 → 400「歌词内容为空」不落库
+  const nul = await json(await post({ id: '880131', lrc: '\x00\x00\x00' }, ip));
+  assert.equal(nul.status, 400);
+  assert.equal(nul.body.message, '歌词内容为空');
+  assert.equal(repo.getManual('880131'), null);
+});
+
+test('POST 手录正字字符保留：emoji ZWJ 序列/旗帜 tag/ZWNJ/bidi 原样落库（不当噪音剥除）', async () => {
+  const ip = nextIp();
+  // \p{Cf} 全类剥除的旧行为会拆 ZWJ 序列（U+200D）、把旗帜 emoji
+  // （U+1F3F4 + tag 块 U+E0067/E0062/E0065/E006E/E0067/E007F）塌成
+  // 黑旗、毁波斯/阿拉伯 ZWNJ U+200C 与 LRM U+200E/RLM U+200F 混排——
+  // 收窄成显式噪音集后这些正字字符原样落库
+  const zwjSeq = '家\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+  const flag = '旗\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}';
+  const lrc = `${zwjSeq}\n${flag}\n波斯\u200C文\u200E混\u200F排`;
+  const r = await json(await post({ id: '880132', lrc }, ip));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.hit.lrc, lrc, '正字字符零剥除——词文原样落库');
+  const row = repo.getManual('880132');
+  assert.equal(row.lrc, lrc);
+  assert.ok(row.lrc.includes('\u200D'), 'ZWJ U+200D 保留');
+  assert.ok(row.lrc.includes('\u200C'), 'ZWNJ U+200C 保留');
+  assert.ok(row.lrc.includes('\u{E0062}'), '旗帜 tag U+E0062 保留');
+  assert.ok(row.lrc.includes('\u200E') && row.lrc.includes('\u200F'),
+    'LRM/RLM bidi 记号保留');
+  // GET 回包同形原样透——剥除若发生落库即不可逆，读口看到的还是原文
+  const g = await json(await getM('880132', ip));
+  assert.equal(g.body.hit.lrc, lrc);
+});
+
+test('repo getManual 哨兵闸按列值判：ext_id=manual 占位即归 null——source 签不参与判定', () => {
+  // 手工脏行/未来第二占位源：source 贴了别的签但 ext_id 仍是 'manual'
+  // 占位字面量——归一按「库里存了什么占位」判，'manual' 永不泄成
+  // extLyricId 跨曲串台
+  repo.upsertManual('880133', {
+    extId: 'manual', source: 'lrclib', lrc: '词', plain: '词', synced: false,
+  });
+  const dirty = repo.getManual('880133');
+  assert.equal(dirty.extId, null, 'ext_id 占位字面值即归 null（与 source 签无关）');
+  assert.equal(dirty.source, 'lrclib', 'source 签原样透——闸只动 extId');
+  // 反向同理：source 贴了 'manual' 签但 ext_id 不是占位字面量——
+  // 列值非哨兵就按原值透（判的是库里存的指针，不是标签）
+  repo.upsertManual('880134', {
+    extId: 'lrclib_9', source: 'manual', lrc: '词', plain: '词', synced: false,
+  });
+  assert.equal(repo.getManual('880134').extId, 'lrclib_9');
 });
 
 test('POST 分支闸：extId+lrc 同发 → 400 歧义不收；lrc 非 string/超帽 → schema 400', async () => {

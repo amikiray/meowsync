@@ -69,9 +69,10 @@ export const songMetaBody = z.looseObject({
 });
 
 // POST /lyric/manual 并集契约：点名支 {id, extId, token?} 与手录支
-// {id, lrc} 收在同一端点同桶同 CSRF 闸。id 是本站轨道/词源键（形态
-// 集合由路由层 SONG_ID_RES 把关——netease 数字/file_/qq_/bv_/yt_/ext
-// 词源 id），extId 是外源词源 id（EXT_LYRIC_ID_STRICT_RE 在路由层），
+// {id, lrc} 收在同一端点同桶同 CSRF 闸。id 是本站轨道 id（形态
+// 集合由路由层 SONG_ID_RES 把关——netease 数字/file_/qq_/bv_/yt_；
+// ext 词源 id 不收——写行无读口属死行），extId 是外源词源 id
+// （EXT_LYRIC_ID_STRICT_RE 在路由层），
 // token 是词源私有取词凭证（kugou accesskey——候选池透出，pick 时
 // 原样回传；上限 200 与 fetchByExtId 的 /^[\w-]{1,200}$/ 收口同口径，
 // 超长在服务层必拒）。extId/lrc 互斥与双缺判定带业务语义（歧义

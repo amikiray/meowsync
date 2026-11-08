@@ -1352,6 +1352,7 @@ export function usePlayer({
           lyrics.value = []
           currentLyricIndex.value = 0
           lyricOwnerKey.value = null
+          lyricOwnerManual = false // 手动账随词态同清——与 playSong catch 一本账
         } finally {
           if (!stale()) loadingLyrics.value = false
         }

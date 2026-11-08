@@ -1599,10 +1599,15 @@ async function downloadLyrics(songId, outputPath, signal, providerData) {
         }
       }
       // 纯文本词（无时间戳）且盘上已有本曲音频工件 → 进程内自动对齐补轴；
-      // 音频没下完/对齐失败都照旧落纯文本——有词好过没词
+      // 音频没下完/对齐失败都照旧落纯文本——有词好过没词。
+      // 补轴喂 plain 不喂 lrc：手录行 lrc 槽是用户原稿，可夹 [ti:]/[ar:]
+      // 元行与散戳——alignPlainLrc 按 \n 切行不滤元行，原稿喂进去元行
+      // 会被补成定时词行落盘（屏显走 plain 与工件不一致）。外源 hit
+      // plain 槽本就是剥后文本（语义等价更对）；pick 行 plain 缺省回落
+      // text 零行为差
       let alignedBy = null;
       if (!hit.synced && ctx.audioPath) {
-        const aligned = await alignPlainLrc(ctx.audioPath, text, signal);
+        const aligned = await alignPlainLrc(ctx.audioPath, hit.plain || text, signal);
         if (aligned) { text = aligned.lrc; alignedBy = aligned.alignedBy; }
       }
       // 外源产物落盘留痕：补轴词/外源同步词与官方词同形无法区分词源——
@@ -1653,7 +1658,8 @@ async function downloadLyrics(songId, outputPath, signal, providerData) {
     // 手选绑定终审（用户点名的词压过网易/QQ/外源级联全部自动词源——与
     // 播放链 getManualLyric 覆盖层同口径）：song_lyric_manual 有行即当
     // 级联命中走同一落盘尾段，外源级联与归属核验整链跳过。键域与路由
-    // 同源（数字/file_/qq_/bv_/yt_/ext 词源 id）。行词文为空（畸形行）
+    // 同源（数字/file_/qq_/bv_/yt_ 轨道 id——ext 词源 id 不在本表键域，
+    // 路由层白名单已收窄不收）。行词文为空（畸形行）
     // 归 null 落回自动链——手动层是覆盖层，永不许锁死词载主链
     let manual = null;
     try { manual = lyricManualRepo.getManual(songId); } catch { /* DB 抖动归无绑定 */ }

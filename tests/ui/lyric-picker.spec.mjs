@@ -3,7 +3,8 @@
 //                 usePlayer.lyricSearchFeed 同口径）、词源徽标/时长/滚动性/
 //                 预览行渲染、选定→POST 绑定→applied+关窗、词源失效 404
 //                 「该词源已失效」内联留窗、恢复自动匹配解绑、Esc/遮罩三点
-//                 关窗（busy 期失效）、卸载/重载断在飞请求；
+//                 关窗（busy 期失效）、焦点漏窗 Tab 经 window 补网钳回端点、
+//                 卸载/重载断在飞请求；
 //                 检索条改词重检——title=用户词/artist='' 入池（预填词回车
 //                 走自动口径）、幂等闸（比 title+artist 双槽）、在飞重入
 //                 掐断前发（候选/读口两腿同闸、旧代迟到不落不盖新代）、
@@ -11,7 +12,8 @@
 //                 恢复默认回填+重检、分口径空态文案；
 //                 手动录入模式——模式链往返草稿保活、{id,lrc} 保存→applied+
 //                 关窗、空白键闸/busy 全闸、绑定词底稿预填、400 内联留窗、
-//                 entry 态 ↑↓ 不被行导航抢
+//                 entry 态 ↑↓ 不被行导航抢、IME 合成中 Enter/Esc 归输入法、
+//                 maxlength 字帽/头行随模式文案/无 id 双闸
 //   musicApi 契约 — 真 wrapper 走假 http 层：getManualLyric HTTP 404→null、
 //                 pick/set/clear 调用形状与业务码闸（与 api-contract 谱同型，
 //                 收本文件避开其文件域）
@@ -108,8 +110,14 @@ const keydownCancelable = (el, key) => {
   return ev
 }
 
+// jsdom 不产布局——getClientRects 恒空集会把可聚焦集滤光，Tab 钳制变死
+// 代码（review-fixes F2/fullscreen-player 同款桩）；本组件无隐藏 file
+// input，一律回非空矩形即可
+const realGetClientRects = Element.prototype.getClientRects
+
 beforeEach(() => {
   vi.clearAllMocks()
+  Element.prototype.getClientRects = function () { return [{ width: 1 }] }
   musicApi.getLyricCandidates.mockResolvedValue([...CANDIDATES])
   musicApi.getManualLyric.mockResolvedValue(null)
   musicApi.pickManualLyric.mockResolvedValue({ code: 200 })
@@ -119,6 +127,7 @@ beforeEach(() => {
 afterEach(() => {
   while (mounted.length) mounted.pop().unmount()
   document.body.innerHTML = ''
+  Element.prototype.getClientRects = realGetClientRects
 })
 
 describe('LyricPicker：候选列表', () => {
@@ -215,6 +224,23 @@ describe('LyricPicker：候选列表', () => {
     // 第二轮回默认实现的候选列表——错误态退场
     expect(rowEls()).toHaveLength(3)
     expect(document.querySelector('.lp-state')).toBeNull()
+  })
+
+  it('失败态「重试」随全窗 busy 同闸（解绑在飞期禁用）', async () => {
+    musicApi.getLyricCandidates.mockRejectedValueOnce(new Error('boom'))
+    // 有手动绑定才有 .lp-clear——借解绑在飞造 busy 现场
+    musicApi.getManualLyric.mockResolvedValue({ lrc: '[00:01]x', source: 'ytm' })
+    let resolveClear
+    musicApi.clearManualLyric.mockReturnValue(new Promise(r => { resolveClear = r }))
+    mountPicker()
+    await flush()
+    const retryBtn = document.querySelector('.lp-retry button')
+    expect(retryBtn.disabled).toBe(false)
+    click(document.querySelector('.lp-clear')) // 解绑在飞 → busy=true
+    await flush()
+    expect(retryBtn.disabled).toBe(true)
+    resolveClear({ code: 200 })
+    await flush()
   })
 
   it('加载中与空候选两态文案', async () => {
@@ -427,6 +453,33 @@ describe('LyricPicker：检索条', () => {
     expect(entryArea().value).toBe('[00:01.00]新代手录词')
   })
 
+  it('IME 合成中 Enter 归输入法：不 preventDefault 不触发半成品检索；定稿后恢复', async () => {
+    mountPicker()
+    await flush()
+    typeQuery('新词')
+    // 拼音候选窗里 Enter 是选词定稿——isComposing 形不消费不检索（否则
+    // 用户还没选定候选词就先发了一发半截词检索）
+    const e1 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(e1, 'isComposing', { value: true }) // init 字典不收此键，实例覆写
+    searchInput().dispatchEvent(e1)
+    await flush()
+    expect(e1.defaultPrevented).toBe(false)
+    expect(musicApi.getLyricCandidates).toHaveBeenCalledTimes(1) // 仍只有首载
+    // keyCode=229 旧形（部分 IME 只打 229 不上 isComposing）同闸
+    const e2 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(e2, 'keyCode', { value: 229 })
+    searchInput().dispatchEvent(e2)
+    await flush()
+    expect(e2.defaultPrevented).toBe(false)
+    expect(musicApi.getLyricCandidates).toHaveBeenCalledTimes(1)
+    // compositionend 后正常 Enter 恢复提交——真发一手动词检索
+    submitSearch()
+    await flush()
+    expect(musicApi.getLyricCandidates).toHaveBeenCalledTimes(2)
+    expect(musicApi.getLyricCandidates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: '新词', artist: '' }), expect.anything())
+  })
+
   it('候选检索 loading 不锁检索条（busy 闸只盖 pick/clearManual）', async () => {
     musicApi.getLyricCandidates.mockReturnValue(new Promise(() => {})) // 挂起停在检索态
     mountPicker()
@@ -508,15 +561,20 @@ describe('LyricPicker：手动录入', () => {
     // 页脚恒渲染：无手动绑定时模式链也在（.lp-mode——.lp-clear 仍缺席）
     expect(modeLink()?.textContent).toBe('手动录入歌词')
     expect(document.querySelector('.lp-clear')).toBeNull()
+    // 头行文案与 :aria-label 同口径随模式切（视/读一致）
+    expect(document.querySelector('.pg-menu-head > span.truncate').textContent).toContain('手动匹配歌词')
     click(modeLink())
     await flush()
     // entry 面板接管主区：textarea 在场且聚焦，检索条/候选列表退场
     expect(entryArea()).toBeTruthy()
     expect(entryArea().getAttribute('aria-label')).toBe('歌词文本')
+    // maxlength 与 lrc schema 128K 字帽同值——客户端侧先闸不吃 zod 英文 400
+    expect(entryArea().getAttribute('maxlength')).toBe('131072')
     expect(document.activeElement).toBe(entryArea())
     expect(searchInput()).toBeNull()
     expect(document.querySelector('.lp-list')).toBeNull()
     expect(dialogEl().getAttribute('aria-label')).toBe('手动录入歌词')
+    expect(document.querySelector('.pg-menu-head > span.truncate').textContent).toContain('手动录入歌词')
     expect(modeLink().textContent).toBe('返回候选列表')
     typeEntry('[00:01.00]一行\n[00:04.00]二行')
     await flush()
@@ -525,9 +583,19 @@ describe('LyricPicker：手动录入', () => {
     await flush()
     expect(rowEls()).toHaveLength(3)
     expect(dialogEl().getAttribute('aria-label')).toBe('手动匹配歌词')
+    expect(document.querySelector('.pg-menu-head > span.truncate').textContent).toContain('手动匹配歌词')
     click(modeLink())
     await flush()
     expect(entryArea().value).toBe('[00:01.00]一行\n[00:04.00]二行')
+  })
+
+  it('song0 无 id：检索行/模式链同闸禁用——无 id 曲不进全禁死路面板', async () => {
+    mountPicker({ song: { name: '无id曲', ar: [] } })
+    await flush()
+    expect(searchInput().disabled).toBe(true)
+    expect(searchGo().disabled).toBe(true)
+    // 模式链与检索行同闸律：无 id 进 entry 也是全禁死路，入口先锁
+    expect(modeLink().disabled).toBe(true)
   })
 
   it('保存 → setManualLyric {id,lrc} → applied+close+成功 toast', async () => {
@@ -726,6 +794,48 @@ describe('LyricPicker：关闭与中止', () => {
     keydown(document.body, 'k')
     expect(w.emitted('close')).toBeUndefined()
     keydown(document.body, 'Escape')
+    expect(w.emitted('close')).toHaveLength(1)
+  })
+
+  it('焦点落 body 时 Tab/Shift+Tab 经 window 补网钳回窗内端点——回窗通道不吞死', async () => {
+    mountPicker()
+    await flush()
+    // 点遮罩/busy 期聚焦钮被 disable 掉焦 → ae 洗回 body——此形态下 Tab
+    // 若被吞死键盘再回不到窗内（死锁）；capture 段路由 trap 钳回端点
+    dialogEl().blur()
+    expect(document.activeElement).toBe(document.body)
+    // 可聚焦集 DOM 序端点：首=头部 ✕、末=模式链（manualHit=null 时 .lp-clear 缺席）
+    const first = dialogEl().querySelector('.pg-menu-head button[aria-label="关闭"]')
+    const last = dialogEl().querySelector('.lp-mode')
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    document.body.dispatchEvent(tab)
+    expect(tab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(first)
+    // Shift+Tab 同口钳回末项（ae 洗回 body 重演漏窗形态）
+    document.activeElement.blur()
+    expect(document.activeElement).toBe(document.body)
+    const stab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+    document.body.dispatchEvent(stab)
+    expect(stab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(last)
+  })
+
+  it('IME 合成中 Esc 不关窗丢稿（候选窗 Esc 归输入法）；定稿后恢复', async () => {
+    const w = mountPicker()
+    await flush()
+    // window 冒泡位探针：截停安全网对 composition 键同样生效——早退放行
+    // 是「不消费」不是「放给 App 热键」
+    const winSpy = vi.fn()
+    window.addEventListener('keydown', winSpy)
+    const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    Object.defineProperty(ev, 'isComposing', { value: true })
+    dialogEl().dispatchEvent(ev)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(winSpy).not.toHaveBeenCalled() // 冒泡屏蔽先行——安全网不丢
+    expect(w.emitted('close')).toBeUndefined()
+    window.removeEventListener('keydown', winSpy)
+    // compositionend 后正常 Esc 恢复关窗
+    keydown(dialogEl(), 'Escape')
     expect(w.emitted('close')).toHaveLength(1)
   })
 
