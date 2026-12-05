@@ -2,19 +2,49 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="MeowSync - 复古像素风网易云音乐播放器" />
+    <link rel="icon" type="image/png" href="/cinnamoroll1.png" />
+    <!-- resizes-content：Android 键盘弹出时收缩布局视口——居中弹窗的
+         底部输入行不会被键盘盖住（无此声明默认 overlays-content 视口不缩） -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <!-- 视频封面（hdslb 等图床）对第三方 Referer 一律 403、无 Referer 放行；
+         meta 随文档走——Vite dev/preview 与任何不经 Hono 的服务形态都生效
+         （Hono secureHeaders 对生产响应也下同款头，双保险） -->
+    <meta name="referrer" content="no-referrer" />
+    <meta name="description" content="MeowSync - 网易云音乐播放器" />
     <title>MeowSync</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@300;400;600;700&display=swap" rel="stylesheet">
+    <script>
+      // 首帧前恢复持久化主题，避免主题闪变；未知值由 CSS 自然回落默认
+      // 键名与 src/lib/theme.js 的 STORAGE_KEY 必须保持同步
+      try {
+        var t = localStorage.getItem('meowsync-theme')
+        if (t) document.documentElement.setAttribute('data-theme', t)
+      } catch (e) {}
+    </script>
+    <style>
+      /* 启动闪屏——先于令牌 CSS 加载，字面量须与 style.css :root 默认主题保持一致；
+         新主题若需改闪屏色，在此追加 :root[data-theme="id"] .boot-splash 钩子 */
+      .boot-splash { min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #fefefe; font-family: 'JetBrains Mono', monospace; }
+      .boot-splash-card { border: 1.2px solid #1e1e1e; padding: 24px 32px; text-align: center; }
+      .boot-splash-card p { margin: 0; letter-spacing: .05em; color: #1e1e1e; }
+      .boot-splash-name { font-size: 12px; }
+      /* hint 降档色须写 .boot-splash-card .boot-splash-hint——.boot-splash-card p
+         (0,1,1) 与单类 (0,1,0) 平手后胜，裸类选择器是死声明 */
+      .boot-splash-card .boot-splash-hint { font-size: 11px; color: rgba(30,30,30,.64); margin-top: 8px !important; }
+      /* glitch-restoration 闪屏钩子：近白字段 + slate 墨 + 圆角柔影（令牌见 style.css） */
+      :root[data-theme="glitch-restoration"] .boot-splash { background: #fbfbfb; font-family: 'Fusion Pixel', 'JetBrains Mono', monospace; }
+      :root[data-theme="glitch-restoration"] .boot-splash-card { border: 2px solid #4e5662; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,.08); }
+      :root[data-theme="glitch-restoration"] .boot-splash-card p { color: #4e5662; }
+      :root[data-theme="glitch-restoration"] .boot-splash-card .boot-splash-hint { color: rgba(78,86,98,.64); }
+    </style>
   </head>
   <body>
     <div id="app">
-      <div style="padding: 20px; text-align: center; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; background-color: rgb(173, 215, 230);">
-        <img src="/cinnamoroll.gif" alt="Loading" style="width: 120px; height: auto; margin-bottom: 20px; image-rendering: pixelated;" />
-        <p style="font-family: 'Fusion Pixel', 'Press Start 2P', monospace; color: rgb(120, 90, 100); font-size: 16px; margin: 0;">Loading...</p>
+      <div class="boot-splash">
+        <div class="boot-splash-card">
+          <p class="boot-splash-name">meowsync</p>
+          <p class="boot-splash-hint">loading…</p>
+          <noscript><p class="boot-splash-hint">需要启用 JavaScript 才能运行</p></noscript>
+        </div>
       </div>
     </div>
     <script type="module" src="/src/main.js"></script>

@@ -1,96 +1,549 @@
 <template>
+  <!-- 登录门：探活完成前不渲染任何业务壳（否则 RemoteController 会抢在
+       状态判定前发起未认证 WS）；需要登录而未认证时 AuthGate 接管全屏；
+       登录成功整页重载重走初始化 -->
+  <div v-if="!authState.booted" style="position:fixed;inset:0;background:var(--page);z-index:var(--z-menu)"></div>
+  <AuthGate
+    v-else-if="authRequired()"
+    :is-setup="authState.setupRequired"
+    :expired="authState.expired"
+    @authed="onAuthed"
+    @skip="dismissSetup"
+  />
+
   <!-- 手机控制器模式 -->
-  <RemoteController v-if="remoteMode === 'controller'" :ws-url="remoteControllerWsUrl" />
+  <RemoteController v-else-if="remoteMode === 'controller'" :ws-url="remoteControllerWsUrl" :ws-protocols="remoteWsProtocols" />
 
-  <div v-else id="app" class="min-h-screen lg:h-screen lg:overflow-hidden lg:flex lg:flex-col">
-    <!-- 顶部导航 -->
-    <TopNavigation />
+  <!-- 应用壳：纸面顶栏 / 左库侧栏+全宽主区（每视图一张饱和纸色） / 墨色底条 -->
+  <div v-else class="app-shell" :data-view="centerView">
+    <!-- 顶部导航（含歌单搜索） -->
+    <TopNavigation
+      ref="topNavRef"
+      :is-search-view="centerView === 'search'"
+      v-model:search-query="searchQuery"
+      :sidebar-open="sidebarOpen"
+      :remote-mode="remoteMode"
+      @toggle-sidebar="sidebarOpen = !sidebarOpen"
+      @nav-home="navHome"
+      @search="handleSearch"
+      @search-by-id="previewPlaylistById"
+      @search-song="(id) => importNeteaseSongById(id, { asResult: true })"
+      @search-netease="handlePlaylistSearch"
+      @search-bili="(q) => importBilibiliOrFav(q, { asResult: true })"
+      @search-bili-songs="handleBiliSongSearch"
+      @search-yt="(q) => importYouTubeOrPlaylist(q, { asResult: true })"
+      @search-yt-songs="handleYTSongSearch"
+      @search-qq="(q) => importQQ(q, { asResult: true })"
+      @search-qq-pl="importQQPlaylist"
+      @search-qq-songs="handleQQSongSearch"
+    />
 
-    <div class="max-w-[1440px] mx-auto w-full px-4 sm:px-6 lg:px-16 pt-6 pb-32 md:pb-32 lg:pt-10 lg:pb-10 desktop-content lg:flex-1 lg:min-h-0">
-      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <!-- 左侧：歌单列表 -->
-        <div class="lg:col-span-1">
-          <PlaylistPanel
-            :active-tab="activeTab"
-            v-model:search-query="searchQuery"
-            :loading="loading"
-            :selected-playlist="selectedPlaylist"
-            :user-playlists="userPlaylists"
-            :search-results="searchResults"
-            :current-page="playlistCurrentPage"
-            :page-size="playlistPageSize"
-            :collapsed="playlistCollapsed"
-            @update:active-tab="activeTab = $event"
-            @search="searchPlaylists"
-            @search-by-id="loadPlaylistByIdAndAdd"
-            @select-playlist="selectPlaylist"
-            @add-playlist="addPlaylistToLibrary"
-            @remove-playlist="removePlaylistFromLibrary"
-            @go-to-page="goToPlaylistPage"
-            @prev-page="prevPlaylistPage"
-            @next-page="nextPlaylistPage"
-            @toggle-collapse="togglePlaylistCollapse"
-          />
+    <div class="app-body">
+      <!-- 移动端侧栏抽屉遮罩 -->
+      <div v-if="sidebarOpen" class="sidebar-scrim" @click="sidebarOpen = false"></div>
+
+      <!-- 左侧：歌单库（桌面常驻 / 移动端抽屉） -->
+      <aside class="app-sidebar" :class="{ 'app-sidebar--open': sidebarOpen }" aria-label="歌单库">
+        <PlaylistPanel
+          :loading="loading"
+          :selected-playlist="selectedPlaylist"
+          :user-playlists="userPlaylists"
+          :center-view="centerView"
+          :remote-mode="remoteMode"
+          @select-playlist="selectPlaylistAndShow"
+          @play-playlist="playPlaylistFromSidebar"
+          @remove-playlist="handleRemovePlaylist"
+          @open-create-playlist="handleOpenCreatePlaylist"
+          @edit-playlist="handleOpenEditPlaylist"
+          @playlist-downloads-deleted="handlePlaylistDownloadsDeleted"
+          @view-download-progress="openDownloadsForPlaylist"
+          @nav-view="onSidebarNav"
+        />
+      </aside>
+
+      <!-- 主区：首页发现流 / 歌曲列表 / 搜索结果 / watch 播放页 / 下载管理 -->
+      <main class="app-main">
+        <!-- 触屏下拉刷新指示：流内高跟随手势位移把内容推开（.app-main
+             flex 列首件）；刷新中钉阈高+转圈。纯视觉反馈——aria-hidden -->
+        <div
+          class="ptr-indicator"
+          :class="{ 'ptr-indicator--drag': ptrDragging }"
+          :style="{ height: `${ptrPullPx}px` }"
+          aria-hidden="true"
+        >
+          <span v-if="ptrRefreshing" class="pixel-loading"></span>
+          <i v-else class="ptr-grip" :class="{ 'ptr-grip--on': ptrPullPx >= PTR_THRESHOLD_PX }"></i>
         </div>
+        <HomeFeed
+          v-if="centerView === 'home'"
+          :recent-playlists="playlistHistory"
+          :user-playlists="userPlaylists"
+          :recents="playHistory"
+          :current-song-id="currentSong?.id ?? null"
+          :playing-playlist-id="playingPlaylistId"
+          :is-playing="isPlaying"
+          @open="openShelfPlaylist"
+          @open-watch="enterWatch"
+          @resume-watch="resumeWatch"
+          @play-song="openWatchRecent"
+          @play-playlist="playShelfPlaylist"
+          @add-to-playlist="handleOpenAddToPlaylist"
+        />
+        <SongList
+          v-else-if="centerView === 'songs'"
+          :songs="songs"
+          :loading-songs="loadingSongs"
+          :current-song="currentSong"
+          :is-playing="isPlaying"
+          :show-vip-songs="showVipSongs"
+          :selected-playlist="selectedPlaylist"
+          :playlist-downloads-refresh-key="playlistDownloadsRefreshKey"
+          :playlist-in-library="selectedPlaylistInLibrary"
+          @play-song="openWatchSong"
+          @play-all="playPlaylistAndWatch(false)"
+          @play-shuffle="playPlaylistAndWatch(true)"
+          @play-next="playNextInQueue"
+          @add-to-queue="addToQueueEnd"
+          @add-to-playlist="handleOpenAddToPlaylist"
+          @add-songs="handleOpenSongPicker"
+          @edit-song="openSongForm"
+          @remove-from-playlist="handleRemoveSongFromPlaylist"
+          @sync-playlist="syncPlaylist"
+          @collect-playlist="collectSelectedPlaylist"
+          @toggle-vip-songs="showVipSongs = !showVipSongs"
+          @move-song="moveSongInPlaylist"
+          @group-by-artist="groupSongsByArtist"
+          @open-downloads="openDownloadsForPlaylist(selectedPlaylist?.id)"
+          @song-meta-updated="savePlaylistsToStorage"
+        />
+        <!-- :query 喂立案词 searchSongQuery 而非框内活词：搜「晴天」后框里
+             改打未提交的字不该翻页头旧账；在途/失败期 handler 先清 ''，
+             ctx 行自动隐（v-if 有词才渲） -->
+        <PlaylistGrid
+          v-else-if="centerView === 'search'"
+          :results="searchResults"
+          :songs="searchSongResults"
+          :query="searchSongQuery"
+          :search-source="searchSource"
+          :song-total="searchSongTotal"
+          :song-has-more="searchSongHasMore"
+          :song-loading-more="searchSongLoadingMore"
+          :current-song="currentSong"
+          :user-playlists="userPlaylists"
+          :loading="searching"
+          @open="openSearchPlaylist"
+          @add="addPlaylistToLibrary"
+          @play-song="openWatchSearchSong"
+          @add-to-playlist="handleOpenAddToPlaylist"
+          @close="closeSearchView"
+          @load-more-songs="loadMoreSearchSongs"
+        />
+        <!-- YTM watch 播放页：点单曲进入；歌词/待播/相关都在页内右栏，不遮主区 -->
+        <WatchView
+          v-else-if="centerView === 'watch'"
+          :current-song="currentSong"
+          :is-playing="isPlaying"
+          :song-switching="songSwitching"
+          :queue="playingSongs"
+          :queue-title="queueTitle"
+          :queue-owner="queueOwner"
+          :current-time="currentTime"
+          :lyrics="lyrics"
+          :current-lyric-index="currentLyricIndex"
+          :loading-lyrics="loadingLyrics"
+          :lyric-offset-ms="lyricOffsetMs"
+          :lyric-fetching="lyricFetching"
+          :playback-error="playbackError"
+          :duration-warning="durationWarning"
+          :fullscreen-player-open="isFullscreenPlayerOpen"
+          :shuffle-on="shuffleOn"
+          :play-mode="playMode"
+          :play-mode-text="getPlayModeText()"
+          :song-downloading="songDownloading"
+          :song-downloaded="songDownloaded"
+          v-model:tab="watchTab"
+          v-model:autoplay="autoplayOn"
+          @lyric-offset-adjust="adjustLyricOffset"
+          @lyric-offset-reset="resetLyricOffset"
+          @lyric-fetch="manualFetchLyrics"
+          @lyric-align="alignCurrentLyrics"
+          @download-song="onWatchDownloadSong"
+          @back="watchBack"
+          @open-fullscreen="openFullscreenPlayer"
+          @toggle-play="togglePlay"
+          @toggle-shuffle="toggleShuffle"
+          @toggle-play-mode="togglePlayMode"
+          @queue-jump="queueJump"
+          @queue-remove="queueRemove"
+          @queue-move="queueMove"
+          @save-queue="saveQueueAsPlaylist"
+          @clear-queue="clearQueue"
+          @play-song="playSongFromRelated"
+          @open-source="openQueueSource"
+          @add-to-playlist="handleOpenAddToPlaylist"
+        />
+        <SettingsPanel v-else-if="centerView === 'settings'" />
+        <DownloadsPanel
+          v-else-if="centerView === 'downloads'"
+          :preselect-playlist-id="downloadsPl"
+          :preselect-seq="downloadsPlSeq"
+          @preselect-expired="clearDownloadsPl"
+        />
+        <!-- 未知 centerView 不落任何分支——旧 v-else 兜底会把陌生/脏值视图
+             静默渲成下载页（还顺手激活其轮询），显式空分支更诚实 -->
+        <template v-else></template>
+      </main>
+    </div>
 
-        <!-- 中间：歌曲列表 -->
-        <div class="lg:col-span-1">
-          <SongList
-            :songs="songs"
-            :loading-songs="loadingSongs"
-            :current-song="currentSong"
-            :is-playing="isPlaying"
-            :show-vip-songs="showVipSongs"
-            :play-mode-text="getPlayModeText()"
-            :current-page="currentPage"
-            :page-size="pageSize"
-            :collapsed="songListCollapsed"
-            @play-song="playSong"
-            @toggle-play-mode="togglePlayMode"
-            @toggle-vip-songs="showVipSongs = !showVipSongs"
-            @go-to-page="goToPage"
-            @prev-page="prevPage"
-            @next-page="nextPage"
-            @toggle-collapse="toggleSongListCollapse"
-          />
-        </div>
+    <!-- 底部播放器（文档流内嵌；无歌曲时渲染待机墨条，全屏沉浸时隐藏） -->
+    <BottomPlayer
+      v-if="!isFullscreenPlayerOpen"
+      :current-song="currentSong"
+      :is-playing="isPlaying"
+      :current-time="currentTime"
+      :duration="duration"
+      :volume="volume"
+      :muted="volume === 0"
+      :song-switching="songSwitching"
+      :playback-list="playingSongs"
+      :current-index="currentPlayingIndex()"
+      :is-temp-playlist="playerIsTemp"
+      :play-mode="playMode"
+      :play-mode-text="getPlayModeText()"
+      :shuffle-on="shuffleOn"
+      :autoplay-on="autoplayOn"
+      :watch-open="centerView === 'watch'"
+      @toggle-play="togglePlay"
+      @previous="previousSong"
+      @next="nextSong"
+      @seek="seekTo"
+      @update-volume="updateVolume"
+      @toggle-mute="toggleMute"
+      @toggle-play-mode="togglePlayMode"
+      @toggle-shuffle="toggleShuffle"
+      @open-watch="openWatchOrBack"
+      @enter-fullscreen="openFullscreenPlayer"
+    />
 
-        <!-- 右侧：歌词面板 -->
-        <div class="lg:col-span-1">
-          <LyricsPanel
-            :current-song="currentSong"
-            :is-playing="isPlaying"
-            :lyrics="lyrics"
-            :current-lyric-index="currentLyricIndex"
-            :auto-follow-lyrics="autoFollowLyrics"
-            :loading-lyrics="loadingLyrics"
-            :song-switching="songSwitching"
-            :duration-warning="durationWarning"
-            :collapsed="lyricsCollapsed"
-            @toggle-auto-follow-lyrics="toggleAutoFollowLyrics"
-            @toggle-collapse="toggleLyricsCollapse"
-          />
+
+    <!-- 添加到歌单选择器（待播/相关/歌单页/搜索结果四处行共用入口）。
+         居中模态复用 pg-menu 皮：歌单列表 + 底部新建行 -->
+    <Teleport to="body">
+      <div
+        v-if="addTargetSong"
+        class="atp-overlay"
+        @mousedown="onOverlayDown"
+        @mouseup="onOverlayUp"
+        @click="onAtpOverlayClick"
+      >
+        <div
+          class="atp-dialog"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="`添加 ${addTargetSong.name} 到歌单`"
+          @click.stop
+          @keydown="onDialogTrapKeydown"
+        >
+          <div class="pg-menu-head flex items-center justify-between gap-2">
+            <span class="truncate min-w-0">添加到歌单 · {{ addTargetSong.name }}</span>
+            <button
+              type="button"
+              class="pg-icobtn pg-icobtn--bare pg-icobtn--sm shrink-0"
+              aria-label="关闭"
+              title="关闭"
+              @click="addTargetSong = null"
+            ><PixelIcon name="close" :size="13" /></button>
+          </div>
+          <div class="atp-list">
+            <button
+              v-for="pl in addablePlaylists"
+              :key="pl.id"
+              class="pg-menu-item"
+              :title="`加入《${pl.name}》`"
+              @click="addSongToPlaylist(pl)"
+            >
+              <PixelIcon name="m-list" :size="13" />
+              <span class="atp-name">{{ pl.name }}</span>
+              <span class="atp-count">{{ pl.trackCount ?? pl.tracks?.length ?? 0 }} 首</span>
+            </button>
+            <p v-if="!addablePlaylists.length" class="atp-empty">还没有歌单，在下面建一个</p>
+          </div>
+          <div class="atp-new">
+            <input
+              ref="atpInput"
+              v-model="newPlaylistName"
+              placeholder="新建歌单…"
+              maxlength="40"
+              aria-label="新歌单名称"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && createPlaylistAndAdd()"
+            />
+            <button
+              class="ink-btn ink-btn--sm"
+              :disabled="!newPlaylistName.trim()"
+              @click="createPlaylistAndAdd"
+            >新建</button>
+          </div>
         </div>
       </div>
+    </Teleport>
 
-      <!-- 底部播放器 -->
-      <BottomPlayer
-        v-if="currentSong && !isFullscreenPlayerOpen"
-        :current-song="currentSong"
-        :is-playing="isPlaying"
-        :current-time="currentTime"
-        :duration="duration"
-        :volume="volume"
-        :song-switching="songSwitching"
-        @toggle-play="togglePlay"
-        @previous-song="previousSong"
-        @next-song="nextSong"
-        @seek-to="seekTo"
-        @update-volume="updateVolume"
-        @open-fullscreen="openFullscreenPlayer"
-        v-model:player-hidden="playerHidden"
-      />
-    </div>
+    <!-- 新建空白歌单（侧栏头添加键触发）：复用 atp 模态皮，仅头 + 命名行 -->
+    <Teleport to="body">
+      <div
+        v-if="createPlaylistOpen"
+        class="atp-overlay"
+        @mousedown="onOverlayDown"
+        @mouseup="onOverlayUp"
+        @click="onCreateOverlayClick"
+      >
+        <div
+          class="atp-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="新建歌单"
+          @click.stop
+          @keydown="onDialogTrapKeydown"
+        >
+          <div class="pg-menu-head flex items-center justify-between gap-2">
+            <span class="truncate min-w-0">新建歌单</span>
+            <button
+              type="button"
+              class="pg-icobtn pg-icobtn--bare pg-icobtn--sm shrink-0"
+              aria-label="关闭"
+              title="关闭"
+              @click="closeCreatePlaylist()"
+            ><PixelIcon name="close" :size="13" /></button>
+          </div>
+          <div class="atp-new atp-new--flush">
+            <input
+              ref="createPlaylistInput"
+              v-model="createPlaylistName"
+              placeholder="歌单名…"
+              maxlength="40"
+              aria-label="歌单名称"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitCreatePlaylist()"
+            />
+            <button
+              class="ink-btn ink-btn--sm"
+              :disabled="!createPlaylistName.trim()"
+              @click="submitCreatePlaylist"
+            >创建</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 编辑自建本地单：结构复用新建弹窗，开关分开（新建空名、编辑要预填） -->
+    <Teleport to="body">
+      <div
+        v-if="editPlaylistOpen"
+        class="atp-overlay"
+        @mousedown="onOverlayDown"
+        @mouseup="onOverlayUp"
+        @click="onEditOverlayClick"
+      >
+        <div
+          class="atp-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑歌单"
+          @click.stop
+          @keydown="onDialogTrapKeydown"
+        >
+          <div class="pg-menu-head flex items-center justify-between gap-2">
+            <span class="truncate min-w-0">编辑歌单</span>
+            <button
+              type="button"
+              class="pg-icobtn pg-icobtn--bare pg-icobtn--sm shrink-0"
+              aria-label="关闭"
+              title="关闭"
+              @click="closeEditPlaylist()"
+            ><PixelIcon name="close" :size="13" /></button>
+          </div>
+          <div class="atp-list">
+            <div class="edit-cover-preview-wrap">
+              <img
+                v-if="coverSizeUrl(editPreviewCover, 96)"
+                class="edit-cover-preview"
+                :src="httpsCover(coverSizeUrl(editPreviewCover, 96))"
+                alt=""
+              />
+              <div v-else class="edit-cover-preview edit-cover-preview--empty"><PixelIcon name="note" :size="16" /></div>
+            </div>
+            <div class="edit-cover-modes" role="radiogroup" aria-label="封面">
+              <label class="edit-cover-mode">
+                <input type="radio" name="edit-cover-mode" value="keep" v-model="editCoverMode" />
+                <span>保留当前封面</span>
+              </label>
+              <label class="edit-cover-mode">
+                <input type="radio" name="edit-cover-mode" value="clear" v-model="editCoverMode" />
+                <span>跟随第一首</span>
+              </label>
+              <label class="edit-cover-mode">
+                <input type="radio" name="edit-cover-mode" value="url" v-model="editCoverMode" />
+                <span>使用图片地址</span>
+              </label>
+            </div>
+            <input
+              v-if="editCoverMode === 'url'"
+              v-model="editCoverUrl"
+              class="edit-cover-url"
+              aria-label="封面图片地址"
+              placeholder="https://"
+              maxlength="500"
+              @input="editCoverMode = 'url'"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitEditPlaylist()"
+            />
+            <div v-if="editCoverCandidates.length" class="edit-cover-picks">
+              <p class="edit-cover-picks-label">从曲目封面选择</p>
+              <div class="edit-cover-pick-row">
+                <button
+                  v-for="c in editCoverCandidates"
+                  :key="c.url"
+                  type="button"
+                  class="edit-cover-pick"
+                  :aria-label="editCoverPickLabel(c)"
+                  @click="pickEditCover(c.url)"
+                >
+                  <img
+                    v-if="coverSizeUrl(c.url, 36)"
+                    :src="httpsCover(coverSizeUrl(c.url, 36))"
+                    alt=""
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="atp-new">
+            <input
+              ref="editPlaylistInput"
+              v-model="editPlaylistName"
+              placeholder="歌单名…"
+              maxlength="40"
+              aria-label="歌单名称"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitEditPlaylist()"
+            />
+            <button
+              class="ink-btn ink-btn--sm"
+              :disabled="!editPlaylistName.trim()"
+              @click="submitEditPlaylist"
+            >保存</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 点歌台：搜索网易云 / 粘歌曲链接或 ID / B 站、YouTube 链接，向当前歌单一连追加。
+         复用 atp 模态皮，加宽成 asp-dialog 容纳结果行 -->
+    <Teleport to="body">
+      <div
+        v-if="songPickerOpen"
+        class="atp-overlay"
+        @mousedown="onOverlayDown"
+        @mouseup="onOverlayUp"
+        @click="onPickerOverlayClick"
+      >
+        <div
+          class="atp-dialog asp-dialog"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="`添加歌曲到 ${selectedPlaylist?.name}`"
+          @click.stop
+          @keydown="onDialogTrapKeydown"
+        >
+          <div class="pg-menu-head flex items-center justify-between gap-2">
+            <span class="truncate min-w-0">添加歌曲 · {{ selectedPlaylist?.name }}</span>
+            <button
+              type="button"
+              class="pg-icobtn pg-icobtn--bare pg-icobtn--sm shrink-0"
+              aria-label="关闭"
+              title="关闭"
+              @click="closeSongPicker()"
+            ><PixelIcon name="close" :size="13" /></button>
+          </div>
+          <div class="atp-new asp-search">
+            <input
+              ref="songPickerInput"
+              v-model="songPickerQuery"
+              placeholder="搜歌名 / 粘歌曲链接、ID 或 B 站/YouTube 链接"
+              aria-label="搜索或粘贴歌曲"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && songPickerSearch()"
+            />
+            <button
+              class="ink-btn ink-btn--sm"
+              :disabled="!songPickerQuery.trim() || songPickerSearching"
+              @click="songPickerSearch"
+            ><PixelIcon name="search" :size="12" /> {{ songPickerSearching ? '…' : '搜索' }}</button>
+          </div>
+          <!-- 前缀语法指路行：netease:/qq:/yt:/bili: 是隐性语法，
+               只写进 placeholder 用户看不见——mono 微标签钉在输入框正下方
+               （样式见底部 scoped：asp-search 的底发丝线让位给本行） -->
+          <p class="pg-label pg-label--dim asp-hint">支持粘贴各源链接；netease: / qq: / yt: / bili: 前缀指定源</p>
+          <div class="atp-list" role="list" aria-label="搜索结果">
+            <!-- 「从 0 新建」入口：上传音频/视频/歌词/封面组成本地 file_ 曲，
+                 与搜歌并列是点歌台的第二条进曲通道 -->
+            <div v-if="canCreateLocalSong" class="asp-row asp-row--create" role="listitem">
+              <div class="asp-text">
+                <div class="asp-name">新建歌曲</div>
+                <div class="asp-artist">上传本地音频/视频文件</div>
+              </div>
+              <button
+                class="ink-btn ink-btn--sm asp-add"
+                aria-haspopup="dialog"
+                aria-label="新建歌曲（上传本地文件）"
+                @click="openSongForm()"
+              >创建</button>
+            </div>
+            <div
+              v-for="(song, index) in songPickerResults"
+              :key="`asp-${index}-${song.id}`"
+              class="asp-row"
+              role="listitem"
+            >
+              <img
+                v-if="coverSizeUrl(song.al?.picUrl, 80)"
+                class="asp-cover"
+                :src="httpsCover(coverSizeUrl(song.al.picUrl, 80))"
+                alt=""
+                loading="lazy"
+                decoding="async"
+              />
+              <div class="asp-text">
+                <div class="asp-name" :title="song.name">{{ song.name }}</div>
+                <div class="asp-artist">{{ (song.ar || []).map(a => a?.name).filter(Boolean).join('/') || '未知歌手' }}</div>
+              </div>
+              <button
+                class="ink-btn ink-btn--sm asp-add"
+                :disabled="pickerTakenIds.has(String(song.id)) || songPickerAdded.has(String(song.id)) || songPickerPending.has(String(song.id))"
+                :aria-label="`添加 ${song.name}`"
+                @click="addPickedSong(song)"
+              >{{ pickerTakenIds.has(String(song.id)) || songPickerAdded.has(String(song.id)) ? '已在单' : '添加' }}</button>
+            </div>
+            <p v-if="!songPickerResults.length && !songPickerSearching" class="atp-empty" role="listitem">
+              输入歌名搜索，或直接粘贴歌曲链接 / ID / B 站 BV 号 / YouTube 链接
+            </p>
+            <p v-if="songPickerSearching" class="atp-empty" role="listitem">搜索中…</p>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 歌曲表单：新建（song=null）/编辑（song=对象）双模——互斥由 open 侧收口，
+         四窗冻结链见 onGlobalKeydown -->
+    <!-- v-if 懒挂载：组件自身 v-if="open"+Teleport 渲染不变；async chunk
+         未到时整个标签不渲（首次开窗一次 chunk fetch 的代价换它离开 index 包） -->
+    <SongFormDialog
+      v-if="songFormOpen"
+      :open="songFormOpen"
+      :song="songFormSong"
+      :busy="songFormBusy"
+      @close="closeSongForm"
+      @submit="submitSongForm"
+      @abort="abortSongFormUpload"
+    />
+
+    <!-- 全局 toast + 确认模态宿主（替代原生 alert/confirm） -->
+    <FeedbackHost />
 
     <FullscreenPlayer
       v-if="isFullscreenPlayerOpen && currentSong"
@@ -100,9 +553,9 @@
       :duration="duration"
       :volume="volume"
       :lyrics="lyrics"
+      :lyric-offset-ms="lyricOffsetMs"
       :song-switching="songSwitching"
       :lyric-mode="fullscreenLyricMode"
-      :interaction-mode="fullscreenInteractionMode"
       @close="closeFullscreenPlayer"
       @toggle-play="togglePlay"
       @previous-song="previousSong"
@@ -110,1308 +563,1095 @@
       @seek-to="seekTo"
       @update-volume="updateVolume"
       @update:lyric-mode="fullscreenLyricMode = $event"
-      @update:interaction-mode="fullscreenInteractionMode = $event"
     />
-
-    <!-- 页脚 -->
-    <Footer :style="currentSong && !playerHidden && !isFullscreenPlayerOpen ? { visibility: 'hidden' } : {}" />
   </div>
 </template>
 
 <script>
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { Howl } from 'howler'
-import { musicApi } from './api/music'
-import { resolveApiBaseUrl } from './lib/api-base'
-import { formatTime } from './lib/format'
-import { isVipSong } from './lib/song'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, defineAsyncComponent } from 'vue'
+import { authApi } from './api/auth'
+import { authState, authRequired, dismissSetup } from './lib/auth-state'
+import AuthGate from './components/AuthGate.vue'
+import { useRemoteControl } from './composables/useRemoteControl'
+import { useHomeFeed } from './composables/useHomeFeed'
+import { visibleSongs } from './lib/song'
+import { serverCaps, loadServerCaps } from './lib/caps'
+import { isConfirmOpen, resolveConfirm, toast, pixelConfirm } from './lib/feedback'
+import { httpsCover, isResolvableTrackId } from './lib/url'
+import { readShareParams, consumeUrlShareParams } from './lib/share-params'
+import { LS_KEYS, readJSON, writeJSON } from './lib/storage'
+import { initSync, pullFromServer, markDirty, onRemoteApply, attachWriteHook, createPullRefresh, PTR_THRESHOLD_PX } from './lib/sync'
+import { createReqGate } from './lib/req-gate'
+import { trapTabKeydown } from './lib/focus-trap'
+import { usePlaylistLibrary } from './composables/usePlaylistLibrary'
+import { usePlayer } from './composables/usePlayer'
+import { useSearchNav } from './composables/useSearchNav'
+import { useExternalImport } from './composables/useExternalImport'
+import { useAddToPlaylist } from './composables/useAddToPlaylist'
 import TopNavigation from './components/TopNavigation.vue'
 import PlaylistPanel from './components/PlaylistPanel.vue'
-import SongList from './components/SongList.vue'
-import LyricsPanel from './components/LyricsPanel.vue'
+import HomeFeed from './components/HomeFeed.vue'
+import { uploadFile, deleteUploadedSong } from './api/uploads'
+import { downloadsApi } from './api/downloads'
+import { isFileTrackId, isLocalPlaylistId, isEphemeralPlaylistId, coverSizeUrl } from './lib/song'
+import { acceptCoverUrl, trackCoverCandidates, playlistDisplayCover } from './lib/playlist-edit.js'
+import FeedbackHost from './components/FeedbackHost.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
-import FullscreenPlayer from './components/FullscreenPlayer.vue'
-import Footer from './components/Footer.vue'
-import RemoteController from './components/RemoteController.vue'
+import PixelIcon from './components/PixelIcon.vue'
+
+// 视图级代码分块：非首屏/动作后挂载的重组件按 chunk 懒取（Vite 自动连
+// 带各自 scoped CSS 与独有依赖离开 index 包；FullscreenPlayer 还拖着
+// 664 行的 canvas 歌词渲染器）。组件均经 v-if/v-else-if 分支挂载，
+// chunk 未到时该分支不渲——无 Suspense 需求。
+// chunk 拉取失败兜底：「旧页面+新部署」错配时 import() 打到的 hash 档
+// 已不存在，且浏览器模块表会把失败记忆化（会话内重试瞬拒）——除整页
+// 重载没有恢复路径。reload 时 index.html 走 no-cache 拿到新 hash 自愈；
+// 挂起 promise 防 loader resolve undefined 触发 Vue 警告
+const lazyView = (loader) => defineAsyncComponent(() =>
+  loader().catch(() => { location.reload(); return new Promise(() => {}) }))
+// WatchView/SongList 是热路径：挂载后 idle 预取同名模块暖 chunk 缓存，
+// 首次导航命中内存模块表零等待
+const PlaylistGrid = lazyView(() => import('./components/PlaylistGrid.vue'))
+const SongList = lazyView(() => import('./components/SongList.vue'))
+const SongFormDialog = lazyView(() => import('./components/SongFormDialog.vue'))
+const WatchView = lazyView(() => import('./components/WatchView.vue'))
+const FullscreenPlayer = lazyView(() => import('./components/FullscreenPlayer.vue'))
+const RemoteController = lazyView(() => import('./components/RemoteController.vue'))
+const DownloadsPanel = lazyView(() => import('./components/DownloadsPanel.vue'))
+const SettingsPanel = lazyView(() => import('./components/SettingsPanel.vue'))
 
 export default {
   name: 'App',
   components: {
     TopNavigation,
     PlaylistPanel,
+    PlaylistGrid,
+    HomeFeed,
     SongList,
-    LyricsPanel,
+    SongFormDialog,
+    WatchView,
+    FeedbackHost,
     BottomPlayer,
     FullscreenPlayer,
-    Footer,
-    RemoteController
+    RemoteController,
+    DownloadsPanel,
+    SettingsPanel,
+    AuthGate,
+    PixelIcon
   },
   setup() {
+    // 同步写钩尽早挂（src/lib/sync.js）：initSync 在 onMounted 尾才注册，
+    // 之前的白名单写（loadDefaultPlaylists/分享导入/恢复路径）会被引擎
+    // 未就绪闸接住——钩内只进 pending 集，initSync 完成时统一回放记脏
+    attachWriteHook()
     // 响应式数据
     const searchQuery = ref('')
     const loading = ref(false)
-    const loadingSongs = ref(false)
-    const searchResults = ref([]) // 搜索结果
-    const userPlaylists = ref([]) // 用户添加的歌单
-    const selectedPlaylist = ref(null)
-    const songs = ref([])
-    const currentSong = ref(null)
-    const activeTab = ref('my') // 控制选项卡：'my' 或 'discover'
     const showVipSongs = ref(true) // 控制VIP歌曲显示，默认显示
-    const playMode = ref('list') // 播放模式：'list'(列表播放), 'loop'(列表循环), 'single'(单曲循环)
-    const lyrics = ref([])
-    const currentLyricIndex = ref(0)
-    const autoFollowLyrics = ref(true) // 歌词自动跟随，默认开启
-    const songSwitching = ref(false) // 歌曲切换提示
-    const isPlaying = ref(false)
-    const playerHidden = ref(false)
-    const isFullscreenPlayerOpen = ref(false)
-    const currentTime = ref(0)
-    const duration = ref(0)
-    const volume = ref(80)
-    const durationWarning = ref('')
-    const loadingLyrics = ref(false)
+    // watch 播放页：右栏 tab（待播/歌词/相关）与 YTM UP NEXT 自动播放开关。
+    // tab 记忆进 localStorage——刷新回到上次停留的面板（脏值/越界键回落 queue）
+    const WATCH_TABS = ['queue', 'lyrics', 'related']
+    const savedWatchTab = readJSON(LS_KEYS.WATCH_TAB)
+    const watchTab = ref(WATCH_TABS.includes(savedWatchTab) ? savedWatchTab : 'queue')
+    // 远端应用窗（prefs.js remoteApplying 同型）：远端落盘后回填 ref 带起
+    // 的 watcher 写盘要跳过——远端非法 tab 回落 queue 是本机口径降级，写回
+    // LS 会被记脏推上去，等于本机拿新戳把远端新版数据降级；LS 原文保持，
+    // 重启读回同口径归一（与 theme.js「不回写」同口径）
+    let watchTabRemoteApplying = false
+    watch(watchTab, t => { if (!watchTabRemoteApplying) writeJSON(LS_KEYS.WATCH_TAB, t) })
+    // 多端同步：远端 doc 落 LS 后按 key 回本。watchTab 越界值回落 queue
+    // ——与初始读同口径。关窗 nextTick 必须挂在 ref 赋值**之后**：watcher 是
+    // pre-flush 任务，ref 一变才入队；若先挂 nextTick 再改 ref，关窗回调会
+    // 排在 watcher job 前面跑，窗口提前关上，降级值照样被回写推回去
+    onRemoteApply(LS_KEYS.WATCH_TAB, () => {
+      watchTabRemoteApplying = true
+      const t = readJSON(LS_KEYS.WATCH_TAB)
+      watchTab.value = WATCH_TABS.includes(t) ? t : 'queue'
+      void nextTick(() => { watchTabRemoteApplying = false })
+    })
+    // 建号略过标记跨端跟随（auth-state.js 裸写不经钩，拉取侧照常能落地）
+    onRemoteApply(LS_KEYS.SETUP_DISMISSED, () => {
+      try { authState.setupDismissed = localStorage.getItem(LS_KEYS.SETUP_DISMISSED) === '1' } catch { /* 隐私模式 */ }
+    })
+    // 对称地：运行时 dismissSetup() 的裸 setItem 也绕过写钩——补脏随下趟推出
+    watch(() => authState.setupDismissed, v => { if (v) markDirty(LS_KEYS.SETUP_DISMISSED) })
+    const playingPlaylistId = ref(null) // 快照所属歌单 id——持久化恢复用它而非浏览态 id
     const fullscreenLyricMode = ref('original')
-    const fullscreenInteractionMode = ref('auto')
-    const PLAYER_STATE_STORAGE_KEY = 'meowsync-player-state'
-    const PLAYLISTS_STORAGE_KEY = 'userPlaylists'
-    const REMOVED_DEFAULT_PLAYLISTS_KEY = 'removedDefaultPlaylists'
     let restorePlayerState = null
-    let lastSavedWholeSecond = -1
 
-    // 分页相关数据
-    const currentPage = ref(1)
-    const pageSize = ref(10)
-    
-    // 歌单分页相关数据
-    const playlistCurrentPage = ref(1)
-    const playlistPageSize = ref(10)
-    
-    // 面板折叠状态
-    const playlistCollapsed = ref(false)
-    const songListCollapsed = ref(false)
-    const lyricsCollapsed = ref(false)
-    
-    let howl = null
-    let lyricTimer = null
-    let progressRafId = null
-    let currentAbortController = null // 用于取消正在进行的网络请求
-    let currentPlayingId = null // 当前正在播放的歌曲ID，用于防止竞态条件
-    let selectReqId = 0 // selectPlaylist 请求序号，防止慢响应覆盖新选择
+    // YTM 式布局状态：主区视图（首页/歌曲/搜索结果/下载管理）+ 两个按需抽屉
+    const topNavRef = ref(null) // 「/」快捷键聚焦搜索框
 
-    // 远程控制模式
-    const urlParams = new URLSearchParams(window.location.search)
-    const rawMode = urlParams.get('mode')
-    const remoteMode = ref(['host', 'controller'].includes(rawMode) ? rawMode : 'off') // 'off' | 'host' | 'controller'
+    // 最近播放历史收敛在 composables/useHomeFeed.js
+    // （recordPlayHistory/recordPlaylistHistory/restoreHistory 同迁）
 
-    const apiBase = resolveApiBaseUrl()
-    const remoteToken = import.meta.env.VITE_REMOTE_TOKEN || ''
-    const remoteTokenParam = remoteToken ? `&token=${encodeURIComponent(remoteToken)}` : ''
-    const remoteWsUrl = apiBase.replace(/^http/, 'ws') + '/remote'
-    const remoteHostWsUrl = `${remoteWsUrl}?role=host${remoteTokenParam}`
-    const remoteControllerWsUrl = `${remoteWsUrl}?role=controller${remoteTokenParam}`
-    let remoteWs = null
-    let remoteStateTimer = null
-    let remoteReconnectTimer = null
-    let volumeSaveTimer = null
-
-    // state_update 只保留 controller 端用到的字段，避免整个 song 对象
-    // （含 alias/privilege 等大字段）每 2s 全量序列化并广播
-    function serializeRemoteSong(song) {
-      if (!song) return null
-      const artistList = song.ar || song.artists || []
-      return {
-        id: song.id,
-        name: song.name,
-        al: { picUrl: song.al?.picUrl ?? song.album?.picUrl ?? '' },
-        ar: artistList.map(a => ({ name: a?.name ?? '' }))
-      }
+    // 请求序号闸（lib/req-gate.js）：跨域互作废（选单顶掉在途导入/预览、导入顶掉在途选单）
+    // 要求闸是共享对象而非局部 let——composable 化后各域注入同一组 gate 语义等价
+    const gates = {
+      select: createReqGate(),      // selectPlaylist 竞态：慢响应不得覆盖新选择
+      preview: createReqGate(),     // 顶栏 id 预览：selectPlaylist/playSong/新搜索顶掉
+      search: createReqGate(),      // 顶栏搜索
+      mediaImport: createReqGate(), // 外部媒体/歌单导入竞态
+      picker: createReqGate(),      // 点歌台弹窗内竞态
     }
 
-    function sendRemoteState() {
-      if (!remoteWs || remoteWs.readyState !== WebSocket.OPEN) return
-      remoteWs.send(JSON.stringify({
-        type: 'state_update',
-        payload: {
-          isPlaying: isPlaying.value,
-          currentSong: serializeRemoteSong(currentSong.value),
-          currentTime: currentTime.value,
-          duration: duration.value,
-          volume: volume.value
-        }
-      }))
+    // 歌单库域（composables/usePlaylistLibrary.js）：库 CRUD / localStorage 持久化 /
+    // selectPlaylist 单向同步合并（远端曲 − 墓碑 + 本地追加）/ 行级增删
+    const {
+      userPlaylists, selectedPlaylist, songs, loadingSongs,
+      playlistDownloadsRefreshKey,
+      savePlaylistsToStorage, loadPlaylistsFromStorage,
+      addPlaylistToLibrary, removePlaylistFromLibrary, handlePlaylistDownloadsDeleted,
+      collectSelectedPlaylist, selectedPlaylistInLibrary,
+      selectPlaylist, appendSongToLibraryPlaylist, removeSongFromPlaylist, applyTrackEdit, syncPlaylist,
+      moveSongInPlaylist, groupSongsByArtist, healMissingQqCovers,
+      loadDefaultPlaylists,
+      createPlaylistOpen, createPlaylistName, createPlaylistInput,
+      openCreatePlaylist, closeCreatePlaylist, createLocalPlaylist,
+      editPlaylistOpen, editPlaylistId, editPlaylistName, editCoverMode, editCoverUrl, editPlaylistInput,
+      openEditPlaylist, closeEditPlaylist, submitEditPlaylist,
+    } = usePlaylistLibrary({ gates, playingPlaylistId, loading })
+
+    const editPreviewCover = computed(() => {
+      const pl = userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value))
+      if (editCoverMode.value === 'clear') {
+        if (!pl) return ''
+        const preview = { ...pl }
+        delete preview.coverCustom
+        return playlistDisplayCover(preview)
+      }
+      if (editCoverMode.value === 'url') {
+        const acc = acceptCoverUrl(editCoverUrl.value)
+        return acc.ok ? acc.url : ''
+      }
+      if (pl?.coverCustom === true) return pl.coverImgUrl || ''
+      return playlistDisplayCover(pl)
+    })
+    const editCoverCandidates = computed(() => {
+      const pl = userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value))
+      return trackCoverCandidates(pl?.tracks)
+    })
+    const editCoverPickLabel = (c) =>
+      (c?.label && c.label !== '未命名') ? `使用《${c.label}》的封面` : '使用曲目封面'
+    const pickEditCover = (url) => {
+      editCoverUrl.value = url
+      editCoverMode.value = 'url'
     }
 
-    // 远端控制命令：play/pause 幂等执行（controller 端状态有延迟，不能用 toggle）
-    function handleRemoteMessage(msg) {
-      switch (msg.type) {
-        case 'play':
-          if (howl && !isPlaying.value) howl.play()
-          break
-        case 'pause':
-          if (howl && isPlaying.value) howl.pause()
-          break
-        case 'next':
-          nextSong()
-          break
-        case 'prev':
-          previousSong()
-          break
-        case 'seek': {
-          // 严格校验：null/true/'' 会被 Number() 强转成 0/1 蒙混过 isFinite
-          const t = msg.payload
-          if (howl && typeof t === 'number' && Number.isFinite(t)) {
-            const clamped = Math.max(0, Math.min(t, duration.value || 0))
-            howl.seek(clamped)
-            currentTime.value = clamped
-          }
-          break
-        }
-        case 'volume':
-          updateVolume(msg.payload)
-          break
-        case 'play_song': {
-          const targetIndex = filteredSongs.value.findIndex(s => String(s.id) === String(msg.payload))
-          if (targetIndex !== -1) playSong(filteredSongs.value[targetIndex])
-          break
-        }
-        case 'request_state':
-          sendRemoteState()
-          break
-      }
+    // 新建空白歌单提交：建库对象 → 直接打开（空态与「添加歌曲」入口即见，
+    // YTM 建单即落的同款行为）。selectPlaylistAndShow 处理 view 切换/导航栈
+    const submitCreatePlaylist = async () => {
+      const pl = createLocalPlaylist(createPlaylistName.value)
+      if (!pl) return // 空名静默——与 atp 新建行同律（disabled 态已表达）
+      closeCreatePlaylist()
+      toast(`已创建歌单《${pl.name}》`, 'success')
+      await selectPlaylistAndShow(pl)
     }
 
-    let remoteRetries = 0
-    function connectRemoteHost() {
-      if (remoteMode.value !== 'host') return
-      // 回调一律操作局部 ws：迟到的 onerror/onclose 若引用共享 remoteWs，
-      // 会把已被取代的新 socket 误关/清空
-      const ws = remoteWs = new WebSocket(remoteHostWsUrl)
-      ws.onopen = () => {
-        remoteRetries = 0
-        console.log('[remote] host WS connected')
-        remoteStateTimer = setInterval(sendRemoteState, 2000)
-      }
-      ws.onmessage = (e) => {
-        try {
-          handleRemoteMessage(JSON.parse(e.data))
-        } catch { /* 忽略畸形消息 */ }
-      }
-      ws.onclose = (e) => {
-        if (remoteWs === ws) remoteWs = null
-        clearInterval(remoteStateTimer)
-        remoteStateTimer = null
-        // 被新 host 顶替（服务端 close code 4000）：不再重连，
-        // 否则两端会反复互踢形成踢皮球循环
-        if (e && e.code === 4000) {
-          console.warn('[remote] 已有新的 host 接管，本端停止远程控制')
-          return
-        }
-        // 该 socket 已被更新的连接取代，不重连（新连接自己负责）
-        if (remoteWs && remoteWs !== ws) return
-        // 断线重连有上限：握手即被拒（token/Origin 不通过）时避免无限重试
-        remoteRetries++
-        if (remoteRetries > 5) {
-          console.warn('[remote] host 重连次数超限，停止重连（请检查 REMOTE_TOKEN/服务状态）')
-          return
-        }
-        remoteReconnectTimer = setTimeout(connectRemoteHost, 3000)
-      }
-      ws.onerror = () => ws.close()
+    // ── 歌曲表单域：SongFormDialog 的 open/close/submit 编排 ──
+    // 双模：song=null → 从 0 新建（点歌台「新建歌曲」入口进来，落到当前单）；
+    // song=对象 → 编辑（file_ 曲可换源文件；其他曲只改元数据）。
+    // 上传编排在这层而非组件内——组件只管表单，资产上送/落库是域职责
+    const songFormOpen = ref(false)
+    const songFormSong = ref(null)
+    const songFormBusy = ref(false)
+    let songFormPrevFocus = null
+
+    const openSongForm = (song = null, returnFocus = null) => {
+      if (songFormOpen.value) return
+      // busy 也挡：关窗不中止在途 submit（async 还在跑），此时重开会让旧
+      // submit 的成功路径 closeSongForm() 误杀新窗、finally 吞新 abort 句柄。
+      // 静默 return 不行——用户点了没反应比报错更糟
+      if (songFormBusy.value) { toast('有上传处理中，请稍候', 'info'); return }
+      // 焦点锚三条路：菜单路径 emit 带的 ⋯键 ＞ 点歌台路径的 hero「添加歌曲」
+      // 键（pickerPrevFocus）＞ 兜底 activeElement。两条直达路径的触发元素
+      // （menuitem/创建键）随后都随弹层卸载——抓它们等于没抓
+      songFormPrevFocus = returnFocus
+        || (songPickerOpen.value ? getPickerPrevFocus() : null)
+        || document.activeElement
+      // 互斥收口：四窗无叠加态
+      addTargetSong.value = null
+      closeSongPicker()
+      closeCreatePlaylist()
+      closeEditPlaylist()
+      songFormSong.value = song
+      songFormOpen.value = true
     }
 
-    // 过滤后的歌曲列表（根据VIP显示设置）
-    const filteredSongs = computed(() => {
-      if (showVipSongs.value) {
-        return songs.value // 显示所有歌曲
-      } else {
-        return songs.value.filter(song => !isVipSong(song)) // 隐藏VIP歌曲
+    const closeSongForm = () => {
+      // busy 期关窗连坐在途上传——否则 async submit 成僵尸（写对单但 toast
+      // 落在切走的视图上+中止通道消失）。abort 幂等：已在 abort 路径再来无碍
+      if (songFormBusy.value) abortSongFormUpload()
+      songFormOpen.value = false
+      songFormSong.value = null
+    }
+
+    // 歌单被切走/置空时收口（picker 在 useAddToPlaylist 有同款 watcher）——
+    // 不关的话提交按「切换后的 selectedPlaylist」写错单的 trackOverrides。
+    // 按 id 判切单：selectPlaylist 完成后 selectedPlaylist 同 id 重赋值
+    // （merged 新引用），按引用比对会把开着表单的窗误杀
+    watch(selectedPlaylist, (v, prev) => {
+      if (songFormOpen.value && String(v?.id) !== String(prev?.id)) {
+        // closeSongForm 内建 busy→abort（与互斥 handler 的裸关窗同一条收路径）
+        closeSongForm()
       }
     })
-    
-    // 分页计算属性
-    const totalPages = computed(() => {
-      return Math.ceil(filteredSongs.value.length / pageSize.value)
-    })
 
-    // 列表缩短时页码收敛，避免空白页
-    watch(() => filteredSongs.value.length, () => {
-      const max = Math.max(1, totalPages.value)
-      if (currentPage.value > max) currentPage.value = max
-    })
-    watch([() => userPlaylists.value.length, () => searchResults.value.length], () => {
-      const list = activeTab.value === 'my' ? userPlaylists.value : searchResults.value
-      const max = Math.max(1, Math.ceil(list.length / playlistPageSize.value))
-      if (playlistCurrentPage.value > max) playlistCurrentPage.value = max
-    })
-
-    // 分页控制函数
-    const goToPage = (page) => {
-      if (page >= 1 && page <= totalPages.value) {
-        currentPage.value = page
-      }
+    // atp/create/picker 三姊妹弹层的遮罩闸——同 SongFormDialog 三点自证
+    // （down/up/click 全落遮罩才算主动关；「按在遮罩拖回弹窗」不许误关）。
+    // 互斥不变量保证同时只有一扇窗，共享 state 够用
+    let overlayDownSelf = false
+    let overlayUpSelf = false
+    const onOverlayDown = (e) => { overlayDownSelf = e.target === e.currentTarget }
+    const onOverlayUp = (e) => { overlayUpSelf = e.target === e.currentTarget }
+    const overlayDismiss = (onClose) => (e) => {
+      const ok = overlayDownSelf && overlayUpSelf && e.target === e.currentTarget
+      overlayDownSelf = overlayUpSelf = false
+      if (ok) onClose()
     }
-    
-    const prevPage = () => {
-      if (currentPage.value > 1) {
-        currentPage.value--
-      }
-    }
-    
-    const nextPage = () => {
-      if (currentPage.value < totalPages.value) {
-        currentPage.value++
-      }
-    }
+    const onAtpOverlayClick = overlayDismiss(() => { addTargetSong.value = null })
+    const onCreateOverlayClick = overlayDismiss(() => closeCreatePlaylist())
+    const onEditOverlayClick = overlayDismiss(() => closeEditPlaylist())
+    const onPickerOverlayClick = overlayDismiss(() => closeSongPicker())
 
-    // 歌单分页控制函数
-    const goToPlaylistPage = (page) => {
-      const maxPages = activeTab.value === 'my' 
-        ? Math.ceil(userPlaylists.value.length / playlistPageSize.value)
-        : Math.ceil(searchResults.value.length / playlistPageSize.value)
-      if (page >= 1 && page <= maxPages) {
-        playlistCurrentPage.value = page
-      }
-    }
-    
-    const prevPlaylistPage = () => {
-      if (playlistCurrentPage.value > 1) {
-        playlistCurrentPage.value--
-      }
-    }
-    
-    const nextPlaylistPage = () => {
-      const maxPages = activeTab.value === 'my' 
-        ? Math.ceil(userPlaylists.value.length / playlistPageSize.value)
-        : Math.ceil(searchResults.value.length / playlistPageSize.value)
-      if (playlistCurrentPage.value < maxPages) {
-        playlistCurrentPage.value++
-      }
-    }
+    // aria-modal 契约：Tab/Shift+Tab 把焦点钳在窗内首尾互跳（共享实现
+    // lib/focus-trap.js——SongFormDialog/确认框同源）。Esc 不接：走
+    // onGlobalKeydown 的四窗冻结链，语义比窗内自收更全（busy→abort 等）
+    const onDialogTrapKeydown = (e) => trapTabKeydown(e)
 
-    const loadPlaylistByIdAndAdd = async (id) => {
-      try {
-        loading.value = true
-        console.log('🔍 通过ID加载歌单:', id)
-        
-        // 检查是否已存在（确保ID类型一致）
-        const exists = userPlaylists.value.find(p => String(p.id) === String(id))
-        if (exists) {
-          console.log('ℹ️ 歌单已存在于库中:', exists.name)
-          searchQuery.value = ''
-          return
-        }
-        
-        const playlist = await musicApi.getPlaylistDetail(id)
-        // 接口对不存在的歌单返回无 id 的空壳对象（{ tracks: [] }），须校验后再入库
-        if (playlist && playlist.id != null) {
-          console.log('✅ 歌单加载成功:', playlist.name)
-          await addPlaylistToLibrary(playlist)
-          console.log('✅ 歌单已添加到库中')
-          
-          // 清空搜索框
-          searchQuery.value = ''
-        } else {
-          console.warn('⚠️ 未找到歌单或返回数据无效:', id)
-        }
-      } catch (error) {
-        console.error('❌ 加载歌单失败:', error)
-      } finally {
-        loading.value = false
-      }
-    }
-
-    const loadPlaylistById = async (id) => {
-      try {
-        console.log('🔍 加载歌单详情:', id)
-        const playlist = await musicApi.getPlaylistDetail(id)
-        return playlist
-      } catch (error) {
-        console.error('❌ 加载歌单详情失败:', error)
-        return null
-      }
-    }
-
-    const searchPlaylists = async (query) => {
-      try {
-        loading.value = true
-        console.log('🔍 搜索歌单:', query)
-        
-        const results = await musicApi.searchPlaylists(query)
-        searchResults.value = results.playlists || []
-        playlistCurrentPage.value = 1 // 新搜索结果重置歌单分页
-
-        console.log('✅ 搜索完成，找到', searchResults.value.length, '个歌单')
-      } catch (error) {
-        console.error('❌ 搜索歌单失败:', error)
-        searchResults.value = []
-      } finally {
-        loading.value = false
-      }
-    }
-
-    const addPlaylistToLibrary = async (playlist) => {
-      try {
-        // 防御无 id 的脏数据（如详情接口返回空壳对象/null）进入歌单库
-        if (!playlist || playlist.id == null) {
-          console.warn('⚠️ 歌单数据无效，跳过添加')
-          return
-        }
-
-        // 检查是否已存在（确保ID类型一致）
-        const exists = userPlaylists.value.find(p => String(p.id) === String(playlist.id))
-        if (exists) {
-          console.log('ℹ️ 歌单已存在:', exists.name)
-          return
-        }
-        
-        // 确保歌单包含完整的tracks数据
-        let fullPlaylist = playlist
-        if (!playlist.tracks || playlist.tracks.length === 0) {
-          console.log('🔄 歌单缺少tracks数据，从服务器获取完整信息...')
-          try {
-            const detail = await musicApi.getPlaylistDetail(playlist.id)
-            // 详情可能为 null 或缺字段的空壳对象：与原始数据合并，保留原 id/name，杜绝 push(null)
-            fullPlaylist = detail ? { ...playlist, ...detail } : playlist
-            console.log('✅ 获取完整歌单数据成功，歌曲数量:', fullPlaylist.tracks?.length || 0)
-          } catch (error) {
-            console.error('❌ 获取完整歌单数据失败，使用原始数据:', error)
-            fullPlaylist = playlist
-          }
-        }
-        
-        // await 期间同一歌单可能已被并行添加，push 前再查一次重（与 loadDefaultPlaylists 一致）
-        if (userPlaylists.value.some(p => String(p.id) === String(playlist.id))) {
-          console.log('ℹ️ 歌单已存在:', fullPlaylist.name)
-          return
-        }
-
-        userPlaylists.value.push(fullPlaylist)
-        savePlaylistsToStorage()
-        console.log('✅ 歌单已添加:', fullPlaylist.name)
-      } catch (error) {
-        console.error('❌ 添加歌单失败:', error)
-      }
-    }
-
-    const removePlaylistFromLibrary = (playlistId) => {
-      const index = userPlaylists.value.findIndex(p => String(p.id) === String(playlistId))
-      if (index > -1) {
-        const playlist = userPlaylists.value[index]
-        userPlaylists.value.splice(index, 1)
-
-        // 如果是默认歌单，记录到已移除列表中（统一存字符串，与 URL 参数类型一致）
-        if (playlist.isDefault) {
-          const removedIds = getRemovedDefaultPlaylists()
-          if (!removedIds.includes(String(playlistId))) {
-            removedIds.push(String(playlistId))
-            writeJSON(REMOVED_DEFAULT_PLAYLISTS_KEY, removedIds)
-          }
-        }
-
-        savePlaylistsToStorage()
-        console.log('✅ 歌单已移除:', playlist.name)
-
-        // 列表缩短后收敛页码
-        const maxPages = Math.max(1, Math.ceil(userPlaylists.value.length / playlistPageSize.value))
-        if (playlistCurrentPage.value > maxPages) playlistCurrentPage.value = maxPages
-
-        // 如果移除的是当前选中的歌单，清空选择
-        if (String(selectedPlaylist.value?.id) === String(playlistId)) {
-          selectedPlaylist.value = null
-          songs.value = []
-        }
-      }
-    }
-
-    // 本地存储操作（全部带异常防护，脏数据不再阻断初始化）
-    const readJSON = (key, fallback = null) => {
-      try {
-        const raw = localStorage.getItem(key)
-        return raw === null ? fallback : JSON.parse(raw)
-      } catch (e) {
-        console.warn(`localStorage 读取 ${key} 失败，已重置:`, e.message)
-        return fallback
-      }
-    }
-
-    const writeJSON = (key, value) => {
-      try {
-        localStorage.setItem(key, JSON.stringify(value))
-      } catch (e) {
-        console.warn(`localStorage 写入 ${key} 失败:`, e.message)
-      }
-    }
-
-    const getRemovedDefaultPlaylists = () => {
-      const removed = readJSON(REMOVED_DEFAULT_PLAYLISTS_KEY, [])
-      return Array.isArray(removed) ? removed.map(String) : []
-    }
-
-    const savePlaylistsToStorage = () => {
-      // 持久化时剥离大体积 tracks（selectedPlaylist 切回时会重新拉取详情），
-      // 仅保留单曲分享临时歌单的 tracks 供下次直接复用
-      const toStore = userPlaylists.value.map(p => {
-        if (String(p.id).startsWith('single_song_')) return p
-        const { tracks, ...rest } = p
-        return { ...rest, trackCount: rest.trackCount ?? (Array.isArray(tracks) ? tracks.length : 0) }
+    // 焦点归还：rAF（本帧渲染 patch 全落地后）+ 可见性门槛——同三窗不变量
+    watch(songFormOpen, (open) => {
+      if (open) return
+      const el = songFormPrevFocus
+      songFormPrevFocus = null
+      if (!el?.focus) return
+      requestAnimationFrame(() => {
+        if (typeof el.checkVisibility === 'function'
+            && !el.checkVisibility({ visibilityProperty: true })) return
+        el.focus({ preventScroll: true })
       })
-      writeJSON(PLAYLISTS_STORAGE_KEY, toStore)
-    }
-
-    const loadPlaylistsFromStorage = () => {
-      const savedPlaylists = readJSON(PLAYLISTS_STORAGE_KEY)
-      if (Array.isArray(savedPlaylists)) {
-        // 过滤 null/无 id 的脏条目，避免后续 String(p.id) 访问抛异常
-        const validPlaylists = savedPlaylists.filter(p => p && p.id != null)
-        userPlaylists.value.push(...validPlaylists)
-        console.log('✅ 从本地存储加载歌单:', validPlaylists.length, '个')
-      }
-    }
-
-    const savePlayerStateToStorage = () => {
-      const state = {
-        selectedPlaylistId: selectedPlaylist.value?.id ?? null,
-        currentSongId: currentSong.value?.id ?? null,
-        currentTime: Number.isFinite(currentTime.value) ? currentTime.value : 0,
-        volume: Number.isFinite(volume.value) ? volume.value : 80,
-        playMode: playMode.value,
-        showVipSongs: showVipSongs.value,
-        autoFollowLyrics: autoFollowLyrics.value,
-        playlistCollapsed: playlistCollapsed.value,
-        songListCollapsed: songListCollapsed.value,
-        lyricsCollapsed: lyricsCollapsed.value,
-        playerHidden: playerHidden.value,
-        isFullscreenPlayerOpen: isFullscreenPlayerOpen.value,
-        fullscreenLyricMode: fullscreenLyricMode.value,
-        fullscreenInteractionMode: fullscreenInteractionMode.value
-      }
-
-      writeJSON(PLAYER_STATE_STORAGE_KEY, state)
-    }
-
-    const loadPlayerStateFromStorage = () => {
-      const parsed = readJSON(PLAYER_STATE_STORAGE_KEY)
-      return parsed && typeof parsed === 'object' ? parsed : null
-    }
-
-    const savePlaybackTimeIfNeeded = (force = false) => {
-      if (!currentSong.value) return
-
-      const wholeSecond = Math.floor(currentTime.value || 0)
-      if (!force && wholeSecond === lastSavedWholeSecond) return
-
-      lastSavedWholeSecond = wholeSecond
-      savePlayerStateToStorage()
-    }
-
-    const restoreUiState = (savedState) => {
-      if (!savedState) return
-
-      // 拦截 Infinity/越界脏数据（如 1e999 经 JSON.parse 还原为 Infinity），避免 howl.volume() 抛异常
-      if (Number.isFinite(savedState.volume)) volume.value = Math.max(0, Math.min(100, savedState.volume))
-      if (typeof savedState.playMode === 'string') playMode.value = savedState.playMode
-      if (typeof savedState.showVipSongs === 'boolean') showVipSongs.value = savedState.showVipSongs
-      if (typeof savedState.autoFollowLyrics === 'boolean') autoFollowLyrics.value = savedState.autoFollowLyrics
-      if (typeof savedState.playlistCollapsed === 'boolean') playlistCollapsed.value = savedState.playlistCollapsed
-      if (typeof savedState.songListCollapsed === 'boolean') songListCollapsed.value = savedState.songListCollapsed
-      if (typeof savedState.lyricsCollapsed === 'boolean') lyricsCollapsed.value = savedState.lyricsCollapsed
-      if (typeof savedState.playerHidden === 'boolean') playerHidden.value = savedState.playerHidden
-      if (typeof savedState.fullscreenLyricMode === 'string') fullscreenLyricMode.value = savedState.fullscreenLyricMode
-      if (typeof savedState.fullscreenInteractionMode === 'string') fullscreenInteractionMode.value = savedState.fullscreenInteractionMode
-    }
-
-    const restorePlaybackState = async (savedState) => {
-      if (!savedState?.selectedPlaylistId || !savedState?.currentSongId) return
-
-      const playlist = userPlaylists.value.find(p => String(p.id) === String(savedState.selectedPlaylistId))
-      if (!playlist) return
-
-      const selected = await selectPlaylist(playlist)
-      if (!selected) return // 恢复被更新的选择抢占或歌单加载失败，不继续播放
-
-      const restoredSongs = songs.value
-      if (!restoredSongs.length) return
-
-      // 仅按歌曲ID定位：索引兜底会在歌曲被移除后错播同位置的其他歌
-      const restoredIndex = restoredSongs.findIndex(song => String(song.id) === String(savedState.currentSongId))
-      if (restoredIndex === -1) {
-        console.log('⏭️ 上次播放的歌曲已不在该歌单中，放弃恢复播放')
-        return
-      }
-
-      const restoredSong = restoredSongs[restoredIndex]
-
-      await playSong(restoredSong, {
-        autoplay: false,
-        seekTime: Number.isFinite(savedState.currentTime) ? savedState.currentTime : 0
-      })
-
-      if (savedState.isFullscreenPlayerOpen) {
-        isFullscreenPlayerOpen.value = true
-      }
-    }
-
-    // 歌单选择（请求序号守卫：快速连点时丢弃过期响应）
-    // 返回 true=选择生效且歌曲已就绪，false=被更新的选择抢占/加载失败；供 restorePlaybackState 判断是否继续
-    const selectPlaylist = async (playlist) => {
-      if (!playlist || playlist.id == null) return false
-      if (String(selectedPlaylist.value?.id) === String(playlist.id)) return true
-
-      const myReq = ++selectReqId
-      try {
-        loadingSongs.value = true
-        selectedPlaylist.value = playlist
-        currentPage.value = 1 // 重置分页
-
-        console.log('🎵 加载歌单歌曲:', playlist.name)
-
-        // 检查是否为临时歌单（单曲分享）
-        // 某些歌单ID为数字，直接调用 startsWith 会报错，先转换为字符串
-        if (playlist.id && String(playlist.id).startsWith('single_song_')) {
-          // 对于临时歌单，直接使用已有的歌曲数据
-          songs.value = playlist.tracks || []
-          console.log('✅ 临时歌单加载完成，共', songs.value.length, '首')
-        } else {
-          // 对于正常歌单，从服务器重新获取最新的歌单信息和歌曲数据
-          console.log('🔄 从服务器获取最新歌单数据...')
-          const fullPlaylist = await musicApi.getPlaylistDetail(playlist.id)
-          if (myReq !== selectReqId) return false // 已被更新的选择取代，丢弃过期数据
-          songs.value = fullPlaylist?.tracks || []
-          console.log('✅ 获取最新歌曲完成，共', songs.value.length, '首')
-
-          // 更新本地歌单库中的数据
-          const playlistIndex = userPlaylists.value.findIndex(p => String(p.id) === String(playlist.id))
-          if (playlistIndex !== -1) {
-            userPlaylists.value[playlistIndex] = { ...userPlaylists.value[playlistIndex], ...fullPlaylist }
-            savePlaylistsToStorage()
-            console.log('✅ 已更新本地歌单数据')
-          }
-        }
-        return true
-      } catch (error) {
-        if (myReq !== selectReqId) return false
-        console.error('❌ 加载歌曲失败:', error)
-        // 复位选中态：否则再次点击同一歌单会被“已选中”提前返回，永远无法重试
-        selectedPlaylist.value = null
-        songs.value = []
-        return false
-      } finally {
-        // 仅最新请求负责复位 loading；过期请求直接跳过，loading 由新请求收尾
-        if (myReq === selectReqId) loadingSongs.value = false
-      }
-    }
-
-    // 歌曲播放逻辑
-    // 注意竞态防护：controller/howl 均使用局部引用，所有回调只操作自己的实例，
-    // 每个 await 之后都必须重新检查 abortSignal.aborted / currentPlayingId。
-    const playSong = async (song, options = {}) => {
-      const { autoplay = true, seekTime = 0 } = options
-
-      console.log('🎵 播放歌曲:', song.name)
-
-      // 设置当前播放的歌曲ID，用于防止竞态条件
-      currentPlayingId = song.id
-
-      // 取消上一个正在进行的网络请求
-      if (currentAbortController) {
-        console.log('🚫 取消上一个歌曲的网络请求')
-        currentAbortController.abort()
-      }
-      const myController = new AbortController()
-      currentAbortController = myController
-      const abortSignal = myController.signal
-
-      try {
-        // 设置歌曲切换状态
-        songSwitching.value = true
-        durationWarning.value = ''
-
-        // 立即停止当前播放，防止多首歌同时播放
-        if (howl) {
-          howl.stop()
-          howl.unload()
-          howl = null
-        }
-
-        // 清除歌词定时器
-        if (lyricTimer) {
-          clearInterval(lyricTimer)
-          lyricTimer = null
-        }
-        // 重置歌词加载态：上一次被 abort 的 loadLyrics 不会进 finally 复位，
-        // 若本次请求随后提前返回（如无URL），loadingLyrics 会一直卡 true
-        loadingLyrics.value = false
-
-        // 立即设置播放状态为false
-        isPlaying.value = false
-        currentTime.value = 0
-        duration.value = 0
-
-        currentSong.value = song
-
-        // 获取歌曲播放URL
-        const songUrlData = await musicApi.getSongUrl(song.id, abortSignal)
-
-        // 检查请求是否被取消
-        if (abortSignal.aborted) {
-          console.log('🚫 歌曲加载被取消:', song.name)
-          return
-        }
-
-        if (!songUrlData || !songUrlData.url) {
-          console.error('❌ 无法获取歌曲播放链接')
-          songSwitching.value = false
-          if (currentAbortController === myController) currentAbortController = null
-          return
-        }
-
-        // 判断本次加载是否已失效（被取消或已被更新的播放请求取代）
-        const isStale = () => abortSignal.aborted || currentPlayingId !== song.id || howl !== newHowl
-
-        // 创建Howler实例；回调一律操作局部 newHowl，绝不间接引用共享变量 howl，
-        // 否则过期回调会误销毁后来创建的实例
-        const newHowl = new Howl({
-          src: [songUrlData.url],
-          format: ['mp4', 'mp3', 'flac'],
-          html5: true,
-          preload: true,
-          onload: () => {
-            if (isStale()) {
-              console.log('🚫 歌曲加载完成但已被取消/切换，不开始播放:', song.name)
-              newHowl.unload()
-              if (howl === newHowl) howl = null
-              return
-            }
-
-            console.log('✅ 歌曲加载完成')
-            duration.value = newHowl.duration()
-
-            // 检查时长
-            const expectedDuration = (song.dt || song.duration) / 1000
-            const actualDuration = newHowl.duration()
-
-            if (Math.abs(expectedDuration - actualDuration) > 5) {
-              durationWarning.value = `VIP 歌曲试听版本：预期 ${formatTime(expectedDuration)}，实际 ${formatTime(actualDuration)}`
-            }
-
-            songSwitching.value = false
-
-            // -0.5s 缓冲：恢复的进度若恰好在末尾（上次播完时持久化的 currentTime≈duration），
-            // seek 到精确结尾会立刻触发 'end' 又跳下一首，回退半秒让用户能从结尾续播
-            const safeSeekTime = Math.max(0, Math.min(seekTime || 0, (duration.value || 0) - 0.5))
-            if (safeSeekTime > 0) {
-              newHowl.seek(safeSeekTime)
-              currentTime.value = safeSeekTime
-            }
-
-            if (autoplay) {
-              newHowl.play()
-            }
-          },
-          onplay: () => {
-            if (isStale()) {
-              console.log('🚫 开始播放但已切换到其他歌曲，停止播放:', song.name)
-              newHowl.stop()
-              newHowl.unload()
-              if (howl === newHowl) howl = null
-              return
-            }
-
-            isPlaying.value = true
-            startProgressLoop()
-          },
-          onpause: () => {
-            if (isStale()) return
-            isPlaying.value = false
-            savePlaybackTimeIfNeeded(true)
-          },
-          onstop: () => {
-            // 过期实例的 stop（如 onplay stale 分支里 newHowl.stop() 同步触发）
-            // 不得改写新歌的共享状态
-            if (isStale()) return
-            isPlaying.value = false
-            // 不再重置 currentTime：非 stale 的 stop 只会发生在卸载等收尾场景，
-            // 归零后 watch(currentTime) 会把已保存的续播位置覆盖成 0
-            savePlaybackTimeIfNeeded(true)
-          },
-          onend: () => {
-            if (isStale()) return
-            handleSongEnd()
-          },
-          onloaderror: (id, error) => {
-            console.error('❌ 歌曲加载错误:', error)
-            // 无论是否过期都回收实例；过期时不得触碰新歌的共享状态
-            newHowl.unload()
-            if (isStale()) return
-            songSwitching.value = false
-            if (currentAbortController === myController) currentAbortController = null
-            if (howl === newHowl) howl = null
-            savePlayerStateToStorage()
-          },
-          onplayerror: (id, error) => {
-            console.error('❌ 播放错误:', error)
-            newHowl.unload()
-            if (isStale()) return
-            songSwitching.value = false
-            if (currentAbortController === myController) currentAbortController = null
-            if (howl === newHowl) howl = null
-            savePlayerStateToStorage()
-          }
-        })
-
-        howl = newHowl
-        newHowl.volume(volume.value / 100)
-
-        // 加载歌词（可随播放请求一起被取消）
-        await loadLyrics(song.id, abortSignal)
-
-        if (abortSignal.aborted) return
-
-        // 仅清除仍属于本次请求的 controller 引用
-        if (currentAbortController === myController) currentAbortController = null
-        savePlayerStateToStorage()
-
-      } catch (error) {
-        // 检查是否是因为请求被取消
-        if (error.name === 'AbortError' || abortSignal.aborted) {
-          console.log('🚫 歌曲加载请求被取消')
-          return
-        }
-        console.error('❌ 播放歌曲失败:', error)
-        songSwitching.value = false
-        // 清掉上一首歌的残留歌词，避免在新歌标题下渲染旧歌词
-        lyrics.value = []
-        currentLyricIndex.value = 0
-        if (currentAbortController === myController) currentAbortController = null
-        savePlayerStateToStorage()
-      }
-    }
-
-    // 歌词加载和同步（支持取消 + 过期响应不落盘，防止旧歌歌词覆盖新歌）
-    const loadLyrics = async (songId, signal = null) => {
-      try {
-        loadingLyrics.value = true
-        console.log('📝 加载歌词:', songId)
-
-        const lyricsData = await musicApi.getLyrics(songId, signal)
-        // 切歌/取消后直接丢弃，不写回共享状态
-        if (signal?.aborted || currentPlayingId !== songId) return
-
-        lyrics.value = lyricsData?.lyrics || []
-        currentLyricIndex.value = 0
-
-        console.log('✅ 歌词加载完成，共', lyrics.value.length, '行')
-
-        // 开始歌词同步
-        if (lyrics.value.length > 0) {
-          startLyricSync()
-        }
-      } catch (error) {
-        if (signal?.aborted || error.name === 'AbortError' || error.code === 'ERR_CANCELED') return
-        console.error('❌ 加载歌词失败:', error)
-        if (currentPlayingId === songId) lyrics.value = []
-      } finally {
-        if (!signal?.aborted && currentPlayingId === songId) {
-          loadingLyrics.value = false
-        }
-      }
-    }
-
-    const startLyricSync = () => {
-      if (lyricTimer) {
-        clearInterval(lyricTimer)
-      }
-
-      lyricTimer = setInterval(() => {
-        if (!howl || !isPlaying.value || lyrics.value.length === 0) return
-
-        const currentTimeSeconds = howl.seek()
-
-        // 找到当前时间对应的歌词行
-        let newIndex = 0
-        for (let i = lyrics.value.length - 1; i >= 0; i--) {
-          if (currentTimeSeconds >= lyrics.value[i].time) {
-            newIndex = i
-            break
-          }
-        }
-
-        if (newIndex !== currentLyricIndex.value) {
-          currentLyricIndex.value = newIndex
-        }
-      }, 100)
-    }
-
-    // 播放进度更新（单条 rAF 循环：startProgressLoop 幂等，避免重复并发循环）
-    const updateProgress = () => {
-      progressRafId = null
-      if (howl && isPlaying.value) {
-        const t = howl.seek()
-        if (Number.isFinite(t)) currentTime.value = t
-        progressRafId = requestAnimationFrame(updateProgress)
-      }
-    }
-
-    const startProgressLoop = () => {
-      if (progressRafId === null) {
-        progressRafId = requestAnimationFrame(updateProgress)
-      }
-    }
-
-    // 播放控制
-    const togglePlay = () => {
-      if (!howl) return
-      
-      // 检查当前Howler实例是否对应当前歌曲
-      if (currentSong.value && currentPlayingId !== currentSong.value.id) {
-        console.log('🚫 播放控制被忽略，当前Howler实例不匹配当前歌曲')
-        return
-      }
-      
-      if (isPlaying.value) {
-        howl.pause()
-      } else {
-        howl.play()
-      }
-    }
-
-    // 以歌曲ID实时定位索引，避免 VIP 过滤/换歌单导致 currentSongIndex 漂移
-    const currentFilteredIndex = () => {
-      if (!currentSong.value) return -1
-      // 与 playSong 一致用 String 比较：不同接口返回的 id 可能是 number 或 string
-      return filteredSongs.value.findIndex(s => String(s.id) === String(currentSong.value.id))
-    }
-
-    const previousSong = () => {
-      if (filteredSongs.value.length === 0) {
-        // 兜底：列表为空且音频确已停止时复位播放态（正常播放中则保持 true）
-        if (!howl || !howl.playing()) isPlaying.value = false
-        return
-      }
-
-      const cur = currentFilteredIndex()
-      if (playMode.value === 'single' && cur >= 0) {
-        // 单曲循环模式下，重新播放当前歌曲
-        playSong(filteredSongs.value[cur])
-        return
-      }
-
-      let newIndex = cur >= 0 ? cur - 1 : 0
-      if (cur >= 0 && newIndex < 0) {
-        if (playMode.value === 'loop') {
-          newIndex = filteredSongs.value.length - 1
-        } else {
-          return // 列表播放模式下，到达第一首就停止
-        }
-      }
-
-      const song = filteredSongs.value[newIndex]
-      if (song) {
-        playSong(song)
-      }
-    }
-
-    const nextSong = () => {
-      if (filteredSongs.value.length === 0) {
-        if (!howl || !howl.playing()) isPlaying.value = false
-        return
-      }
-
-      const cur = currentFilteredIndex()
-      if (playMode.value === 'single' && cur >= 0) {
-        // 单曲循环模式下，重新播放当前歌曲
-        playSong(filteredSongs.value[cur])
-        return
-      }
-
-      let newIndex = cur >= 0 ? cur + 1 : 0
-      if (newIndex >= filteredSongs.value.length) {
-        if (playMode.value === 'loop') {
-          newIndex = 0
-        } else {
-          // 列表播放到末尾：显式停止播放态，否则 isPlaying 残留 true、rAF 空转
-          isPlaying.value = false
-          currentTime.value = duration.value
-          savePlaybackTimeIfNeeded(true)
-          return
-        }
-      }
-
-      const song = filteredSongs.value[newIndex]
-      if (song) {
-        playSong(song)
-      }
-    }
-
-    const handleSongEnd = () => {
-      if (playMode.value === 'single') {
-        // 单曲循环：延迟到下一拍再重播。Howler 的 _ended 在 emit('end') 之后还会
-        // 对当前 sound 执行内部 stop()，若在此同步 seek+play，刚发起的 play()
-        // Promise 会被内部 stop 打断并触发 playerror（把 howl 置空），单曲循环失效。
-        const endedHowl = howl
-        const endedSongId = currentPlayingId
-        setTimeout(() => {
-          // 期间若已切歌/卸载/被暂停则放弃重播（onend 本身不重置 isPlaying）
-          if (endedHowl && howl === endedHowl && currentPlayingId === endedSongId && isPlaying.value) {
-            endedHowl.seek(0)
-            endedHowl.play()
-          }
-        }, 0)
-      } else {
-        // 列表播放和列表循环：播放下一首
-        nextSong()
-      }
-    }
-
-    // 播放模式切换
-    const togglePlayMode = () => {
-      const modes = ['list', 'loop', 'single']
-      const currentIndex = modes.indexOf(playMode.value)
-      const nextIndex = (currentIndex + 1) % modes.length
-      playMode.value = modes[nextIndex]
-      console.log('🔄 播放模式切换为:', getPlayModeText())
-      savePlayerStateToStorage()
-    }
-
-    const getPlayModeText = () => {
-      switch (playMode.value) {
-        case 'list': return '顺序'
-        case 'loop': return '循环'
-        case 'single': return '单曲'
-        default: return '顺序'
-      }
-    }
-
-    // 进度条点击跳转（子组件传来归一化比例 0-1）
-    const seekTo = (ratio) => {
-      if (!howl || !Number.isFinite(duration.value) || duration.value <= 0 || !Number.isFinite(ratio)) return
-
-      const clamped = Math.max(0, Math.min(1, ratio))
-      const seekTime = clamped * duration.value
-
-      howl.seek(seekTime)
-      currentTime.value = seekTime
-      savePlaybackTimeIfNeeded(true)
-    }
-
-    // 音量控制（拖动滑块高频触发，持久化做防抖）
-    const updateVolume = (newVolume) => {
-      const v = Number(newVolume)
-      if (!Number.isFinite(v)) return
-      const volumeValue = Math.max(0, Math.min(100, v))
-      volume.value = volumeValue
-
-      if (howl) {
-        howl.volume(volumeValue / 100)
-      }
-
-      clearTimeout(volumeSaveTimer)
-      volumeSaveTimer = setTimeout(savePlayerStateToStorage, 300)
-    }
-
-    const openFullscreenPlayer = () => {
-      if (!currentSong.value) return
-      isFullscreenPlayerOpen.value = true // 由 watch 统一持久化
-    }
-
-    const closeFullscreenPlayer = () => {
-      isFullscreenPlayerOpen.value = false
-    }
-
-    // 歌词自动跟随切换
-    const toggleAutoFollowLyrics = () => {
-      autoFollowLyrics.value = !autoFollowLyrics.value
-      console.log('🎯 歌词自动跟随:', autoFollowLyrics.value ? '开启' : '关闭')
-      savePlayerStateToStorage()
-    }
-
-    watch(currentTime, () => {
-      savePlaybackTimeIfNeeded()
     })
+
+    // create：逐个上传拿 songId（音频先行——它决定 songId 归属）→ 组装 file_ 曲落单
+    // edit file_：同 songId 复传=服务端换源语义 → 就地改元数据 + file 位更新
+    // edit 其他曲：纯元数据——远端成员走 trackOverrides，本地成员就地+custom
+    // 新建入口显隐与 submit 目标校验同源——壳单（single_song_/saved_queue_）
+    // 与未收藏远端单都不是创建位，入口直接不亮（而不是点了才报错）
+    const canCreateLocalSong = computed(() => {
+      const pl = selectedPlaylist.value
+      return !!pl && !isEphemeralPlaylistId(pl.id)
+        && (isLocalPlaylistId(pl.id) || selectedPlaylistInLibrary.value)
+    })
+
+    // 在途上传的 abort 句柄——「中止上传」键/Esc(busy) 走它断 xhr
+    let songFormAbort = null
+    const abortSongFormUpload = () => songFormAbort?.()
+    const runUpload = (args) => {
+      const up = uploadFile(args)
+      songFormAbort = up.abort
+      return up.promise.finally(() => { if (songFormAbort === up.abort) songFormAbort = null })
+    }
+
+    const submitSongForm = async ({ song, meta, files, setProgress, setError }) => {
+      // 自重入闸：组件 props.busy 经调度器异步刷新，同 tick 双击可穿组件内闸
+      if (songFormBusy.value) return
+      songFormBusy.value = true
+      let createdSongId = null
+      // 目标单按提交时刻锁定——上传可能跑数秒，期间切单（watcher 关窗但
+      // async 继续跑）后读 selectedPlaylist 会把编辑写进新歌单的 overrides
+      const submitPlId = selectedPlaylist.value?.id
+      // filePatch 提出 try 块：edit 中途失败/中止时已传完的 kind 服务端已换源，
+      // catch 里要把已成功的位照样应用（file 位与盘上漂移 = 换的封面永不显示）
+      const filePatch = {}
+      try {
+        const KIND_ORDER = ['audio', 'video', 'cover', 'lyrics']
+        if (!song) {
+          const pl = selectedPlaylist.value
+          // 目标=当前打开的歌单：local_pl_ 直接落 tracks；远端单走 addedTracks
+          // 追加位（file 块已进持久化白名单）。闸与 asp-row--create 显隐同源
+          if (!canCreateLocalSong.value) {
+            toast('请先打开一个本地歌单或已收藏歌单再新建歌曲', 'error')
+            return
+          }
+          // songId 客户端预生成（服务端认 FILE_TRACK_ID_RE 形态）：首个上传
+          // 「服务端已登记行但响应被 abort/断网截断」的窗口里 createdSongId 必须
+          // 已持真值——等响应才赋值那窗会漏掉孤儿行的回滚
+          const songId = `file_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+          createdSongId = songId
+          const uploaded = {}
+          for (const kind of KIND_ORDER) {
+            const f = files[kind]
+            if (!f) continue
+            await runUpload({ kind, file: f, songId, onProgress: v => setProgress(kind, v) })
+            uploaded[kind] = true
+          }
+          const track = {
+            id: songId,
+            name: meta.name,
+            ar: [{ name: meta.artist || '未知艺术家' }],
+            al: { name: meta.album || '' },
+            dt: meta.durationMs || 0,
+            custom: true,
+            file: {
+              hasAudio: !!uploaded.audio, // video-only 曲此位 false——音频位不该谎称「已有」
+              hasVideo: !!uploaded.video,
+              hasCover: !!uploaded.cover,
+              hasLyrics: !!uploaded.lyrics,
+              // 封面版本戳：img 缓存按 URL 键，换源不戳 URL 视图滞留旧图
+              ...(uploaded.cover ? { coverV: Date.now() } : {}),
+            },
+          }
+          // 必须传库对象而非 selectedPlaylist 快照——远端单的快照写了不落库
+          //（addPickedSong 同款先解库对象再追加）
+          const libPl = userPlaylists.value.find(p => String(p.id) === String(pl.id))
+          const res = libPl && appendSongToLibraryPlaylist(libPl, track)
+          // 早退也要回滚已传资产（理论难撞 exists，但库对象窗口期消失可达）——
+          // 留着就是 uploads/ 下无收割者的孤儿文件
+          if (res === 'exists') {
+            if (createdSongId) deleteUploadedSong(createdSongId).catch(() => {})
+            toast('该曲目已在歌单中', 'info'); return
+          }
+          if (!res) {
+            if (createdSongId) deleteUploadedSong(createdSongId).catch(() => {})
+            toast('歌单入库失败，无法添加', 'error'); return
+          }
+          toast(`已添加《${track.name}》`, 'success')
+        } else {
+          const sid = song.id
+          if (isFileTrackId(sid)) {
+            for (const kind of KIND_ORDER) {
+              const f = files[kind]
+              if (!f) continue
+              await runUpload({ kind, file: f, songId: sid, onProgress: v => setProgress(kind, v) })
+              if (kind === 'audio') filePatch.hasAudio = true
+              // videoV/coverV 版本戳：<video>/<img> 按 URL 键缓存，同 URL 换源不重载
+              if (kind === 'video') { filePatch.hasVideo = true; filePatch.videoV = Date.now() }
+              if (kind === 'cover') { filePatch.hasCover = true; filePatch.coverV = Date.now() }
+              if (kind === 'lyrics') filePatch.hasLyrics = true
+            }
+            // 正在播的曲换了词文件：主动热重载（切歌路径的 loadLyrics 不触发，
+            // 词源变了但 song.id 没变）
+            if (files.lyrics && String(currentSong.value?.id) === String(sid)) {
+              reloadLyrics()
+            }
+          }
+          // 未入库的歌单（未收藏远端单）没有可持久化的落点——applyTrackEdit
+          // 静默 miss 不能配「已保存」的 toast，明说让用户先收藏
+          if (!submitPlId || !applyTrackEdit(submitPlId, sid, meta, Object.keys(filePatch).length ? filePatch : null)) {
+            toast('歌单未入库，编辑无法持久保存——请先收藏该歌单', 'error')
+            return
+          }
+          toast(`已保存《${meta.name}》`, 'success')
+        }
+        closeSongForm()
+      } catch (e) {
+        // create 中途失败：首个上传已建了登记行+工件——留着就是隐形孤儿资产
+        //（reapOrphanFiles 只扫数字目录够不到 uploads/），回滚删掉
+        if (!song && createdSongId) {
+          deleteUploadedSong(createdSongId).catch(() => {})
+        }
+        // edit 中途失败/中止：已传完的 kind 服务端已换源（事实先行），
+        // filePatch 不落库的话 file 位与盘上漂移——把已成功的位照样应用
+        if (song && isFileTrackId(song.id) && submitPlId && Object.keys(filePatch).length) {
+          try { applyTrackEdit(submitPlId, song.id, {}, filePatch) } catch { /* 落库失败不再级联 */ }
+        }
+        const msg = e?.message || '保存失败'
+        // 错误钉回表单（窗还活着时——abort 场景窗可能已被切单 watcher 关了）
+        if (e?.message !== '已取消') setError?.(msg)
+        toast(e?.message === '已取消' ? '已取消上传' : msg, e?.message === '已取消' ? 'info' : 'error')
+      } finally {
+        songFormBusy.value = false
+        songFormAbort = null
+      }
+    }
+
+    // file_ 曲从歌单移除时追问是否删资产——曲删了文件还在盘上挂着
+    //（uploads 伪歌单的登记行不归歌单生命周期管）。在其他歌单仍被引用的
+    // 曲不删资产（登记行是按 songId 的，一删全灭）
+    const fileTrackRefCount = (songId) => {
+      const inLists = userPlaylists.value.reduce((n, pl) => {
+        const inTracks = pl.tracks?.some(t => String(t.id) === String(songId))
+        const inAdded = pl.addedTracks?.some(t => String(t.id) === String(songId))
+        return n + (inTracks || inAdded ? 1 : 0)
+      }, 0)
+      // 播放队列/历史里的 file_ 也算活引用——曲还在播/可点回就把资产删了必 404
+      const inQueue = playingSongs.value?.some(t => String(t.id) === String(songId)) ? 1 : 0
+      const inHistory = playHistory.value?.some(t => String(t.id) === String(songId)) ? 1 : 0
+      return inLists + inQueue + inHistory
+    }
+
+    const handleRemoveSongFromPlaylist = async (song) => {
+      const wasFile = isFileTrackId(song?.id)
+      // 未入库预览单/无效输入被拒（false）——曲还在单里，不追问删资产
+      if (removeSongFromPlaylist(song) === false) return
+      // 移除后全库零引用才追问删资产——登记行按 songId，一删所有歌单都断源
+      if (!wasFile || fileTrackRefCount(song.id) > 0) return
+      if (!await pixelConfirm(`「${song.name}」已不再被任何歌单引用。连服务器上的文件（音频/视频/歌词/封面）一起删掉吗？`, { confirmText: '删除文件', danger: true })) return
+      await deleteUploadedSong(song.id)
+        .then(() => toast('已删除服务器上的文件', 'success'))
+        .catch(e => toast(e?.message || '删除文件失败', 'error'))
+    }
+
+    // 整单删除后清扫孤儿 file_ 资产：单没了登记行/文件还挂在 uploads 伪歌单
+    //（reapOrphanFiles 够不到 uploads/）——先在删前快照本单的 file_ 引用，
+    // 删后全库零引用的才追问（仍在别单/队列里的不删）
+    const handleRemovePlaylist = async (playlistId) => {
+      const pl = userPlaylists.value.find(p => String(p.id) === String(playlistId))
+      const fileIds = new Set()
+      for (const t of pl?.tracks || []) if (isFileTrackId(t?.id)) fileIds.add(String(t.id))
+      for (const t of pl?.addedTracks || []) if (isFileTrackId(t?.id)) fileIds.add(String(t.id))
+      removePlaylistFromLibrary(playlistId)
+      const orphans = [...fileIds].filter(id => fileTrackRefCount(id) === 0)
+      if (!orphans.length) return
+      if (!await pixelConfirm(`歌单已删除。其中 ${orphans.length} 个本地上传曲目的服务器文件（音频/视频/歌词/封面）要一起删掉吗？`, { confirmText: '删除文件', danger: true })) return
+      let ok = 0, failed = 0
+      for (const id of orphans) await deleteUploadedSong(id).then(() => { ok++ }).catch(() => { failed++ })
+      // 成败分报——全吞再报「已删除」是破坏性操作谎报（在途 409/限流 429 都可能）
+      toast(
+        failed ? `已删除 ${ok} 个文件，${failed} 个失败（可能在传输中或被限流）` : '已删除服务器上的文件',
+        failed ? 'error' : 'success'
+      )
+    }
+
+
+    const filteredSongs = computed(() =>
+      visibleSongs(songs.value, showVipSongs.value, serverCaps.value)
+    )
+
+    // 最近播放历史（storage 持久化；首页货架全由本地历史派生，零网络）
+    // ——收敛 composables/useHomeFeed.js
+    const {
+      playHistory, playlistHistory,
+      recordPlayHistory, recordPlaylistHistory, restoreHistory
+    } = useHomeFeed({ userPlaylists, selectedPlaylist, playingPlaylistId })
+
+    // 播放器内核域（composables/usePlayer.js）：Howler 生命周期 / 队列
+    // （shuffle 物理打乱+原序备份）/ 歌词管线（AI 校验翻译+校准持久化）/
+    // MediaSession / 播放状态存档恢复
+    const {
+      currentSong, playMode, shuffleOn, autoplayOn,
+      songSwitching, isPlaying, isFullscreenPlayerOpen,
+      currentTime, duration, volume, durationWarning, playbackError,
+      playingSongs, queueTitle, queueOwner, playerIsTemp,
+      lyrics, currentLyricIndex, lyricOffsetMs, loadingLyrics, lyricFetching,
+      adjustLyricOffset, resetLyricOffset, reloadLyrics,
+      manualFetchLyrics, alignCurrentLyrics,
+      songDownloading, downloadCurrentSong,
+      playbackList, currentPlayingIndex, toggleShuffle,
+      queueJump, queueRemove, queueMove, clearQueue,
+      playNextInQueue, addToQueueEnd, saveQueueAsPlaylist, openQueueSource,
+      playSong, playPlaylist, playPlaylistFromSidebar, playSongFromSearch,
+      playSongFromRelated,
+      togglePlay, togglePlayMode, getPlayModeText,
+      previousSong, nextSong, seekTo, seekBy, updateVolume, toggleMute,
+      openFullscreenPlayer, closeFullscreenPlayer,
+      savePlayerStateToStorage, loadPlayerStateFromStorage,
+      restoreUiState, restorePlaybackState, setPlayerPersistSuspended,
+      setupMediaSessionHandlers, teardownMediaSession, getHowl,
+    } = usePlayer({
+      gates,
+      playingPlaylistId,
+      userPlaylists, selectedPlaylist,
+      selectPlaylist, savePlaylistsToStorage,
+      filteredSongs,
+      showVipSongs, fullscreenLyricMode,
+      recordPlayHistory, recordPlaylistHistory,
+      playHistory,
+      // nav 域（useSearchNav）实例化在本 composable 之后——全部惰性转发
+      enterWatch: () => enterWatch(),
+      openWatchSong: (s) => openWatchSong(s),
+      selectPlaylistAndShow: (p, o) => selectPlaylistAndShow(p, o),
+      setSidebarOpen: (v) => { sidebarOpen.value = v },
+      getSearchSongResults: () => searchSongResults.value,
+    })
+
+    // 导航+搜索域（composables/useSearchNav.js）：URL 可寻址视图/history 栈、
+    // 顶栏双区搜索与单曲深挖、id 预览、watch 页进出。playSong 族惰性转发——
+    // 与 player→nav 反向注入（上）同型，实例化顺序无关的防御写法
+    const {
+      centerView, sidebarOpen, searching,
+      searchResults, searchSongResults,
+      searchSongQuery, searchSongTotal, searchSongHasMore, searchSongLoadingMore, searchSource,
+      applyUrlNav, normalizeNavEntry,
+      navHome, closeSearchView, toggleCenterView, toggleSettings, watchBack,
+      downloadsPl, downloadsPlSeq, openDownloadsForPlaylist, clearDownloadsPl,
+      enterWatch, openWatchPanel,
+      selectPlaylistAndShow, openSearchPlaylist, openShelfPlaylist,
+      previewPlaylistById,
+      openWatchSong, openWatchSearchSong, openWatchRecent, playPlaylistAndWatch,
+      handleSearch,
+      handlePlaylistSearch, handleQQSongSearch, handleYTSongSearch, handleBiliSongSearch,
+      loadMoreSearchSongs, showSingleResult,
+    } = useSearchNav({
+      gates,
+      searchQuery, currentSong, watchTab, isFullscreenPlayerOpen,
+      userPlaylists, selectedPlaylist, loadingSongs, selectPlaylist,
+      savePlaylistsToStorage, healMissingQqCovers,
+      playSong: (s, o) => playSong(s, o),
+      playSongFromSearch: (s) => playSongFromSearch(s),
+      playSongFromRelated: (s, l) => playSongFromRelated(s, l),
+      playPlaylist: (sh) => playPlaylist(sh),
+    })
+
+    // 侧栏主导航（首页/下载/设置）：复用 nav 域既有入口——navHome/
+    // toggleCenterView/toggleSettings 已含 sidebarOpen 自闭、URL 同步与
+    // 站史回放语义；同视图重复点击空操作（导航栏语义非往返键）
+    const onSidebarNav = (view) => {
+      if (view === 'home') navHome()
+      else if (view === 'downloads' && centerView.value !== 'downloads') toggleCenterView()
+      else if (view === 'settings' && centerView.value !== 'settings') toggleSettings()
+    }
+
+    // 底栏 ☰/队列入口的双态（@open-watch 唯一落点）：watch 页内点 =
+    // 「返回」上一视图（watchBack 走站内历史回放）；页外 = 开 watch
+    // 对应 tab。openWatchPanel 自带的「watch 内同 tab 再点→返回」只认
+    // tab 键开合——底栏这键是导航键，两处语义不等价，这里显式按视图分派
+    const openWatchOrBack = (tab) => {
+      if (centerView.value === 'watch') watchBack()
+      else openWatchPanel(tab)
+    }
+
+    // 首页「继续播放」暂停态（hero 即当前曲但未在播）：进播放页并原地
+    // 续播。复用 togglePlay——有实例时 howl.play() 从暂停点接着放；实例
+    // 已销毁时它走 playSong(preserveContext + 挂账续播点)，同样不从头重播、
+    // 不重置队列。只在未播放时调用，防止与在播态撞成暂停
+    const resumeWatch = () => {
+      enterWatch()
+      if (!isPlaying.value) togglePlay()
+    }
+
+    // Watch 沉浸舞台令牌层（style.css :root[data-stage="watch"]）：挂在
+    // <html> 上才能让 teleport 到 body 的菜单/对话框/toast 同走舞台令牌；
+    // 离场与卸载都摘除——页面之外是 print-grid 世界
+    watch(centerView, (v) => {
+      if (v === 'watch') document.documentElement.dataset.stage = 'watch'
+      else delete document.documentElement.dataset.stage
+    }, { immediate: true })
+    onBeforeUnmount(() => { delete document.documentElement.dataset.stage })
+
+    // watch 顶行「下载」键的已下载态：探测挂在 App 侧而非 usePlayer——
+    // 播放链的本地档探测在 usePlayer 内部有严格的调用序契约（同曲连点/
+    // 兜底链各代精确计次），不往里塞第二路同端点调用。这里只在 watch
+    // 页可见时随换曲/进页探一次，寻址口径与播放探测同（audioReady 跨歌单
+    // 命中也算下过——重复提交只会撞 409/幂等短路）。file_ 曲不探：资产
+    // 本就在服务端（按钮也不亮）；下载动作落地后复探归真值
+    const songDownloaded = ref(false)
+    let dlStatusProbeSeq = 0
+    const probeSongDownloaded = async () => {
+      const seq = ++dlStatusProbeSeq
+      songDownloaded.value = false
+      const song = currentSong.value
+      if (!song || isFileTrackId(song.id) || !isResolvableTrackId(song.id)) return
+      const plHint = playingPlaylistId.value || selectedPlaylist.value?.id || null
+      const st = await downloadsApi.getSongDownloadStatus(plHint, song.id).catch(() => null)
+      if (seq !== dlStatusProbeSeq) return
+      songDownloaded.value = !!(st?.data?.downloaded === true || st?.data?.audioReady === true)
+    }
+    watch([() => currentSong.value?.id, centerView], () => {
+      if (centerView.value === 'watch') probeSongDownloaded()
+    })
+    const onWatchDownloadSong = async () => {
+      await downloadCurrentSong()
+      probeSongDownloaded() // 幂等短路/轮询完成/失败都归探测真值
+    }
+
+    // 外部导入域（composables/useExternalImport.js）：单曲 resolve 导入 / 三源整单导入 /
+    // mix 内容分享导入 / 网易云单曲壳。跨域回调沿用惰性转发惯例（顺序无关）
+    const {
+      importQQ,
+      importBilibiliOrFav, importYouTubeOrPlaylist,
+      importQQPlaylist,
+      importNeteaseSongById, importMixPlaylist,
+    } = useExternalImport({
+      gates,
+      userPlaylists, selectedPlaylist, songs, loadingSongs, savePlaylistsToStorage,
+      healMissingQqCovers,
+      searchQuery, currentSong,
+      playSong: (s, o) => playSong(s, o),
+      enterWatch: () => enterWatch(),
+      selectPlaylistAndShow: (p, o) => selectPlaylistAndShow(p, o),
+      showSingleResult: (s, src) => showSingleResult(s, src),
+    })
+
+    // 「加入歌单」域（composables/useAddToPlaylist.js）：atp 弹窗（指定曲→选单）+
+    // 点歌台弹窗（当前单内搜/粘曲追加），两弹窗显式互斥
+    const {
+      addTargetSong, newPlaylistName, atpInput, addablePlaylists,
+      openAddToPlaylist, addSongToPlaylist, createPlaylistAndAdd,
+      songPickerOpen, songPickerQuery, songPickerResults, songPickerSearching,
+      songPickerAdded, songPickerPending, songPickerInput, pickerTakenIds,
+      openSongPicker, closeSongPicker, addPickedSong, songPickerSearch,
+      getPickerPrevFocus,
+    } = useAddToPlaylist({
+      gates,
+      userPlaylists, selectedPlaylist, songs,
+      addPlaylistToLibrary, appendSongToLibraryPlaylist, createLocalPlaylist,
+      closeCreatePlaylist,
+      closeEditPlaylist,
+    })
+
+    // 侧栏添加键开新建弹窗：跨域互斥收口——atp/点歌台/歌曲表单若因 Tab 逃逸还开着，
+    // 先收掉再开（双层模态时 Esc 会关掉看不见的底层窗——顺序与视觉堆叠相反）
+    const handleOpenCreatePlaylist = () => {
+      addTargetSong.value = null
+      closeSongPicker()
+      closeSongForm()
+      closeEditPlaylist()
+      openCreatePlaylist()
+    }
+
+    // 点歌台同款互斥收口（模板唯一入口——裸 openSongPicker 不再直绑）
+    const handleOpenSongPicker = () => {
+      addTargetSong.value = null
+      closeCreatePlaylist()
+      closeSongForm()
+      closeEditPlaylist()
+      openSongPicker()
+    }
+
+    const handleOpenEditPlaylist = (id, trigger) => {
+      addTargetSong.value = null
+      closeSongPicker()
+      closeSongForm()
+      closeCreatePlaylist()
+      openEditPlaylist(id, trigger)
+    }
+
+    // atp 同款（行菜单「添加到歌单」/队列面板等三处 emit 共用此口）。
+    // 第二参 trigger 是行 ⋯ 菜单捎来的归还锚（edit-song→openSongForm 同款
+    // 传参形）；PlaylistGrid/WatchView 直达键 emit 无此参——缺省回落
+    // activeElement 由 openAddToPlaylist 兜底
+    const handleOpenAddToPlaylist = (song, trigger = null) => {
+      if (!song) return // 无效曲不误关其他窗（与 openSongPicker 同律）
+      closeSongPicker()
+      closeCreatePlaylist()
+      closeSongForm()
+      closeEditPlaylist()
+      openAddToPlaylist(song, trigger)
+    }
+
+    // 首页歌单货架卡 ▶：与 openShelfPlaylist 同律——playlistHistory 快照 stub
+    // 若歌单仍在 userPlaylists 库中，优先换带完整本地 tracks/addedTracks 的
+    // 活副本再交 playPlaylistFromSidebar（stub 直开会选单即空列表）
+    const playShelfPlaylist = (pl) => {
+      if (!pl) return
+      const live = userPlaylists.value.find(p => String(p.id) === String(pl.id))
+      return playPlaylistFromSidebar(live || pl)
+    }
+
+    // 远程控制：host 模式 state_update 广播 + 指令执行 + 断线重连（composables/
+    // useRemoteControl.js）。必须放在 usePlayer 之后实例化——依赖全部来自播放器域；
+    // 模式判定要在播放器初始化前生效——controller 分支在下方 init 里提前 return
+    const { remoteMode, remoteControllerWsUrl, remoteWsProtocols, connectRemoteHost, disconnectRemoteHost } = useRemoteControl({
+      getHowl,
+      isPlaying, currentSong, currentTime, duration, volume,
+      playingSongs, songSwitching, filteredSongs,
+      playSong, nextSong, previousSong, updateVolume, currentPlayingIndex, playbackList
+    })
+    // 控制器页首屏：mode 在 useRemoteControl 内同步定出——此处立即并发拉
+    // chunk，不等 auth 探活 RTT（否则首帧=auth RTT+chunk RTT 串行相加）；
+    // 与 lazyView 的 loader 同源 import，模块表去重不重复拉取
+    if (remoteMode.value === 'controller') {
+      import('./components/RemoteController.vue').catch(() => {})
+    }
+
+    // 会话过期弹门清场（F2）：http.js 401 → authState.expired → AuthGate 接管、
+    // .app-shell 卸载——但 usePlayer/useRemoteControl 挂在 App 根作用域不随壳
+    // 卸载：音频续播、remote WS 继续收发指令、锁屏 MediaSession/全局热键仍控
+    // 播放、悬挂的 pixelConfirm 永不结算。门起即全部收掉；
+    // 重新登录走 @authed 整页 reload，无需恢复路径
+    watch(() => authRequired(), (required) => {
+      if (!required) return
+      const h = getHowl()
+      // 无条件 pause（含 loading 态）：isPlaying=false 的加载中 Howl 若漏闸，
+      // 其 onload 的 autoplay 分支会在门后出声；对已停实例 pause 是 no-op，
+      // 重新登录本就整页 reload，无需恢复路径
+      if (h) h.pause() // 暂停而非销毁——门后不留声
+      disconnectRemoteHost()
+      teardownMediaSession()
+      resolveConfirm(false) // 无悬挂框是 no-op；有则按「取消」结算不悬挂
+    })
+
+    // 键盘快捷键（YTM 式）：空格播放暂停、←→ 进退、↑↓ 音量、M 静音、
+    // F 全屏、Q 待播队列、/ 聚焦搜索；输入态/修饰键组合全部放行
+    const onGlobalKeydown = (e) => {
+      // 弹门期壳已卸载——热键不得在门后控播放（F2 同一场景的窗口侧闸）
+      if (authRequired()) return
+      // 确认框未决时全局快捷键全部冻结（/ 偷焦点会破焦点陷阱，F 会在遮罩下隐形切全屏）
+      if (isConfirmOpen()) {
+        // 兜底：焦点逃出 overlay 时仍能关。Esc 消费一律 preventDefault 打戳——
+        // 后注册的 window 监听（沉浸层 handleKeydown 等）见 defaultPrevented
+        // 让位，保证同一发按键只结算一层，不一键双关
+        if (e.key === 'Escape') { e.preventDefault(); resolveConfirm(false) }
+        return
+      }
+      // 四弹窗冻结：互斥本无叠加态，但防线按堆叠序顶层优先
+      //（模板序 atp < create < picker < songForm——万一叠加，Esc 先关看得见的）
+      if (songFormOpen.value) {
+        // busy 期 Esc 映射到中止上传——大文件在飞时 Escape 的直觉就是「停」
+        if (e.key === 'Escape') { e.preventDefault(); songFormBusy.value ? abortSongFormUpload() : closeSongForm() }
+        return
+      }
+      // 点歌台模态冻结。Esc 连框内焦点也收（输入态下 Esc 的直觉就是关窗）；
+      // 非 Esc 键直接 return——空格/斜杠不会穿透到全局快捷键
+      if (songPickerOpen.value) {
+        if (e.key === 'Escape') { e.preventDefault(); closeSongPicker() }
+        return
+      }
+      // 编辑歌单与新建同级冻结：Escape 关窗不保存；其它键也不穿透到播放热键。
+      // 焦点已在对话框外（点了不可聚焦的标题）时，Tab 到不了对话框自己的
+      // onDialogTrapKeydown，这里把 Tab / Shift+Tab 钳回「编辑歌单」。
+      if (editPlaylistOpen.value) {
+        if (e.key === 'Escape') { e.preventDefault(); closeEditPlaylist() }
+        else if (e.key === 'Tab') {
+          const dialog = document.querySelector('[role="dialog"][aria-label="编辑歌单"]')
+          if (dialog) trapTabKeydown(e, dialog)
+        }
+        return
+      }
+      // 新建歌单模态同款冻结
+      if (createPlaylistOpen.value) {
+        if (e.key === 'Escape') { e.preventDefault(); closeCreatePlaylist() }
+        return
+      }
+      // 添加到歌单模态同款冻结——否则 Tab 到框外后 /、f、空格全部穿透生效
+      if (addTargetSong.value) {
+        if (e.key === 'Escape') { e.preventDefault(); addTargetSong.value = null }
+        return
+      }
+      if (e.key === 'Escape') {
+        // 真收了侧栏才打戳——无可收层时 Esc 不打戳放行，沉浸层照常结算
+        if (sidebarOpen.value) { e.preventDefault(); sidebarOpen.value = false }
+        return
+      }
+      const el = e.target
+      if (e.defaultPrevented) return // 组件已处理（如 role=button 行的 space.prevent）
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable
+        || el.closest?.('[role="menu"]'))) return // 菜单内焦点：↑↓/字母键属于菜单语义，不穿透全局热键
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+      switch (e.key) {
+        case ' ':
+          // 焦点在原生按钮/role=button/链接上时空格属于它自己的激活语义，不抢
+          if (el?.tagName === 'BUTTON' || el?.closest?.('[role="button"], [role="tab"], [role="menuitem"], [role="option"], a[href]')) return
+          e.preventDefault() // 阻止页面滚动
+          if (e.repeat) return // 长按连打会以 repeat 速率反复 toggle（f/q 同款闸）
+          togglePlay()
+          break
+        case 'ArrowLeft':
+          seekBy(-5)
+          break
+        case 'ArrowRight':
+          seekBy(5)
+          break
+        case 'ArrowUp':
+          e.preventDefault()
+          updateVolume(volume.value + 5)
+          break
+        case 'ArrowDown':
+          e.preventDefault()
+          updateVolume(volume.value - 5)
+          break
+        case 'k': case 'K':
+          // YTM 键序：k=播放/暂停（k 无原生激活语义，不必像空格那样让位按钮焦点）
+          if (e.repeat) return // 与空格同律：长按不反复 toggle
+          togglePlay()
+          break
+        case 'j': case 'J':
+          seekBy(-10) // YTM：j/l = ±10s
+          break
+        case 'l': case 'L':
+          seekBy(10)
+          break
+        case 'm': case 'M':
+          if (e.repeat) return // 同 toggle 类键：长按反复静音/取消爆音
+          toggleMute()
+          break
+        case 'f': case 'F':
+          // 元素级全屏（watch 视频）激活中：沉浸层是 top layer 之下的 Vue
+          // overlay——开着完全不可见，退出视频全屏后落在沉浸式层是事故。
+          // e.repeat 闸：按住连打会以 repeat 速率反复开闭，每次关→开都让
+          // watch 视频卸载重挂（白烧流地址解析，限流是 60/min 量级）
+          if (currentSong.value && !e.repeat
+            && !(document.fullscreenElement || document.webkitFullscreenElement)) {
+            isFullscreenPlayerOpen.value = !isFullscreenPlayerOpen.value
+          }
+          break
+        case 'q': case 'Q':
+          // 元素全屏期间禁导航——在 top layer 下隐形拆页（watchBack 会
+          // 卸载 WatchView 顺带退全屏）；沉浸层开着同理——遮罩下换视图
+          // 用户看不见，关层落在意外页面。e.repeat 闸：同 tab 开合语义下
+          // 连打=反复进出 watch 页（视频重解流地址+history 栈灌水）
+          if (currentSong.value && !e.repeat && !isFullscreenPlayerOpen.value
+            && !(document.fullscreenElement || document.webkitFullscreenElement)) {
+            openWatchPanel('queue')
+          }
+          break
+        case '/':
+          e.preventDefault()
+          // 沉浸层/元素全屏开着时搜索框在遮罩下不可见——接焦后 INPUT 守卫
+          // 吞掉全部热键且零视觉反馈，是比"没反应"更糟的静默失能
+          if (!isFullscreenPlayerOpen.value
+            && !(document.fullscreenElement || document.webkitFullscreenElement)) {
+            topNavRef.value?.focusSearch()
+          }
+          break
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeydown)
+
+    // ── 触屏下拉刷新（PTR）──
+    // 挂载形态：.app-main 自身不滚（flex 列），真滚动器在各视图内部——
+    // home→.home-feed、songs→.song-rows、search→.playlist-grid-wrap、
+    // settings→.settings-panel、downloads→外层网格(<xl)/.dql|.dtl-scroll(≥xl)。
+    // document 委托 + 触点祖先链向上找首个 overflow-y:auto|scroll 元素，
+    // 等价挂在每个视图的真滚动口上；不吃 app-shell 的 v-else 渲染时机
+    // 与视图切换重挂之苦。手势判定（顶缘 60px 起手/64px 触发阈/方向锁）
+    // 全收 lib/sync.js 的 createPullRefresh——本层只喂坐标与滚动态。
+    // 视图闸：只放列表类视图；watch 沉浸舞台排除（内滚口是侧栏面板体，
+    // 下拉语义是翻队列/歌词，不是刷新，且舞台主区根本无滚动器）。
+    // centerView 一切换视同 touchcancel：armed 期间 v-if 换视图会让
+    // ptrScroller 残留指向已卸载的滚动口——指示器在新视图出现、
+    // touchend 仍按旧手势判 refresh，故在途手势随旧视图一起作废。
+    // 监听全 passive——永不 preventDefault：顶缘下拉本无原生滚动位移
+    // 可抢，overscroll-behavior:contain 已兜住链式传导（style.css 注册
+    // 表），正常滚动/横滑零干扰；桌面无 touch 事件天然不触发。
+    const PTR_VIEWS = new Set(['home', 'songs', 'search', 'downloads', 'settings'])
+    const PTR_MAX_PX = 120 // 指示器跟随上限——手势位移可超过，视觉封顶
+    const ptrPullPx = ref(0)
+    const ptrDragging = ref(false)
+    const ptrRefreshing = ref(false)
+    const ptrGesture = createPullRefresh()
+    let ptrScroller = null
+
+    // 触点最近的可竖滚祖先（限 app-main 内）——overflow-y:auto|scroll
+    // 即「此刻可滚」的容器；找不到说明触点不在列表滚动口上
+    const findPtrScroller = (target, boundary) => {
+      for (let el = target; el && el !== boundary; el = el.parentElement) {
+        if (el.nodeType !== 1) continue
+        const oy = getComputedStyle(el).overflowY
+        if (oy === 'auto' || oy === 'scroll') return el
+      }
+      return null
+    }
+    const ptrReset = () => {
+      ptrGesture.cancel()
+      ptrDragging.value = false
+      ptrPullPx.value = 0
+      ptrScroller = null
+    }
+    const onPtrTouchStart = (e) => {
+      if (ptrRefreshing.value || e.touches.length !== 1) return
+      if (!PTR_VIEWS.has(centerView.value)) return
+      const main = e.target?.closest?.('.app-main')
+      if (!main) return // 侧栏抽屉/teleport 弹层/壳外区域不响应
+      const scroller = findPtrScroller(e.target, main)
+      if (!scroller) return
+      const t = e.touches[0]
+      const armed = ptrGesture.start({
+        x: t.clientX,
+        y: t.clientY,
+        topOffset: t.clientY - scroller.getBoundingClientRect().top,
+        scrollTop: scroller.scrollTop,
+      })
+      if (armed) {
+        ptrScroller = scroller
+        ptrDragging.value = true
+      }
+    }
+    const onPtrTouchMove = (e) => {
+      if (!ptrGesture.active) return
+      // 多指（捏合等）/滚动器丢失——手势作废不吞事件
+      if (e.touches.length !== 1 || !ptrScroller) { ptrReset(); return }
+      const t = e.touches[0]
+      const px = ptrGesture.move({ x: t.clientX, y: t.clientY, scrollTop: ptrScroller.scrollTop })
+      if (!ptrGesture.active) { // 横滑判负/容器被拖离顶——手势作废
+        ptrDragging.value = false
+        ptrPullPx.value = 0
+        ptrScroller = null
+        return
+      }
+      ptrPullPx.value = Math.min(px, PTR_MAX_PX)
+    }
+    const onPtrTouchEnd = () => {
+      if (!ptrGesture.active) return
+      const verdict = ptrGesture.end()
+      ptrDragging.value = false
+      ptrScroller = null
+      if (verdict !== 'refresh') { ptrPullPx.value = 0; return } // 未过阈回弹
+      ptrRefreshing.value = true
+      ptrPullPx.value = PTR_THRESHOLD_PX // 刷新期钉阈高——完成后回弹收拢
+      // pullFromServer 自带在途去重：在途即复用同一 Promise
+      Promise.resolve(pullFromServer()).finally(() => {
+        ptrRefreshing.value = false
+        ptrPullPx.value = 0
+      })
+    }
+    // 仅触屏设备注册——'ontouchstart' 判定与媒体查询 (pointer:coarse)
+    // 同域；桌面鼠标流零开销零行为变化
+    const ptrTouchDevice = 'ontouchstart' in window
+    if (ptrTouchDevice) {
+      document.addEventListener('touchstart', onPtrTouchStart, { passive: true })
+      document.addEventListener('touchmove', onPtrTouchMove, { passive: true })
+      document.addEventListener('touchend', onPtrTouchEnd, { passive: true })
+      document.addEventListener('touchcancel', ptrReset, { passive: true })
+      // 视图切换收走在途手势（与 touchcancel 同口径）——ptrScroller 残留
+      // 指向已卸载滚动口会让指示器/判定漂到新视图；桌面流手势永不武装，
+      // 本 watch 一并收在触屏闸内
+      watch(centerView, ptrReset)
+    }
 
     watch([
       showVipSongs,
-      playerHidden,
       isFullscreenPlayerOpen,
-      fullscreenLyricMode,
-      fullscreenInteractionMode
+      fullscreenLyricMode
     ], () => {
       savePlayerStateToStorage()
     })
 
-    // 监听VIP歌曲显示状态变化，重置分页
-    watch(showVipSongs, () => {
-      currentPage.value = 1
-    })
+    // 登录/建号成功：cookie 已落盘，整页重载以干净状态重走 onMounted 管线
+    const onAuthed = () => window.location.reload()
 
-    // 监听选项卡切换，重置歌单分页
-    watch(activeTab, () => {
-      playlistCurrentPage.value = 1
-    })
-
-    // host 模式：状态变化时立即推送
-    watch([isPlaying, currentSong, volume], () => {
-      if (remoteMode.value === 'host') sendRemoteState()
-    })
-
-    // 从URL参数获取歌单ID列表
-    const getPlaylistIdsFromUrl = () => {
-      const urlParams = new URLSearchParams(window.location.search)
-      const playlistParam = urlParams.get('playlists') || urlParams.get('playlist')
-      
-      if (!playlistParam) {
-        // 如果没有URL参数，返回空数组
-        return []
-      }
-      
-      // 支持多种格式：
-      // ?playlist=123456 (单个歌单)
-      // ?playlists=123456,789012 (多个歌单，逗号分隔)
-      // ?playlists=123456|789012 (多个歌单，竖线分隔)
-      const ids = playlistParam.split(/[,|]/).map(id => id.trim()).filter(id => /^\d+$/.test(id))
-      
-      console.log('🔗 从URL获取歌单ID:', ids)
-      return ids
-    }
-
-    // 从URL参数获取单首歌曲ID
-    const getSongIdFromUrl = () => {
-      const urlParams = new URLSearchParams(window.location.search)
-      const songParam = urlParams.get('song')
-      
-      if (!songParam || !/^\d+$/.test(songParam.trim())) {
-        return null
-      }
-      
-      console.log('🎵 从URL获取歌曲ID:', songParam.trim())
-      return songParam.trim()
-    }
-
-    // 检查是否为单首歌曲分享
-    const isSingleSongShare = () => {
-      return getSongIdFromUrl() !== null
-    }
-
-    // URL歌单加载
-    const loadDefaultPlaylists = async () => {
-      try {
-        console.log('🎵 检查是否需要加载URL歌单...')
-
-        // 获取URL参数中的歌单ID
-        const urlPlaylistIds = getPlaylistIdsFromUrl()
-
-        // 如果没有URL参数，跳过加载
-        if (urlPlaylistIds.length === 0) {
-          console.log('✅ 无URL歌单参数，跳过加载')
-          return
-        }
-
-        console.log('🔗 检测到URL歌单参数，加载指定歌单:', urlPlaylistIds)
-        const defaultPlaylistIds = urlPlaylistIds
-        
-        const removedIds = getRemovedDefaultPlaylists()
-        
-        // 过滤掉已移除的歌单ID和已存在的歌单ID；URL 内重复ID先去重，避免并行加载后重复push
-        const validIds = [...new Set(defaultPlaylistIds)].filter(id => {
-          if (removedIds.includes(id)) {
-            console.log('⏭️ 跳过已移除的默认歌单:', id)
-            return false
-          }
-          
-          // 检查是否已存在相同ID的歌单（确保ID类型一致）
-          const exists = userPlaylists.value.find(p => String(p.id) === String(id))
-          if (exists) {
-            console.log('⏭️ 跳过已存在的歌单:', id, exists.name)
-            return false
-          }
-          
-          return true
-        })
-        
-        if (validIds.length === 0) {
-          console.log('✅ 所有默认歌单都已被用户删除，跳过加载')
-          return
-        }
-        
-        console.log('🌐 加载歌单:', validIds)
-        
-        // 并行加载所有歌单
-        const playlistPromises = validIds.map(async (id) => {
-          try {
-            const playlist = await loadPlaylistById(id)
-            if (playlist) {
-              playlist.isDefault = true
-              console.log('✅ 默认歌单加载成功:', playlist.name)
-              return playlist
-            }
-          } catch (error) {
-            console.error('❌ 加载默认歌单失败:', id, error)
-            return null
-          }
-        })
-        
-        // 等待所有歌单加载完成
-        const playlists = await Promise.all(playlistPromises)
-        
-        // 将成功加载的歌单添加到用户歌单列表
-        // push 前再查一次重：加载 await 期间用户可能已通过其他途径添加同一歌单
-        playlists.forEach(playlist => {
-          if (playlist && !userPlaylists.value.some(p => String(p.id) === String(playlist.id))) {
-            userPlaylists.value.push(playlist)
-          }
-        })
-        
-        // 保存到本地存储
-        if (playlists.some(p => p)) {
-          savePlaylistsToStorage()
-        }
-
-        console.log('✅ URL歌单加载完成')
-      } catch (error) {
-        console.error('❌ 加载URL歌单失败:', error)
-      }
-    }
-
-    // 处理面板折叠
-    const togglePlaylistCollapse = () => {
-      playlistCollapsed.value = !playlistCollapsed.value
-      savePlayerStateToStorage()
-    }
-
-    const toggleSongListCollapse = () => {
-      songListCollapsed.value = !songListCollapsed.value
-      savePlayerStateToStorage()
-    }
-
-    const toggleLyricsCollapse = () => {
-      lyricsCollapsed.value = !lyricsCollapsed.value
-      savePlayerStateToStorage()
-    }
-
-    // 组件挂载
-    onMounted(async () => {
-      console.log('🚀 App组件挂载完成')
+    // 完整初始化链（F1）：onMounted 与「暂不设置」补跑共用同一份——
+    // appInited 一次性闸让两路不重入（登录成功是整页 reload 不经过这里）
+    let appInited = false
+    const initApp = async () => {
+      if (appInited) return
+      appInited = true
 
       // 遥控器模式：不初始化播放器/歌单/播放状态恢复，纯控制端
-      if (remoteMode.value === 'controller') {
-        console.log('📱 遥控器模式，跳过播放器初始化')
-        return
-      }
+      if (remoteMode.value === 'controller') return
+
+      setupMediaSessionHandlers()
+      loadServerCaps() // 源凭据状态（qq loggedIn 等）——VIP 可见性等判定消费，无需 await
 
       // 启动远程控制 host 连接
       if (remoteMode.value === 'host') {
         connectRemoteHost()
       }
 
-      // 检查是否为单首歌曲分享，如果是则默认折叠歌单面板（仅移动端）
-      if (isSingleSongShare() && window.innerWidth < 1024) {
-        playlistCollapsed.value = true
-        console.log('📱 检测到单首歌曲分享，移动端默认折叠歌单面板')
-      }
+      // 单曲分享：侧栏抽屉默认收起，主区直接呈现歌曲——无需额外处理
 
-      // 加载保存的歌单
+      // 加载保存的歌单与最近播放历史（首页 recent/history 区块数据源）
       loadPlaylistsFromStorage()
+      restoreHistory()
       restorePlayerState = loadPlayerStateFromStorage()
-      restoreUiState(restorePlayerState)
+      // 恢复窗口内禁持久化——restoreUiState/分享导入会触发 prefs watcher
+      // 冲刷写盘，此刻 currentSong 还是 null，会把存档续播点抹成 0
+      setPlayerPersistSuspended(true)
+      try {
+        restoreUiState(restorePlayerState)
 
-      // 加载默认歌单
-      await loadDefaultPlaylists()
-      
-      // 如果有单首歌曲ID，尝试加载并播放
-      const songId = getSongIdFromUrl()
-      if (songId) {
-        console.log('🎵 检测到单首歌曲分享，歌曲ID:', songId)
-        try {
-          // 检查是否已经存在相同的临时歌单
-          const tempPlaylistId = `single_song_${songId}`
-          let existingPlaylist = userPlaylists.value.find(p => p.id === tempPlaylistId)
+        // 分享参数一趟读完再消费掉——不消费的话每次刷新都会重新劫持
+        // 恢复逻辑（?song= 会永久抢占 restorePlaybackState）
+        const share = readShareParams()
+        consumeUrlShareParams()
 
-          if (existingPlaylist && existingPlaylist.tracks?.length) {
-            console.log('🎵 找到已存在的单曲分享歌单，直接使用')
-            // 使用已存在的歌单
-            currentSong.value = existingPlaylist.tracks[0]
-            songs.value = existingPlaylist.tracks || []
+        // 加载默认歌单
+        await loadDefaultPlaylists(share.playlistIds)
 
-            // 自动播放
-            await playSong(existingPlaylist.tracks[0])
-          } else {
-            console.log('🎵 创建新的单曲分享歌单')
-            // 获取歌曲详情
-            const songDetail = await musicApi.getSongDetail(songId)
-            console.log('🎵 获取到歌曲详情:', songDetail)
-
-            // 创建一个临时歌单包含这首歌
-            const tempPlaylist = {
-              id: tempPlaylistId,
-              name: `单曲分享 - ${songDetail.name}`,
-              coverImgUrl: songDetail.al?.picUrl || songDetail.album?.picUrl || '',
-              creator: { nickname: '分享歌曲' },
-              trackCount: 1,
-              tracks: [songDetail]
-            }
-
-            // 添加到用户歌单列表
-            userPlaylists.value.unshift(tempPlaylist)
-
-            // 设置当前歌曲
-            currentSong.value = songDetail
-            songs.value = tempPlaylist.tracks || []
-
-            // 自动播放
-            await playSong(songDetail)
-          }
-
-          console.log('✅ 单首歌曲分享加载完成并开始播放')
-        } catch (error) {
-          console.error('❌ 加载单首歌曲失败:', error)
+        if (share.bili) {
+          // ?bili= 分享链：走与搜索框导入同一条路（收藏夹链也经此转 favlist 导入）
+          await importBilibiliOrFav(share.bili)
+        } else if (share.yt) {
+          // ?yt= 分享链同理（歌单链也经此转 playlist 导入）
+          await importYouTubeOrPlaylist(share.yt)
+        } else if (share.qq) {
+          // ?qq= 分享链同理
+          await importQQ(share.qq)
+        } else if (share.qqpl) {
+          // ?qqpl= 歌单按引用分享链——整单重拉
+          await importQQPlaylist(share.qqpl)
+        } else if (share.mix) {
+          // ?mix= 本地歌单内容链：重建 local_pl_mix_ 壳
+          await importMixPlaylist(share.mix)
+        } else if (share.songId) {
+          await importNeteaseSongById(share.songId)
+        } else if (restorePlayerState) {
+          await restorePlaybackState(restorePlayerState)
         }
-      } else if (restorePlayerState) {
-        await restorePlaybackState(restorePlayerState)
+      } finally {
+        setPlayerPersistSuspended(false)
       }
 
-      savePlayerStateToStorage()
+      // 恢复路径失败（歌单被删/网络抖动）时不落盘：否则会拿全空状态覆盖掉
+      // 存档里仍可用的续播点。无恢复存档时正常写入初始态
+      if (!restorePlayerState || currentSong.value) {
+        savePlayerStateToStorage()
+      }
 
-      console.log('✅ 初始化完成，用户歌单数量:', userPlaylists.value.length)
+      // URL 导航意图最后生效：view/pl 参数压在恢复逻辑之上（用户显式给的地址优先）
+      applyUrlNav()
+      normalizeNavEntry()
+
+      // 多端同步：注册写钩 + 首趟增量拉取。放在 init 尾部——composable 内
+      // 的远端应用订阅须先就位；引擎内部全静默退避，绝不阻塞本地功能
+      initSync()
+      void pullFromServer()
+
+      // 热视图 chunk 闲时预取：WatchView/SongList 是点播/歌单两条主路径——
+      // 浏览器空闲期把模块拉进内存表，首次导航时 defineAsyncComponent 同步
+      // 命中不转圈。放初始化尾部执行，不与首屏关键请求争带宽；catch 吞掉
+      // 断网/部署错配的 rejection——真 demand-load 时 lazyView 兜底重载
+      const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 1200))
+      idle(() => {
+        import('./components/WatchView.vue').catch(() => {})
+        import('./components/SongList.vue').catch(() => {})
+      })
+    }
+
+    onMounted(async () => {
+      // 登录探活先行：需要登录而未认证时 AuthGate 接管，初始化整段押后
+      // （遥控端同样被门——WS 握手也要带登录 cookie）。
+      // 两条出门：@authed 整页 reload 重走全链；@skip 只翻标记留在会话内，
+      // 靠下方 authRequired watcher 就地补跑同一 initApp
+      try {
+        const st = await authApi.status()
+        const d = st?.data || {}
+        authState.enabled = !!d.authEnabled
+        authState.setupRequired = !!d.setupRequired
+        authState.authenticated = !!d.authenticated
+        authState.username = d.username || null
+      } catch { /* 探活失败按未启用处理——离线单机的旧行为 */ }
+      authState.booted = true
+      if (authRequired()) return
+      await initApp()
     })
 
-    // 组件卸载：清理 WS/定时器/rAF/音频，避免泄漏与卸载后重连
+    // 「暂不设置」补跑（F1）：skip 只翻 setupDismissed 标记——authRequired()
+    // 翻假瞬间把押后的初始化就地补上。此前壳会以未初始化状态挂载：
+    // initSync 唯一调用点在 onMounted，没有任何补跑路径
+    watch(() => authRequired(), (required) => {
+      // initApp 的 promise 不能 void 裸丢：回调返回 undefined 后 rejection
+      // 无人接会成 unhandled rejection，且 appInited 已闩不再重试——
+      // 就地捕获并明示用户刷新重进（重走 onMounted 干净初始化链）
+      if (!required) {
+        initApp().catch((e) => {
+          console.error('初始化失败:', e)
+          toast('初始化失败，请刷新页面重试', 'error')
+        })
+      }
+    })
+
+    // 组件卸载：音频/定时器/WS 由各 composable 自收；此处摘全局监听
     onBeforeUnmount(() => {
-      remoteReconnectTimer && clearTimeout(remoteReconnectTimer)
-      remoteReconnectTimer = null
-      // onclose 被置 null 后不会再清 remoteStateTimer，这里必须手动清，否则 interval 泄漏
-      remoteStateTimer && clearInterval(remoteStateTimer)
-      remoteStateTimer = null
-      if (remoteWs) {
-        remoteWs.onclose = null
-        remoteWs.close()
-        remoteWs = null
-      }
-      if (currentAbortController) {
-        currentAbortController.abort()
-        currentAbortController = null
-      }
-      if (progressRafId !== null) {
-        cancelAnimationFrame(progressRafId)
-        progressRafId = null
-      }
-      if (lyricTimer) {
-        clearInterval(lyricTimer)
-        lyricTimer = null
-      }
-      clearTimeout(volumeSaveTimer)
-      if (howl) {
-        howl.stop()
-        howl.unload()
-        howl = null
+      window.removeEventListener('keydown', onGlobalKeydown)
+      if (ptrTouchDevice) {
+        document.removeEventListener('touchstart', onPtrTouchStart)
+        document.removeEventListener('touchmove', onPtrTouchMove)
+        document.removeEventListener('touchend', onPtrTouchEnd)
+        document.removeEventListener('touchcancel', ptrReset)
       }
     })
 
     return {
       // 响应式数据
+      authState,
+      authRequired,
+      dismissSetup,
+      onAuthed,
       remoteMode,
-      playerHidden,
       remoteControllerWsUrl,
+      remoteWsProtocols,
       searchQuery,
       loading,
       loadingSongs,
@@ -1420,11 +1660,9 @@ export default {
       selectedPlaylist,
       songs,
       currentSong,
-      activeTab,
       showVipSongs,
       lyrics,
       currentLyricIndex,
-      autoFollowLyrics,
       songSwitching,
       isPlaying,
       currentTime,
@@ -1432,45 +1670,198 @@ export default {
       volume,
       isFullscreenPlayerOpen,
       fullscreenLyricMode,
-      fullscreenInteractionMode,
       durationWarning,
+      playbackError,
       loadingLyrics,
-      currentPage,
-      pageSize,
-      playlistCurrentPage,
-      playlistPageSize,
-      playlistCollapsed,
+      lyricOffsetMs,
+      adjustLyricOffset,
+      resetLyricOffset,
+      lyricFetching,
+      manualFetchLyrics,
+      alignCurrentLyrics,
+      songDownloading,
+      songDownloaded,
+      onWatchDownloadSong,
+      centerView,
+      sidebarOpen,
+      watchTab,
+      // 下拉刷新指示（模板消费；手势本体在 setup 内不外泄）
+      ptrPullPx,
+      ptrDragging,
+      ptrRefreshing,
+      PTR_THRESHOLD_PX,
+      autoplayOn,
+      searching,
+      searchSongResults,
+      searchSongQuery,
+      searchSongTotal,
+      searchSongHasMore,
+      searchSongLoadingMore,
+      searchSource,
+      loadMoreSearchSongs,
+      playlistDownloadsRefreshKey,
+      shuffleOn,
+      playMode,
+      playingSongs,
+      queueTitle,
+      queueOwner,
+      topNavRef,
+      playlistHistory,
+      playHistory,
 
       // 方法
-      goToPage,
-      prevPage,
-      nextPage,
-      goToPlaylistPage,
-      prevPlaylistPage,
-      nextPlaylistPage,
-      loadPlaylistByIdAndAdd,
-      loadPlaylistById,
-      searchPlaylists,
+      previewPlaylistById,
+      selectedPlaylistInLibrary,
+      collectSelectedPlaylist,
+      importBilibiliOrFav,
+      importYouTubeOrPlaylist,
+      importQQ,
+      importQQPlaylist,
+      importNeteaseSongById,
+      importMixPlaylist,
       addPlaylistToLibrary,
       removePlaylistFromLibrary,
+      handlePlaylistDownloadsDeleted,
+      savePlaylistsToStorage,
       selectPlaylist,
-      playSong,
+      selectPlaylistAndShow,
+      openSearchPlaylist,
+      closeSearchView,
+      navHome,
+      onSidebarNav,
+      handleSearch,
+      handlePlaylistSearch,
+      handleQQSongSearch,
+      handleYTSongSearch,
+      handleBiliSongSearch,
+      playPlaylistFromSidebar,
+      playNextInQueue,
+      addToQueueEnd,
+      // 歌曲表单域（新建/编辑 + 上传编排）
+      songFormOpen, songFormSong, songFormBusy,
+      openSongForm, closeSongForm, submitSongForm, abortSongFormUpload,
+      canCreateLocalSong, handleRemovePlaylist,
+      onOverlayDown, onOverlayUp,
+      onAtpOverlayClick, onCreateOverlayClick, onEditOverlayClick, onPickerOverlayClick,
+      onDialogTrapKeydown,
+      handleOpenSongPicker, handleOpenAddToPlaylist, handleOpenEditPlaylist, handleRemoveSongFromPlaylist,
+      queueJump,
+      queueRemove,
+      queueMove,
+      clearQueue,
+      saveQueueAsPlaylist,
+      openWatchPanel,
+      openWatchOrBack,
+      openWatchSong,
+      openWatchSearchSong,
+      openWatchRecent,
+      enterWatch, // 首页「接着听」在播态：只进播放页不重播
+      resumeWatch, // 首页「接着听」暂停态：进播放页并原地续播
+      openShelfPlaylist,
+      playShelfPlaylist,
+      playingPlaylistId,
+      playPlaylistAndWatch,
+      watchBack,
+      playSongFromRelated,
+      openQueueSource,
+      toggleShuffle,
+      toggleMute,
       togglePlay,
       previousSong,
       nextSong,
       togglePlayMode,
       getPlayModeText,
+      currentPlayingIndex,
+      playerIsTemp,
       seekTo,
       updateVolume,
       openFullscreenPlayer,
       closeFullscreenPlayer,
-      toggleAutoFollowLyrics,
-      togglePlaylistCollapse,
-      toggleSongListCollapse,
-      toggleLyricsCollapse,
-      songListCollapsed,
-      lyricsCollapsed
+      toggleCenterView,
+      toggleSettings,
+      downloadsPl,
+      downloadsPlSeq,
+      openDownloadsForPlaylist,
+      clearDownloadsPl,
+      addTargetSong,
+      newPlaylistName,
+      atpInput,
+      songPickerOpen,
+      songPickerQuery,
+      songPickerResults,
+      songPickerSearching,
+      songPickerAdded,
+      songPickerPending,
+      songPickerInput,
+      pickerTakenIds,
+      openSongPicker,
+      closeSongPicker,
+      addPickedSong,
+      songPickerSearch,
+      addablePlaylists,
+      openAddToPlaylist,
+      addSongToPlaylist,
+      createPlaylistAndAdd,
+      createPlaylistOpen,
+      createPlaylistName,
+      createPlaylistInput,
+      closeCreatePlaylist,
+      submitCreatePlaylist,
+      editPlaylistOpen,
+      editPlaylistName,
+      editCoverMode,
+      editCoverUrl,
+      editPlaylistInput,
+      editPreviewCover,
+      editCoverCandidates,
+      editCoverPickLabel,
+      pickEditCover,
+      closeEditPlaylist,
+      submitEditPlaylist,
+      // 裸 openCreatePlaylist 不导出——唯一入口必须过 handleOpenCreatePlaylist 的互斥收口
+      handleOpenCreatePlaylist,
+      removeSongFromPlaylist,
+      moveSongInPlaylist,
+      groupSongsByArtist,
+      syncPlaylist,
+      httpsCover,
+      coverSizeUrl
     }
   }
 }
 </script>
+
+<style scoped>
+/* 下拉刷新指示条：app-main flex 列首件——流内高把手势位移翻译成
+   内容下移（transform 方案要另开裁口父级，流内盒最省）。默认高 0
+   不可见；--drag 关过渡保 1:1 跟手，松手走 .18s 回弹/收拢 */
+.ptr-indicator {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 0;
+  overflow: hidden;
+  transition: height .18s var(--ease-ink, ease-out);
+}
+.ptr-indicator--drag { transition: none; }
+/* 拉手：36px 墨丝块——过阈回墨提示「可放」；方角守 print-grid 零圆角律 */
+.ptr-grip {
+  width: 36px;
+  height: 3px;
+  background: var(--ink-30);
+  transition: background-color .15s;
+}
+.ptr-grip--on { background: var(--ink); }
+.ptr-indicator .pixel-loading { flex-shrink: 0; }
+
+/* 点歌台「前缀指路行」：归入搜索区——全局 .asp-search 的底发丝线
+   让位给本行底缘，不然搜索行与指路行之间横一条线把「注释关系」
+   切断。pg-label--dim 供 12px/mono/淡墨，这里只管盒距与折行 */
+.asp-search { border-bottom: none; }
+.asp-hint {
+  padding: 6px 10px 8px;
+  border-bottom: var(--hairline-soft);
+  line-height: 1.5; /* pg-label 的 1 倍行高经不起 380px 窄窗折行 */
+}
+</style>

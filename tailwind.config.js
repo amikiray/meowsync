@@ -5,41 +5,42 @@ module.exports = {
     "./src/**/*.{vue,js,ts,jsx,tsx}",
   ],
   theme: {
+    /* 设计令牌单一事实源仍是 style.css :root——这里只建 var() 别名桥、
+       不复制数值，双源漂移为零。
+       分工约定（mobile-first）：布局/间距/响应式走工具类；发丝线/渐变/
+       像素化等装饰性视觉留在组件 scoped CSS。 */
     extend: {
       colors: {
-        'pink': {
-          50: '#fdf2f8',
-          100: '#fce7f3',
-          200: '#fbcfe8',
-          300: '#f9a8d4',
-          400: '#f472b6',
-          500: '#ec4899',
-          600: '#db2777',
-          700: '#be185d',
-          800: '#9d174d',
-          900: '#831843',
-        },
-        'purple': {
-          50: '#faf5ff',
-          100: '#f3e8ff',
-          200: '#e9d5ff',
-          300: '#d8b4fe',
-          400: '#c084fc',
-          500: '#a855f7',
-          600: '#9333ea',
-          700: '#7c3aed',
-          800: '#6b21a8',
-          900: '#581c87',
-        }
+        ink: 'var(--ink)',
+        'ink-86': 'var(--ink-86)',
+        'ink-64': 'var(--ink-64)',
+        'ink-30': 'var(--ink-30)',
+        'ink-10': 'var(--ink-10)',
+        'ink-06': 'var(--ink-06)',
+        paper: 'var(--paper)',
+        page: 'var(--page)',
+        'label-grey': 'var(--label-grey)',
+        'canvas-teal': 'var(--canvas-teal)',
+        'canvas-sage': 'var(--canvas-sage)',
+        'canvas-pink': 'var(--canvas-pink)',
+        'accent-magenta': 'var(--accent-magenta)',
+        'accent-magenta-ink': 'var(--accent-magenta-ink)',
+        'accent-green': 'var(--accent-green)',
+        'accent-green-ink': 'var(--accent-green-ink)',
+        'accent-danger': 'var(--accent-danger)',
+        'accent-danger-ink': 'var(--accent-danger-ink)',
       },
       fontFamily: {
-        'cute': ['Comic Sans MS', 'cursive'],
+        body: 'var(--font-body)',
+        mono: 'var(--font-mono)',
+        display: 'var(--font-display)',
+        pixel: 'var(--font-pixel)',
       },
-      animation: {
-        'bounce-slow': 'bounce 2s infinite',
-        'pulse-slow': 'pulse 3s infinite',
-        'spin-slow': 'spin 3s linear infinite',
-      }
+      /* 全站响应式断点名：wide = 双栏布局可用的最小宽度
+         （旧桌面优先写法 (max-width:900px) 的 mobile-first 反转） */
+      screens: {
+        wide: '901px',
+      },
     },
   },
   plugins: [],

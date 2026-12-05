@@ -56,7 +56,10 @@ function pipeLines(stream, prefix, paint) {
 }
 
 function stopChild(child, signal) {
-  if (!child || child.exitCode !== null || child.killed) return;
+  // 存活判定看 exitCode/signalCode（双 null = 仍在跑）。child.killed 只表示
+  // 「信号已发出」非「进程已退」——SIGINT 后 killed 恒 true，SIGKILL 兜底
+  // 会因此对赖着不退的子进程空操作
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   try {
     child.kill(signal);
   } catch { /* 进程已退出 */ }
@@ -71,10 +74,12 @@ function shutdown(code = 0) {
 
   for (const child of children) stopChild(child, 'SIGINT');
 
+  // 宽限必须 ≥ 服务端排空预算（shutdownAll 5s + server.close 收尾）——
+  // 1s 就 SIGKILL 会让下载排空 sweep 永远跑不到，全靠下次启动 recover 兜底
   setTimeout(() => {
     for (const child of children) stopChild(child, 'SIGKILL');
     process.exit(exitCode);
-  }, 1000).unref();
+  }, 7000).unref();
 
   if (children.size === 0) process.exit(exitCode);
 }
@@ -135,14 +140,14 @@ function main() {
   console.log('🚀 正在启动服务...\n');
 
   // 启动后端API服务器
-  startProcess(['netease-api-server.js'], 'API', 'cyan');
+  startProcess(['server.js'], 'API', 'cyan');
 
   // 启动前端开发服务器（直接调 vite 入口，不经 npm，便于信号直达）
   const viteBin = path.join(__dirname, 'node_modules', 'vite', 'bin', 'vite.js');
   startProcess([viteBin], 'Frontend', 'green');
 
-  const apiPort = process.env.API_PORT || process.env.PORT || '3002';
-  const vitePort = process.env.VITE_PORT || '3000';
+  const apiPort = process.env.API_PORT || process.env.PORT || '3101';
+  const vitePort = process.env.VITE_PORT || '3100';
   console.log('\n💡 提示:');
   console.log(`   - 前端地址: http://localhost:${vitePort}`);
   console.log(`   - API地址: http://localhost:${apiPort}`);

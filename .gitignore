@@ -1,4 +1,12 @@
 node_modules
 .env
+.env.bak*
 .claude/
+.impeccable/
 dist/
+data/
+*.sqlite
+*.sqlite-journal
+.agents/
+skills-lock.json
+logs/
