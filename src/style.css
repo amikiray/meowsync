@@ -3,6 +3,7 @@
 /* ═══════════════════════════════════════════════════════════════
    MeowSync — print-grid 设计语言（typesafe.ai print-sheet）
    每视图一张饱和纸色画布 · 1.2px 墨色发丝线 · 零圆角
+   （.pixel-loading 圆形加载环为例外圆件）
    裁切标记 / 等宽微标签 / 位图字体版本戳
    ─────────────────────────────────────────────────────────────
    --pixel-* 变量与 .jirai-slider 仅供 FullscreenPlayer 沉浸歌词页
@@ -382,7 +383,7 @@
 
 /* 规范张力件中刻意不映射的：nudge 红→青 morph 是「错误转提示」的
    语义转换（我们的错误面没有 hint 态可转）；dive-loader 三点接力
-   与既有 .pixel-loading 八步转圈同职能，不重复造轮 */
+   与既有 .pixel-loading 圆形 spinner 同职能，不重复造轮 */
 
 /* teal 拖拽指示线在白纸/淡画布上仅 ~1.8:1——走 accent-deep */
 :root[data-theme="glitch-restoration"] .queue-row--dragging { outline-color: var(--accent-magenta-ink); }
@@ -716,7 +717,7 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
 }
 .app-shell .app-body .pg-panel .pg-label--dim,
 .app-shell .app-body .pg-panel .dql-kebab:not(:hover) { color: var(--ink-64); }
-/* 反白 home-songrow 内升档白名单的回收：artist/行尾 + 键在墨底上回 label-grey
+/* 反白 home-songrow 内升档白名单的回收：artist/行尾添加键在墨底上回 label-grey
    （row-add-btn 同被白名单 ink-86 罩住，非 hover 态也需 (0,4,0) 显式登记） */
 .app-shell .app-body .home-songrow--playing .home-songrow-artist,
 .app-shell .app-body .home-songrow--playing .row-add-btn {
@@ -1779,16 +1780,20 @@ button.queue-head-name:hover { color: var(--accent-magenta-ink); text-decoration
   text-align: center;
 }
 
-/* 加载：点阵灯闪烁（dot-matrix 同构，等宽步进旋转） */
+/* 加载：圆形环 spinner（平滑连续旋转） */
 .pixel-loading {
   display: inline-block;
   width: 14px;
   height: 14px;
   border: 2px solid var(--ink-10);
   border-top-color: var(--ink);
-  animation: pgSpin .9s steps(8) infinite;
+  border-radius: 50%;
+  animation: pgSpin 0.8s linear infinite;
 }
-.pixel-loading--on-ink { border-color: var(--white-16); border-top-color: var(--paper); }
+/* on-ink 弧色钉 --white-80 不随极性翻——--paper 借不得：rc 页就地 pin
+   深底浅色（#fefefe）、watch 舞台翻暗 #181818，借它在 .watch-buffering
+   暗底上弧近隐形 */
+.pixel-loading--on-ink { border-color: var(--white-16); border-top-color: var(--white-80); }
 @keyframes pgSpin {
   to { transform: rotate(360deg); }
 }

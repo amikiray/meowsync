@@ -3,7 +3,7 @@
 // lyricFetching/songSwitching/loadingLyrics 透传；点击只发 emit（逻辑在
 // usePlayer 侧，见 use-player.spec.mjs 手动词务用例）。
 // 另钉 ⋯ 溢出菜单：触发键常驻页头行 .watch-head（舞台化后不再叠媒体
-// 角标；页头序=返回→⋯→音画分段，分段居右缘角位），操作项全量收进
+// 角标；页头序=返回→音画分段→⋯，⋯ 居右缘角位），操作项全量收进
 // teleport 菜单（沉浸/分享/收藏到歌单/下载/回源——音画组已上移顶栏
 // 常驻 .watch-av 分段，菜单只剩一次性操作项），落位/开合/焦点/条件闸
 // 断言见下方各 describe
@@ -108,8 +108,13 @@ const alignBtn = (w) => fetchGroup(w).findAll('button').find(b => b.text().inclu
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks() // 只清调用记录——vi.fn(impl) 的桩实现不受影响
+  // 对称复位：clearAllMocks 不动 impl——用例内 mockImplementation/
+  // mockResolvedValue 换过的桩逐件归位默认形，防跨例陈桩（视频探测/
+  // 档 URL/在线流/换源候选四处都被中途换过）
   downloadsApi.getSongDownloadStatus.mockImplementation(async () => null)
+  downloadsApi.songFileUrl.mockImplementation(() => 'http://api/dl')
   musicApi.youtubeStreamUrl.mockImplementation(() => 'https://x/yt')
+  musicApi.getUnlockCandidates.mockResolvedValue({ keyword: '', candidates: [], errors: [] })
   prefVideoOn.value = true // 模块级偏好显式归位——上游用例归还漏不致真空断言
 })
 
@@ -236,6 +241,31 @@ describe('WatchView：⋯ 菜单开合与焦点', () => {
     expect(menuEl()).toBeNull()
   })
 
+  it('菜单内 ↑↓ 循环移焦：末项 ↓ 绕回首项、首项 ↑ 绕回末项', async () => {
+    const w = mountWatch({ tab: 'queue' })
+    const menu = await openActionsMenu(w)
+    const items = menuItems().filter(el => !el.hasAttribute('disabled'))
+    expect(items.length).toBeGreaterThan(1)
+    // 开即焦首项（focus-trap cycleMenuItems 的移动基底）
+    expect(document.activeElement).toBe(items[0])
+    menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    expect(document.activeElement).toBe(items[1])
+    items[items.length - 1].focus()
+    menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    expect(document.activeElement).toBe(items[0])              // 末项 ↓ 绕回首项
+    menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
+    expect(document.activeElement).toBe(items[items.length - 1]) // 首项 ↑ 绕回末项
+  })
+
+  it('resize 即关菜单——落位按开时视口算死，resize 后坐标过期直接收', async () => {
+    const w = mountWatch({ tab: 'queue' })
+    await openActionsMenu(w)
+    expect(menuEl()).toBeTruthy()
+    window.dispatchEvent(new Event('resize'))
+    await nextTick()
+    expect(menuEl()).toBeNull()
+  })
+
   it('音画分段即点即切：顶栏常驻、不涉菜单开合；菜单内已无音画组', async () => {
     const prev = prefVideoOn.value
     try {
@@ -270,22 +300,25 @@ describe('WatchView：⋯ 触发键落位', () => {
     youtube: { videoId: 'abcdefghijk', hasVideo: true },
   }
 
-  it('常驻页头行 .watch-head——⋯ 居分段左、分段居右缘角位；全态可见、不叠媒体（舞台化后的固定触发位）', () => {
+  it('常驻页头行 .watch-head——分段居⋯左、⋯ 触发键居末位角位；全态可见、不叠媒体（舞台化后的固定触发位）', () => {
     // YT 曲出分段——次序钉要有 .watch-av 在场（默认曲无视频位不出组）
     const w = mountWatch({ tab: 'queue', currentSong: YT_SONG })
     const head = w.find('.watch-head')
     expect(head.exists()).toBe(true)
     const btn = head.find('.watch-menu-btn')
     expect(btn.exists()).toBe(true)
-    // 次序钉：分段是 head 末位元素（右缘角位）、⋯ 触发键紧贴其左
+    // 次序钉：⋯ 触发键是 head 末位元素（右缘角位）、分段紧贴其左
     const seg = head.find('.watch-av')
     expect(seg.exists()).toBe(true)
-    expect(seg.element.nextElementSibling).toBeNull()
-    expect(btn.element.nextElementSibling).toBe(seg.element)
+    expect(seg.element.nextElementSibling).toBe(btn.element)
+    expect(btn.element.nextElementSibling).toBeNull()
     // 媒体区不再叠触发键——旧 wrap 角标位（三形态共用一枚）退役
     expect(w.find('.watch-cover-wrap .watch-menu-btn').exists()).toBe(false)
-    // 返回键同处页头行（左右各一）
-    expect(head.find('.watch-back').exists()).toBe(true)
+    // 返回键钉头行左端首序——与 ⋯ 触发键对顶两端，分段贴 ⋯ 左
+    const back = head.find('.watch-back')
+    expect(back.exists()).toBe(true)
+    expect(head.element.firstElementChild).toBe(back.element)
+    expect(back.element.nextElementSibling).toBe(seg.element)
   })
 
   it('视频态仍驻页头、不随 controlsVisible 消隐（旧 --video/--on 键族退役）', async () => {
@@ -382,8 +415,14 @@ describe('WatchView：⋯菜单收藏到歌单项', () => {
     expect(icon.props('name')).toBe('playlist')
     const texts = menuItems().map(i => i.textContent)
     const at = texts.findIndex(t => t.includes('收藏到歌单'))
-    expect(texts.findIndex(t => t.includes('分享歌曲'))).toBeLessThan(at)
-    expect(at).toBeLessThan(texts.findIndex(t => t.includes('下载')))
+    const shareAt = texts.findIndex(t => t.includes('分享歌曲'))
+    const dlAt = texts.findIndex(t => t.includes('下载'))
+    // findIndex 缺席回 -1——序断前先钉存在性，否则「项没了」静默过序断言
+    expect(at).toBeGreaterThanOrEqual(0)
+    expect(shareAt).toBeGreaterThanOrEqual(0)
+    expect(dlAt).toBeGreaterThanOrEqual(0)
+    expect(shareAt).toBeLessThan(at)
+    expect(at).toBeLessThan(dlAt)
   })
 
   it('点击发 add-to-playlist（载荷=currentSong 整曲 + ⋯触发键归还锚）并关菜单', async () => {
@@ -450,25 +489,36 @@ describe('WatchView：yt 视频位在线流', () => {
   })
 
   it('已下载视频档优先于在线流', async () => {
+    // 独立 videoId：dlVideoCache 是模块域会话缓存——与同谱其它 yt 曲
+    // 撞 mediaVideoKey 会把本例写入的档 URL 带进后续用例的探测前置态
+    const SONG_A = {
+      id: 'yt_aaaaaaaaaaa', name: 'yt', ar: [{ name: 'a' }], al: {}, dt: 0,
+      youtube: { videoId: 'aaaaaaaaaaa', hasVideo: true },
+    }
     downloadsApi.getSongDownloadStatus.mockResolvedValue(
       { data: { videoReady: true, videoPlaylistId: 7 } })
-    downloadsApi.songFileUrl.mockImplementation(() => 'http://api/dl/7/yt_abcdefghijk')
-    const w = mountWatch({ currentSong: YT_SONG, tab: 'queue' })
-    await vi.waitFor(() => expect(w.vm.mediaVideoUrl).toBe('http://api/dl/7/yt_abcdefghijk'))
+    downloadsApi.songFileUrl.mockImplementation(() => 'http://api/dl/7/yt_aaaaaaaaaaa')
+    const w = mountWatch({ currentSong: SONG_A, tab: 'queue' })
+    await vi.waitFor(() => expect(w.vm.mediaVideoUrl).toBe('http://api/dl/7/yt_aaaaaaaaaaa'))
     expect(musicApi.youtubeStreamUrl).not.toHaveBeenCalled()
   })
 
   it('本地档视频错误 → 清档重探 → 回落在线流', async () => {
+    // 独立 videoId 同上——dlVideoCache 模块域共享，跨例同 key 即耦合
+    const SONG_B = {
+      id: 'yt_bbbbbbbbbbb', name: 'yt', ar: [{ name: 'a' }], al: {}, dt: 0,
+      youtube: { videoId: 'bbbbbbbbbbb', hasVideo: true },
+    }
     downloadsApi.getSongDownloadStatus.mockResolvedValue(
       { data: { videoReady: true, videoPlaylistId: 7 } })
-    downloadsApi.songFileUrl.mockImplementation(() => 'http://api/dl/7/yt_abcdefghijk')
-    const w = mountWatch({ currentSong: YT_SONG, tab: 'queue' })
-    await vi.waitFor(() => expect(w.vm.mediaVideoUrl).toBe('http://api/dl/7/yt_abcdefghijk'))
+    downloadsApi.songFileUrl.mockImplementation(() => 'http://api/dl/7/yt_bbbbbbbbbbb')
+    const w = mountWatch({ currentSong: SONG_B, tab: 'queue' })
+    await vi.waitFor(() => expect(w.vm.mediaVideoUrl).toBe('http://api/dl/7/yt_bbbbbbbbbbb'))
     // 本地档解码败 → onMediaVideoError 清档重探——探测再报无档 → yt 支落在线流
     downloadsApi.getSongDownloadStatus.mockResolvedValue(null)
     w.find('video').element.dispatchEvent(new Event('error'))
     await vi.waitFor(() => expect(w.vm.mediaVideoUrl).toBe('https://x/yt'))
-    expect(musicApi.youtubeStreamUrl).toHaveBeenCalledWith('abcdefghijk', 'video', '', 0)
+    expect(musicApi.youtubeStreamUrl).toHaveBeenCalledWith('bbbbbbbbbbb', 'video', '', 0)
   })
 
   it('hasPlayableVideo：yt 有 videoId 即计入可放（与 bv 乐观放行同口径）', async () => {
@@ -610,6 +660,11 @@ describe('WatchView：⋯菜单换源项', () => {
     menuTrigger(w).element.getBoundingClientRect = () =>
       ({ top: 690, bottom: 700, left: 780, right: 800, width: 20, height: 10, x: 780, y: 690 })
   }
+  // 对偶钉：触发键在视口上部 → 菜单向下展开
+  const pinTriggerNearTop = (w) => {
+    menuTrigger(w).element.getBoundingClientRect = () =>
+      ({ top: 10, bottom: 20, left: 780, right: 800, width: 20, height: 10, x: 780, y: 10 })
+  }
 
   it('网易数值 id → 「换源」项渲染 broadcast 图标，落位下载与回源之间', async () => {
     const w = mountWatch({ tab: 'queue', currentSong: { ...SONG, id: '12345' } })
@@ -621,19 +676,58 @@ describe('WatchView：⋯菜单换源项', () => {
     expect(icon.props('name')).toBe('broadcast')
     const texts = menuItems().map(i => i.textContent)
     const at = texts.findIndex(t => t.includes('换源'))
-    expect(texts.findIndex(t => t.includes('下载'))).toBeLessThan(at)
+    const dlAt = texts.findIndex(t => t.includes('下载'))
+    const srcAt = texts.findIndex(t => t.includes('网易云'))
+    // findIndex 缺席回 -1——序断前先钉存在性，否则「项没了」静默过序断言
+    expect(at).toBeGreaterThanOrEqual(0)
+    expect(dlAt).toBeGreaterThanOrEqual(0)
+    expect(srcAt).toBeGreaterThanOrEqual(0)
+    expect(dlAt).toBeLessThan(at)
     // 回源锚是网易云链接项（数值曲 sourceUrl 在场）
-    expect(texts.findIndex(t => t.includes('网易云'))).toBeGreaterThan(at)
+    expect(srcAt).toBeGreaterThan(at)
   })
 
   it('网易数值曲菜单高多算 1 行：数值 id 顶翻 6 项 242px', async () => {
-    const w = mountWatch({ tab: 'queue', currentSong: { ...SONG, id: '12345' } })
-    pinTriggerNearBottom(w)
-    await openActionsMenu(w)
-    // 数值曲：沉浸/收藏/分享/下载/换源/回源(网易云)=6 项 → h=6*39+8=242；
-    // 底 700+4+242 放不下 768 → 顶翻 top=690-242-4=444
-    expect(menuEl().style.top).toBe('444px')
-    expect(menuItems()).toHaveLength(6)
+    // innerHeight 显式钉 768——顶翻算式吃视口高，吃 jsdom 隐式默认值的
+    // 断言换内核即哑火（与下展用例同法：own data property，还原按原描述符）
+    const dH = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 768 })
+    try {
+      const w = mountWatch({ tab: 'queue', currentSong: { ...SONG, id: '12345' } })
+      pinTriggerNearBottom(w)
+      await openActionsMenu(w)
+      // 数值曲：沉浸/收藏/分享/下载/换源/回源(网易云)=6 项 → h=6*39+8=242；
+      // 底 700+4+242 放不下 768 → 顶翻 top=690-242-4=444
+      expect(menuEl().style.top).toBe('444px')
+      expect(menuItems()).toHaveLength(6)
+    } finally {
+      if (dH) Object.defineProperty(window, 'innerHeight', dH)
+      else delete window.innerHeight
+    }
+  })
+
+  it('触发键在视口上部 → 菜单向下展开（top=bottom+4），right 锚触发键右缘', async () => {
+    // innerHeight/innerWidth 显式钉——jsdom 默认 1024×768，吃隐式默认值
+    // 的断言换内核即哑火；own data property，defineProperty 直改、还原按
+    // 原描述符（缺席删影子防残留）
+    const dH = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+    const dW = Object.getOwnPropertyDescriptor(window, 'innerWidth')
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 768 })
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1024 })
+    try {
+      const w = mountWatch({ tab: 'queue', currentSong: { ...SONG, id: '12345' } })
+      pinTriggerNearTop(w)
+      await openActionsMenu(w)
+      // 6 项 h=242：bottom 20+4+242=266 ≤ 768 → 下展 top=20+4=24
+      expect(menuEl().style.top).toBe('24px')
+      // 右缘对齐触发键右缘：max(8, innerWidth-rect.right)=1024-800=224
+      expect(menuEl().style.right).toBe('224px')
+    } finally {
+      if (dH) Object.defineProperty(window, 'innerHeight', dH)
+      else delete window.innerHeight
+      if (dW) Object.defineProperty(window, 'innerWidth', dW)
+      else delete window.innerWidth
+    }
   })
 
   it('qq_/bv_/bv_分P/yt_ 外源轨道 id →「换源」项同露面（自有源败亡顶替语义）', async () => {
@@ -654,31 +748,39 @@ describe('WatchView：⋯菜单换源项', () => {
   })
 
   it('外源曲菜单高同样多算 1 行：bv_ 顶翻同高 242px；file_ 对照无此项', async () => {
-    // bv_ 曲含「换源」：沉浸/收藏/分享/下载/换源/回源(B站)=6 项 → h=242
-    // → 顶翻 top=690-242-4=444——高估算漏 +1 的话 bv_ 会落成 483/底项被裁
-    const w = mountWatch({
-      tab: 'queue',
-      currentSong: { id: 'bv_BV1xx411c7mD', name: 'bv', ar: [{ name: 'a' }], al: {}, dt: 0 },
-    })
-    pinTriggerNearBottom(w)
-    await openActionsMenu(w)
-    expect(sourceItem()).toBeTruthy()
-    expect(menuEl().style.top).toBe('444px')
-    expect(menuItems()).toHaveLength(6)
-    mounted.pop().unmount()
-    document.body.innerHTML = ''
+    // innerHeight 显式钉 768——同上例：顶翻算式吃视口高，不赌 jsdom 默认值
+    const dH = Object.getOwnPropertyDescriptor(window, 'innerHeight')
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 768 })
+    try {
+      // bv_ 曲含「换源」：沉浸/收藏/分享/下载/换源/回源(B站)=6 项 → h=242
+      // → 顶翻 top=690-242-4=444——高估算漏 +1 的话 bv_ 会落成 483/底项被裁
+      const w = mountWatch({
+        tab: 'queue',
+        currentSong: { id: 'bv_BV1xx411c7mD', name: 'bv', ar: [{ name: 'a' }], al: {}, dt: 0 },
+      })
+      pinTriggerNearBottom(w)
+      await openActionsMenu(w)
+      expect(sourceItem()).toBeTruthy()
+      expect(menuEl().style.top).toBe('444px')
+      expect(menuItems()).toHaveLength(6)
+      mounted.pop().unmount()
+      document.body.innerHTML = ''
 
-    // file_ 曲：分享/下载/换源/回源四闸全隐（上传资产无源链无可顶替）
-    // → 只剩沉浸/收藏 2 项 → h=2*39+8=86 → 顶翻 top=690-86-4=600
-    const w2 = mountWatch({
-      tab: 'queue',
-      currentSong: { id: 'file_abcd1234', name: 'f', ar: [], al: {}, dt: 0 },
-    })
-    pinTriggerNearBottom(w2)
-    await openActionsMenu(w2)
-    expect(sourceItem()).toBeUndefined()
-    expect(menuEl().style.top).toBe('600px')
-    expect(menuItems()).toHaveLength(2)
+      // file_ 曲：分享/下载/换源/回源四闸全隐（上传资产无源链无可顶替）
+      // → 只剩沉浸/收藏 2 项 → h=2*39+8=86 → 顶翻 top=690-86-4=600
+      const w2 = mountWatch({
+        tab: 'queue',
+        currentSong: { id: 'file_abcd1234', name: 'f', ar: [], al: {}, dt: 0 },
+      })
+      pinTriggerNearBottom(w2)
+      await openActionsMenu(w2)
+      expect(sourceItem()).toBeUndefined()
+      expect(menuEl().style.top).toBe('600px')
+      expect(menuItems()).toHaveLength(2)
+    } finally {
+      if (dH) Object.defineProperty(window, 'innerHeight', dH)
+      else delete window.innerHeight
+    }
   })
 
   it('file_/无 currentSong → 项恒隐（上传资产无可顶替的在线链）', async () => {

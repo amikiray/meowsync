@@ -175,6 +175,8 @@ describe('PlaylistPanel 源钉板：首行同轴（B 方案）', () => {
     // align-items:flex-start + 32px 键负顶距上收：label 顶缘严落 20px 首行轴
     const head = css.match(/\.panel-head\s*\{[\s\S]*?\}/)?.[0] || ''
     expect(head).toContain('align-items: flex-start')
+    // 右内距 12 与 label 左 12 对称：与行块可视缘同轴（22px 列缘对齐让位）
+    expect(head).toContain('padding-right: 12px')
     const label = css.match(/\.panel-label\s*\{[\s\S]*?\}/)?.[0] || ''
     expect(label).toContain('padding: 0 12px 12px')
     // 去 pg-label 微标签后升格为 14/600 侧栏节题；行高钉 20px 供同心算式取定值
@@ -196,9 +198,13 @@ describe('PlaylistPanel 源钉板：首行同轴（B 方案）', () => {
     expect(css).not.toContain('} playlists')
   })
 
-  it('窄轨未展开态 .panel-create-btn 复位 margin: 0 0 6px', () => {
+  it('窄轨未展开态头行居中：.panel-head 复位右内距 + .panel-create-btn 复位 margin', () => {
     const css = readSrc('src/components/PlaylistPanel.vue')
     const narrow = css.match(/@media \(min-width: 768px\) and \(max-width: 1023\.98px\)[\s\S]*?\n\}/)?.[0] || ''
+    // base 右内距 12px（对称档）残留会让 center 布局的钮心偏右 6px 失中——覆盖必须钉回 0
+    const head = narrow.match(/\.panel-head\s*\{[^}]*\}/)?.[0] || ''
+    expect(head).toContain('justify-content: center')
+    expect(head).toContain('padding-right: 0')
     expect(narrow).toContain('.app-sidebar:not(.app-sidebar--open) .panel-create-btn')
     expect(narrow).toContain('margin: 0 0 6px')
   })

@@ -3,8 +3,10 @@
     <!-- 常驻逃生口：剥掉 ?mode=controller 回普通模式。fixed 定位天然
          浮在 .rc-connecting 空态之上（断连态也能退出） -->
     <a class="rc-exit" :href="exitUrl" aria-label="退出遥控模式">退出遥控</a>
-    <div v-if="!connected || hostDisconnected" class="rc-connecting">
-      <div v-if="!gaveUp" class="rc-spinner pixel-loading pixel-loading--on-ink"></div>
+    <!-- role=status 自带 polite live 区——正在连接/已断开/无法连接三态
+         文本更迭报 SR（WatchView .watch-buffering 同例） -->
+    <div v-if="!connected || hostDisconnected" class="rc-connecting" role="status">
+      <div v-if="!gaveUp" class="rc-spinner pixel-loading pixel-loading--on-ink" aria-hidden="true"></div>
       <p>{{ gaveUp ? '无法连接主机' : (hostDisconnected ? '主机已断开，等待重连...' : '正在连接主机...') }}</p>
       <button v-if="gaveUp" class="rc-btn rc-retry" @click="retry">重新连接</button>
     </div>
@@ -425,10 +427,13 @@ onUnmounted(() => {
   font-size: 13px;
 }
 
-/* 复用 .pixel-loading--on-ink 点阵灯（等宽步进旋转）；这里只放大尺寸 */
+/* 复用 .pixel-loading--on-ink 圆形 spinner（平滑连续旋转）；尺寸放大到
+   40px 时线宽补 3px——按基类 14px/2px 等比约 5.7px 偏粗，取 3px 折中
+   （40px 下 2px 只剩 5% 偏细） */
 .rc-spinner {
   width: 40px;
   height: 40px;
+  border-width: 3px;
 }
 
 .rc-cover-wrap {

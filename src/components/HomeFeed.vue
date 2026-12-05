@@ -52,7 +52,7 @@
 
     <!-- 最近单曲：行外壳 div 挂整卡 @click 消除内边距点击死区；主激活区
          .home-songrow-main 是原生 <button> 不重复绑 @click——键盘 Enter/Space
-         触发的 click 事件冒泡到外壳，只发一次 play-song；行尾 + 键 @click.stop
+         触发的 click 事件冒泡到外壳，只发一次 play-song；行尾添加键 @click.stop
          隔离冒泡（反嵌套律：button 不套 button） -->
     <section v-if="visibleRecents.length" class="home-section">
       <div class="home-section-head">
@@ -116,7 +116,7 @@
             aria-label="添加到歌单"
             aria-haspopup="dialog"
             @click.stop="$emit('add-to-playlist', song, $event.currentTarget)"
-          ><PixelIcon name="plus" :size="14" /></button>
+          ><PixelIcon name="more" :size="14" /></button>
         </div>
       </div>
     </section>
@@ -897,7 +897,7 @@ export default {
 }
 
 /* 单曲行：div 外壳挂整卡 @click（内边距可点零死区）。常态无框无底——
-   一格一框是噪声；hover 浅墨底把歌名与行尾 + 键连成一个容器。
+   一格一框是噪声；hover 浅墨底把歌名与行尾添加键连成一个容器。
    点击面 6+38+6=50px ≥ 44 触屏下限，padding 不能再缩 */
 .home-songrow {
   display: flex;
@@ -921,7 +921,7 @@ export default {
   text-align: left;
   cursor: pointer;
 }
-/* 正在播放：整行反白（墨色底+纸色文），+ 键随行走反白对比档。
+/* 正在播放：整行反白（墨色底+纸色文），添加键随行走反白对比档。
    color 置纸色：全局焦点环 outline: 2px solid currentColor 在墨底上才可见
    （与 style.css 既有反白行同构） */
 .home-songrow--playing,

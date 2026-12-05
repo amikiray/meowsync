@@ -63,7 +63,7 @@
             @click="$emit('collect-playlist')"
             class="ink-btn ink-btn--ghost"
             title="收藏到歌单库（预览单刷新后即丢失）"
-          ><PixelIcon name="plus" :size="15" /> 收藏歌单</button>
+          ><PixelIcon name="more" :size="15" /> 收藏歌单</button>
           <!-- 点歌台：搜索网易云/粘 B 站、YouTube 链接向本单追加。single_song_ 壳是单曲
                容器，加第二首会改其语义——保持隐藏（与行级菜单同口径） -->
           <button
@@ -72,7 +72,7 @@
             class="ink-btn ink-btn--ghost"
             :disabled="loadingSongs || reorderMode"
             title="搜索歌曲加入本歌单（支持 B 站/YouTube 链接）"
-          ><PixelIcon name="plus" :size="15" /> 添加歌曲</button>
+          ><PixelIcon name="more" :size="15" /> 添加歌曲</button>
           <!-- 下载管理：复用顶栏 ⋯「下载」同视图；当前歌单有队列时深链预选直达 -->
           <button
             @click="$emit('open-downloads')"
@@ -301,7 +301,7 @@
             <PixelIcon name="next" :size="15" /> 下一首播放
           </button>
           <button type="button" class="pg-menu-item" role="menuitem" @click="addToQueueFromMenu">
-            <PixelIcon name="plus" :size="13" /> 加入队列末尾
+            <PixelIcon name="more" :size="13" /> 加入队列末尾
           </button>
           <button type="button" class="pg-menu-item" role="menuitem" @click="addToPlaylistFromMenu">
             <PixelIcon name="m-list" :size="13" /> 添加到歌单

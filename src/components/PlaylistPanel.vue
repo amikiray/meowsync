@@ -48,7 +48,7 @@
         aria-label="新建歌单"
         aria-haspopup="dialog"
         @click="$emit('open-create-playlist')"
-      ><PixelIcon name="plus" :size="15" /></button>
+      ><PixelIcon name="more" :size="15" /></button>
     </div>
 
     <div v-if="loading" class="panel-state">
@@ -58,7 +58,7 @@
 
     <div v-else-if="userPlaylists.length === 0" class="panel-state">
       <p class="panel-state-text">还没有添加歌单喵~</p>
-      <p class="panel-state-sub">点上方 + 新建一个，或用顶部搜索框找歌单吧！</p>
+      <p class="panel-state-sub">点上方「新建歌单」钮新建一个，或用顶部搜索框找歌单吧！</p>
     </div>
 
     <div v-else class="playlist-scroll flex-1 min-h-0 overflow-y-auto">
@@ -627,21 +627,21 @@ export default {
    新 ink-64 类才需登记 style.css 白名单，ink-86 本就达标不用） */
 .panel-count { color: var(--ink-86); font-weight: 500; margin-left: 6px; }
 
-/* 头行：label 左 + 新建键右。右缘 22px 的取舍：overlay 滚动条平台（macOS 默认）
-   对齐行内 ⋯ 列缘（行块内收 12 + .pl-actions right:10）；经典滚动条平台
-   （scrollbar-gutter 车道 10px 把整行左推）恰好对齐行块可视缘——两平台都落在
-   真实可视缘上，而非追逐随 gutter 漂移的同一坐标 */
+/* 头行：label 左 + 新建键右。右缘 12px 与 label 左 12 对称、落行块可视缘同轴——
+   overlay 平台（macOS 默认）标题/钮/行块缘全对齐；经典平台 gutter 车道 10px
+   只推滚动区内行块（头行在区外不动）：钮右缘与行块右缘错 ~10px、对 ⋯ 列缘
+   （内收12+right:10+车道10→W−32）错 ~20px——对称优先于凑 ⋯ 缘；hover:none 常显即恒态 */
 .panel-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  padding-right: 22px;
+  padding-right: 12px;
   flex-shrink: 0;
 }
 
 /* 侧栏节题：去 pg-label 双语微标签后升格为唯一标题——14px/600 与主区
    .home-section-sub 节题（15px/600）同族、低半档（侧栏让位主区），字族随主题 --font-body。
-   行高钉 20px：给下方 + 键同心算式一个确定行盒（CJK 标题 1 倍行高太挤） */
+   行高钉 20px：给下方添加键同心算式一个确定行盒（CJK 标题 1 倍行高太挤） */
 .panel-label {
   font-size: 14px;
   font-weight: 600;
@@ -687,10 +687,10 @@ export default {
   /* 窄轨行块 ~55px：操作簇在该态已 display:none（style.css ~:738），
      64px 保留位无物可让——回收为对称 6px 让封面居中 */
   .app-sidebar:not(.app-sidebar--open) .pl-row-main { padding: 9px 6px; }
-  /* 窄轨 label/行内件全藏后头行只剩 + 键——与居中封面列对位
+  /* 窄轨 label/行内件全藏后头行只剩添加键——与居中封面列对位
      （经典滚动条平台 scrollbar-gutter:auto 吐车道，封面心漂 ~5px，可接受） */
   .app-sidebar:not(.app-sidebar--open) .panel-head { justify-content: center; padding-right: 0; }
-  /* 未展开态 label 隐藏，负顶距失去同轴对象——复位回常态档避免 + 键上漂出轨 */
+  /* 未展开态 label 隐藏，负顶距失去同轴对象——复位回常态档避免添加键上漂出轨 */
   .app-sidebar:not(.app-sidebar--open) .panel-create-btn { margin: 0 0 6px; }
   /* 窄轨导航列：藏文字留图标（下载项 remoteMode 闸可能只剩 2 枚），
      与封面列同律居中；展开态（--open 280）文字回归 */

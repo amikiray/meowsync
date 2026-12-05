@@ -38,7 +38,7 @@
           :class="{ 'song-result-row--playing': String(currentSong?.id) === String(song.id) }"
         >
           <!-- -main 不再扮 role=button：children presentational 抹平歌名
-               语义（行尾 + 键也本属嵌套违规面）。整区 @click 保留——非交互
+               语义（行尾添加键也本属嵌套违规面）。整区 @click 保留——非交互
                div 上的 click 监听合法，鼠标整行可播不变；键盘「播放」激活
                点收进歌名真按钮 .song-result-name-btn（原生 Enter/Space→
                click 无需 keydown 绑），.stop 防冒泡双 emit -->
@@ -89,7 +89,7 @@
             aria-label="添加到歌单"
             aria-haspopup="dialog"
             @click.stop="$emit('add-to-playlist', song)"
-          ><PixelIcon name="plus" :size="14" /></button>
+          ><PixelIcon name="more" :size="14" /></button>
         </div>
         <!-- 虚拟滚动下沿 spacer -->
         <div :style="{ height: songBottomPad + 'px' }" aria-hidden="true"></div>
@@ -560,7 +560,7 @@ export default {
   font-size: 11px;
 }
 
-/* 歌曲行：留白节奏（无分隔线），点击区收进 -main（行是容器，行尾 + 键不落播放） */
+/* 歌曲行：留白节奏（无分隔线），点击区收进 -main（行是容器，行尾添加键不落播放） */
 .song-result-row {
   display: flex;
   align-items: center;
@@ -606,7 +606,7 @@ export default {
   color: var(--ink);
 }
 
-/* 序号 ↔ ▶ 互换（与 song-row 同构）；用行级 :focus-within——焦点移到 + 键时
+/* 序号 ↔ ▶ 互换（与 song-row 同构）；用行级 :focus-within——焦点移到添加键时
    ▶ 保持（SongList 同构选择器语义），焦点在 -main 内名键上时同样命中 */
 .song-result-row:hover .song-result-index-num,
 .song-result-row:focus-within .song-result-index-num,

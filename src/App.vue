@@ -286,7 +286,7 @@
       </div>
     </Teleport>
 
-    <!-- 新建空白歌单（侧栏头 + 键触发）：复用 atp 模态皮，仅头 + 命名行 -->
+    <!-- 新建空白歌单（侧栏头添加键触发）：复用 atp 模态皮，仅头 + 命名行 -->
     <Teleport to="body">
       <div
         v-if="createPlaylistOpen"
@@ -1057,7 +1057,7 @@ export default {
       closeCreatePlaylist,
     })
 
-    // 侧栏「+」开新建弹窗：跨域互斥收口——atp/点歌台/歌曲表单若因 Tab 逃逸还开着，
+    // 侧栏添加键开新建弹窗：跨域互斥收口——atp/点歌台/歌曲表单若因 Tab 逃逸还开着，
     // 先收掉再开（双层模态时 Esc 会关掉看不见的底层窗——顺序与视觉堆叠相反）
     const handleOpenCreatePlaylist = () => {
       addTargetSong.value = null

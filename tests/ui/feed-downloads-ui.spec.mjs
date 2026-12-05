@@ -1,5 +1,5 @@
 // 发现流/下载域/系统令牌 修复轮回归：
-//   HomeFeed 最近播放单曲卡（封面/歌手·来源副行/行尾 + 键/@error URL 指纹簿记）+
+//   HomeFeed 最近播放单曲卡（封面/歌手·来源副行/行尾添加键/@error URL 指纹簿记）+
 //     网格展示 hero 之后的全部剩余条（无展示帽——与主角区去重；emit 队列种子仍全量）+
 //     recentAlbums 伪专辑准入（al.id 真值或 QQ albummid 合成键 ∧ 名≠歌名）+
 //     「接着听」主角区（继续播放/打开播放页/暂停态续播三态单源 + 封面整面可点 +
@@ -445,7 +445,7 @@ describe('HomeFeed：接着听/货架/播放态/快捷操作', () => {
     expect(w.find('.grid-card-badge').exists()).toBe(false)
   })
 
-  it('快捷操作与反嵌套零违规：行尾 + 键发 add-to-playlist、卡面 ▶ 发 play-playlist', async () => {
+  it('快捷操作与反嵌套零违规：行尾添加键发 add-to-playlist、卡面 ▶ 发 play-playlist', async () => {
     const w = track(mount(HomeFeed, {
       props: {
         recents: RECENTS,
@@ -458,7 +458,7 @@ describe('HomeFeed：接着听/货架/播放态/快捷操作', () => {
     // 主激活区原生 button 点击冒泡到行壳——只发一次 play-song 不死区
     await w.find('.home-songrow-main').trigger('click')
     expect(w.emitted('play-song')).toHaveLength(1)
-    // 行尾 + 键 @click.stop：只发 add-to-playlist（带触发锚元素），不冒泡成 play-song
+    // 行尾添加键 @click.stop：只发 add-to-playlist（带触发锚元素），不冒泡成 play-song
     await w.find('.row-add-btn').trigger('click')
     expect(w.emitted('add-to-playlist')).toHaveLength(1)
     expect(w.emitted('add-to-playlist')[0][0].id).toBe(RECENTS[1].id) // 网格首行 = hero 之后一条

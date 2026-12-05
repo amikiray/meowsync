@@ -654,7 +654,7 @@ export function useSearchNav({
   }
 
   // 顶栏数字 id 搜索：只预览不自动入库——入库与否由用户决定
-  // （hero「收藏歌单」/搜索结果卡 + 键/点歌台直加自动收藏），
+  // （hero「收藏歌单」/搜索结果卡添加键/点歌台直加自动收藏），
   // 避免「搜过一次 = 永久长进侧栏」的噪音积累。已入库则直接打开。
   const previewPlaylistById = async (id, rawQuery) => {
     const myReq = gates.preview.claim()

@@ -125,6 +125,8 @@ describe('WatchView：视频缓冲衬底与读数章', () => {
     expect(video.exists()).toBe(true)
     expect(video.classes()).toContain('watch-cover--video--wait') // 首帧未达=缓冲期
     expect(w.find('.watch-buffering').exists()).toBe(true)
+    // role=status 是读屏播报锚——缓冲读数是状态语义不是装饰文案
+    expect(w.find('.watch-buffering').attributes('role')).toBe('status')
     expect(w.find('.watch-buffering').text()).toContain('视频缓冲中')
   })
 
@@ -271,20 +273,22 @@ describe('CSS 源钉板：命中带/字号地板/分段锚', () => {
   it('功能字地板线：三改件无 <11px 字号', () => {
     for (const name of ['LyricPicker.vue', 'BottomPlayer.vue', 'WatchView.vue']) {
       const css = readSrc(name)
-      expect(css.match(/font-size:\s*(?:[0-9]|10)px/), `${name} 仍有 <11px 功能字`).toBeNull()
+      // 小数档也要抓（'10.5px'/'9.8px' 曾从 (?:[0-9]|10)px 的整数码下漏过）
+      expect(css.match(/font-size:\s*(?:[0-9](?:\.\d+)?|10(?:\.\d+)?)px/i),
+        `${name} 仍有 <11px 功能字`).toBeNull()
     }
   })
 
   it('WatchView 分段/衬底/徽标锚在位，菜单 radio 组退役', () => {
     const css = readSrc('WatchView.vue')
     expect(css).toContain('.watch-av-btn--on')
-    // 分段缩进次控件 32px 档：容器对齐 .watch-back 行高，键 28/字 11
+    // 分段缩进次控件 28px 档：容器较 .watch-back 32 行高再收，键 24/字 11
     // （触控命中低于 36 主键档是明示的紧凑取舍；不钉玻璃底/描边值）
     const segBlock = css.match(/\.watch-av\s*\{[\s\S]*?\}/)?.[0] || ''
-    expect(segBlock).toContain('height: 32px')
+    expect(segBlock).toContain('height: 28px')
     const btnBlock = css.match(/\.watch-av-btn\s*\{[\s\S]*?\}/)?.[0] || ''
-    expect(btnBlock).toContain('height: 28px')
-    expect(btnBlock).toContain('padding: 0 10px')
+    expect(btnBlock).toContain('height: 24px')
+    expect(btnBlock).toContain('padding: 0 8px')
     expect(btnBlock).toContain('font-size: 11px')
     expect(css).toContain('.watch-cover--under')
     expect(css).toContain('.watch-cover--video--wait')
