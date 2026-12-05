@@ -6,6 +6,9 @@ const { fetchPlayer, fetchPlayerWith, pickStreamList } = require('../lib/youtube
 const { fetchStream } = require('./download-io');
 const { normalizeOutboundUrl, isProxyAllowedHost: isAllowedHost } = require('../lib/net-guard');
 
+// 嵌入式看台的解码与缓冲上限；下载走 adaptiveOnly，画质不封顶
+const PLAYBACK_MAX_HEIGHT = 720;
+
 // 「SABR 闸控」探测缓存：`${videoId}:${kind}` → {gated, ts}。自适应流被闸
 // 时签名批寿命 ~6h，探测结果缓存 30min 同量级——连播/重试不重复白打上游。
 // 键带 kind：同曲音/视频 resolve 并发且探测目标不同（音轨≠视轨），共键
@@ -81,7 +84,7 @@ function pickProgressiveMp4(sd) {
  */
 async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', signal, skipCache = false } = {}) {
   let sd = (await fetchPlayer(videoId, signal)).streamingData;
-  let adaptive = pickStreamList(sd, kind, prefer);
+  let adaptive = pickStreamList(sd, kind, prefer, kind === 'video' ? { maxHeight: PLAYBACK_MAX_HEIGHT } : undefined);
   // progressive 合流档是闸控视频的保底命——无条件拼链尾；audio kind
   // 同样放：合流 mp4 含 AAC 轨，<audio> 按容器嗅探照播
   let progressive = pickProgressiveMp4(sd);
@@ -162,7 +165,7 @@ async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', sig
       const vp = await fetchPlayerWith(videoId, signal, 'VISIONOS');
       if (vp?.streamingData) {
         sd = vp.streamingData;
-        adaptive = pickStreamList(sd, kind, prefer);
+        adaptive = pickStreamList(sd, kind, prefer, kind === 'video' ? { maxHeight: PLAYBACK_MAX_HEIGHT } : undefined);
         const prog = pickProgressiveMp4(sd);
         // progressive 跨批结转：VISIONOS 不一定回 formats——保住原批
         // 合流兜底档，别因换客户端丢掉最后的活路（fd progressiveCarry 同款）

@@ -503,6 +503,28 @@ function pickStreamList(data, kind, prefer = '', opts = {}) {
       || bvFps(b) - bvFps(a)
       || (b?.bandwidth || 0) - (a?.bandwidth || 0));
 }
+
+// 播放链高度封顶（不改 pickStreamList 的排序，下载 anyCodec 路不经过这里）。
+// maxHeight 不是正数时原样返回（同一引用）。只留 (height||0)>0 且
+// height<=maxHeight 的档，调用方顺序不动；一档都没有时只留最低的正高度
+// 档；没有任何正高度则原列表返回。
+function playbackHeightTier(streams, maxHeight) {
+  if (typeof maxHeight !== 'number' || !(maxHeight > 0)) return streams;
+  if (!Array.isArray(streams)) return streams;
+  const within = streams.filter(s => {
+    const h = s?.height || 0;
+    return h > 0 && h <= maxHeight;
+  });
+  if (within.length) return within;
+  let lowest = Infinity;
+  for (const s of streams) {
+    const h = s?.height || 0;
+    if (h > 0 && h < lowest) lowest = h;
+  }
+  if (lowest === Infinity) return streams;
+  return streams.filter(s => (s?.height || 0) === lowest);
+}
+
 const pickStreams = (data) => ({
   audio: pickStreamList(data, 'audio')[0] || null,
   video: pickStreamList(data, 'video')[0] || null,
@@ -621,7 +643,7 @@ module.exports = {
   // 带 Cookie 的完整头不导出——外部误用于其他 fnval/非 api 域请求会错配
   // 或泄 cookie；公共面只有 BILI_PUBLIC_HEADERS 与 hasBiliCookie 布尔面
   hasBiliCookie, BILI_PUBLIC_HEADERS, BILI_TIMEOUT_MS, QN_HEIGHT,
-  biliFetch, pickStreamList, pickStreams, pickPageParam, pickCidFromView,
+  biliFetch, pickStreamList, playbackHeightTier, pickStreams, pickPageParam, pickCidFromView,
   flatUrls,
   viewQuery, parseBvid, resolveBiliLink, isBiliLinkHost, resolveBiliAudio, resolveBiliMedia,
   // 曲库面：SSR 数据岛搜索/建议/相关 + 音乐分区白名单 + 条目归一

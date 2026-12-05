@@ -30,6 +30,18 @@ const UPSTREAM_TIMEOUT_MS = 15000;
 // 的能力凭证（TTL+per-IP 限流已兜底），且它承载 WatchView 的 B 站/YouTube
 // 视频流，1080p 长录播合法超 512MiB，同闸会误伤正常播放
 const MAX_AUDIO_PROXY_BYTES = 512 * 1024 * 1024;
+// 单次播放响应的 Range 窗口。开放区间会让上游把剩余文件一次回完，见
+// fetchCandidate 里改写处的注释。
+const PLAYBACK_RANGE_WINDOW = 8 * 1024 * 1024;
+
+function playbackUpstreamRange(clientRange) {
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(clientRange.trim());
+  if (!m || !m[1]) return clientRange;
+  const start = BigInt(m[1]);
+  const window = BigInt(PLAYBACK_RANGE_WINDOW);
+  if (m[2] && BigInt(m[2]) - start + 1n <= window) return clientRange;
+  return `bytes=${start}-${start + window - 1n}`;
+}
 
 // 转发字节计数闸：media-cache teeStream 同款 reader 包装——pull 逐块累计
 // 已转发量，超限先 cancel 上游流（销掉 socket，源端停止产字节）再把本流
@@ -142,7 +154,10 @@ async function fetchCandidate(c, firstUrl, cacheKey, cacheMeta, byteCap) {
     // 不该收到 Partial Content（Howler/audio 元素都能消化，但守规矩更稳）
     let injectedRange = false;
     if (clientRange) {
-      proxyHeaders['Range'] = clientRange;
+      // 开放或超窗 Range 让上游把剩余文件一次回完。localhost 上字节快过实时，
+      // 浏览器把整段资产缓冲进内存，media-cache 的 tee 再写一大片脏页，机器卡死。
+      // 窗口把这一次响应收住，媒体元素接着请求下一段。
+      proxyHeaders['Range'] = playbackUpstreamRange(clientRange);
     } else if (hostname === 'googlevideo.com' || hostname.endsWith('.googlevideo.com')) {
       proxyHeaders['Range'] = 'bytes=0-';
       injectedRange = true;
@@ -371,4 +386,5 @@ module.exports = app;
 // 测试缝：字节闸需在小 maxBytes 下直驱 ReadableStream 断言截断语义——
 // 512MiB 常量没法在测试里真打满（music.js 同款附加导出形态）
 module.exports.MAX_AUDIO_PROXY_BYTES = MAX_AUDIO_PROXY_BYTES;
+module.exports.PLAYBACK_RANGE_WINDOW = PLAYBACK_RANGE_WINDOW;
 module.exports.capStreamBytes = capStreamBytes;

@@ -17,7 +17,7 @@ const { BVID_RE } = require('../../shared/predicates.js');
 const { manualStreamOverride } = require('../services/unlock/manual-stream');
 // 上游交互原语（cookie 头/biliFetch/选流/分P/bvid 解析）在 lib/bilibili.js——
 // file-downloader 的 bv_* 分发共用同一实现，不维护两份客户端
-const { biliFetch, pickStreamList, pickStreams, pickPageParam, pickCidFromView, flatUrls, viewQuery, resolveBiliLink, hasBiliCookie, QN_HEIGHT,
+const { biliFetch, pickStreamList, playbackHeightTier, pickStreams, pickPageParam, pickCidFromView, flatUrls, viewQuery, resolveBiliLink, hasBiliCookie, QN_HEIGHT,
   biliSearchVideos, biliSuggest, biliRelated, musicZoneOf } = require('../lib/bilibili');
 
 const app = new Hono();
@@ -510,9 +510,16 @@ async function resolveStreamSet({ bvid, cidParam, pageWanted, kind, prefer }) {
     }
     // 顶档镜像全被白名单拒（mcdn 非标端口等）时按档降级——preferred 取
     // 「首个有可过白名单 URL 的档」而非无条件首档，否则冷稿件整档 404。
-    // 到这里的 video 档必然全 avc1（无 avc1 上面已判死），无需再滤编码
+    // 到这里的 video 档必然全 avc1（无 avc1 上面已判死），无需再滤编码。
+    // avcBestH 仍用上面未封顶的 streams——封顶放在选 tier 之前会让 720<1080
+    // 的每支 1080p 稿件多打一跳 durl，升不了画质。
     const usableTier = (s) => flatUrls(s).map(x => x.url).filter(passesWhitelist);
-    const tier = streams.find(s => usableTier(s).length);
+    // 看片舞台解码/整段缓冲封顶；下载不走本路由的 tier
+    const PLAYBACK_MAX_HEIGHT = 720;
+    let tier = (kind === 'video' ? playbackHeightTier(streams, PLAYBACK_MAX_HEIGHT) : streams)
+      .find(s => usableTier(s).length);
+    // 封顶档没有可过白名单的 URL 时回退未封顶列表，避免可播视频变成 404
+    if (kind === 'video' && !tier) tier = streams.find(s => usableTier(s).length);
     usable = tier ? [...new Set(usableTier(tier))] : [];
     cacheTier = tier || null;
   }

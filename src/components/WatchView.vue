@@ -151,6 +151,7 @@
               class="watch-cover watch-cover--under"
               aria-hidden="true"
             />
+            <!-- metadata：不预先要整文件；起播后仍按正常 ahead buffer 填充 -->
             <video
               ref="mediaVideoRef"
               :key="mediaVideoKey"
@@ -161,7 +162,7 @@
               :poster="stageCoverSrc ? httpsCover(stageCoverSrc) : undefined"
               muted
               playsinline
-              preload="auto"
+              preload="metadata"
               disablepictureinpicture
               disableremoteplayback
               @error="onMediaVideoError"
@@ -1494,6 +1495,8 @@ export default {
     // 顺带 reconcile paused 态——watch(isPlaying) 只在翻转时触发，组件重挂载
     // （返回→重进 watch）与单曲循环重播时视频会停在末帧/暂停态，这里兜底拉起
     const VIDEO_DRIFT_SEC = 0.3 // 唇形可感约 0.1s 起——在可感偏移与校正跳切频率间取中
+    const VIDEO_SEEK_GAP_MS = 2000
+    let lastVideoSeekAt = 0
     let mediaPlayTrying = false
     // play() 在极端旧内核可同步抛错、部分内核不返 promise——统一走带闩封装：
     // 闩挡同元素并发 play（竞速 abort 报错噪音），finally 保证闩必解。
@@ -1531,9 +1534,15 @@ export default {
         tryMediaPlay(v)
       } else if (!props.isPlaying && !v.paused) v.pause()
       const target = Math.min(props.currentTime, dur)
-      // v.seeking 中不叠 seek——缓冲卡顿期的校正打进未缓冲段只会再卡
-      if (!v.seeking && !atTail && Math.abs(v.currentTime - target) > VIDEO_DRIFT_SEC) {
-        v.currentTime = target
+      // 卡顿期赋值 currentTime 会中止拉取并重启解码器，每次完成立刻又落后，逐帧重 seek 打满 CPU。
+      // 已在 seeking 时不叠；画面已能续播后的校正最多 2s 一次。
+      if (!v.seeking && !atTail && v.readyState >= 3
+          && Math.abs(v.currentTime - target) > VIDEO_DRIFT_SEC) {
+        const now = performance.now()
+        if (now - lastVideoSeekAt >= VIDEO_SEEK_GAP_MS) {
+          lastVideoSeekAt = now
+          v.currentTime = target
+        }
       }
     }
     watch(() => props.currentTime, syncMediaVideo)

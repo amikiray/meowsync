@@ -1,6 +1,6 @@
 // routes/proxy.js 冒烟：url 缺失 400 / 协议与端口策略 403 / 白名单外域 403 /
 // 上游成功透传形状（安全头+CSP sandbox）/ 上游 ≥400 透出 / 302 重定向逐跳重验 /
-// 畸形 Range 400 / HEAD 探测透传（googlevideo 翻译 GET）/ vault token 失效 404。
+// 畸形 Range 400 / 开放 Range 收成播放窗口 / HEAD 探测透传（googlevideo 翻译 GET）/ vault token 失效 404。
 // net-guard 半桩：真 normalizeOutboundUrl/isProxyAllowedHost（策略面就是要测的），
 // resolvesToPublicIp 桩成 true（离网可跑——DNS/SSRF 真判定在 net-guard 自身覆盖）。
 // 上游 fetch 全桩，不打真网络。
@@ -93,6 +93,37 @@ test('proxy：畸形/多段 Range 400（multipart 不兼容面）', async () => 
     });
     assert.equal(r.status, 400, range);
     await r.arrayBuffer();
+  }
+});
+
+// 客户端 bytes=0- 会被收成 8MiB 窗口再转上游；206 与 Content-Range 原样透出
+// （不是无 Range 时注入 bytes=0- 那条 206→200 路）。bytes=100-199 由下方
+// vault 用例钉住原样转发，这里不重复。
+test('proxy：开放 Range 收到播放窗口，206 与 Content-Range 原样透出', async () => {
+  const end = app.PLAYBACK_RANGE_WINDOW - 1;
+  const contentRange = `bytes 0-${end}/900000000`;
+  upstreamHandler = async () => new Response('x', {
+    status: 206,
+    headers: {
+      'content-type': 'video/mp4',
+      'content-range': contentRange,
+      'accept-ranges': 'bytes',
+      'content-length': '1',
+    },
+  });
+  try {
+    const res = await get(`/audio-proxy?url=${encodeURIComponent('https://r1---sn-abc.googlevideo.com/v.mp4')}`, {
+      headers: { range: 'bytes=0-' },
+    });
+    assert.equal(app.PLAYBACK_RANGE_WINDOW, 8 * 1024 * 1024);
+    assert.equal(fetchCalls.at(-1).headers['Range'], `bytes=0-${end}`);
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('content-range'), contentRange);
+    assert.equal(await res.text(), 'x');
+  } finally {
+    upstreamHandler = async () => new Response('audio-bytes', {
+      status: 200, headers: { 'content-type': 'audio/mp4' },
+    });
   }
 });
 

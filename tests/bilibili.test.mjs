@@ -154,6 +154,33 @@ test('pickStreamList video 默认档不受 anyCodec 影响——播放链 avc1 �
   assert.equal(out2[0].id, 120);
 });
 
+test('playbackHeightTier：480+720+1080 只留 ≤720，且不重排（高到低输入时 720 仍在 480 前）', () => {
+  const { playbackHeightTier } = require('../src/server/lib/bilibili.js');
+  const h1080 = { id: 80, height: 1080 };
+  const h720 = { id: 64, height: 720 };
+  const h480 = { id: 32, height: 480 };
+  const out = playbackHeightTier([h1080, h720, h480], 720);
+  assert.deepEqual(out.map(s => s.height), [720, 480]);
+  assert.equal(out[0], h720);
+  assert.equal(out[1], h480);
+});
+
+test('playbackHeightTier：只有 1080+2160 时留最低正高度档（1080）', () => {
+  const { playbackHeightTier } = require('../src/server/lib/bilibili.js');
+  const h2160 = { id: 120, height: 2160 };
+  const h1080 = { id: 80, height: 1080 };
+  const out = playbackHeightTier([h2160, h1080], 720);
+  assert.equal(out.length, 1);
+  assert.equal(out[0], h1080);
+});
+
+test('playbackHeightTier：maxHeight 缺省或 0 时返回同一列表', () => {
+  const { playbackHeightTier } = require('../src/server/lib/bilibili.js');
+  const list = [{ id: 80, height: 1080 }, { id: 64, height: 720 }];
+  assert.equal(playbackHeightTier(list), list);
+  assert.equal(playbackHeightTier(list, 0), list);
+});
+
 test('pickStreamList 健壮性：null 条目与 codecs 缺失档不炸穿排序', async () => {
   const { pickStreamList } = require('../src/server/lib/bilibili.js');
   const avc = { id: 80, codecs: 'avc1.640028', mimeType: 'video/mp4', width: 1920, height: 1080, bandwidth: 2e6, baseUrl: 'https://a/80' };

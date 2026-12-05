@@ -892,7 +892,8 @@ function pickStreamList(data, kind, prefer = '', opts = {}) {
   // 这里只交纯净 video-only 轨；播放链（未传参）保持合流兜底旧语义。
   // 编码面放开：>1080p（1440p/2160p/HDR）只发 vp9/av01 的 video/webm——
   // vp09/av01 进 mp4 是合法封装（ffmpeg -c copy），像素更高的非 avc1 档
-  // 反超；同像素仍优先 avc1 保浏览器直放，决胜序：像素→编码→fps→码率
+  // 反超；同像素仍优先 avc1 保浏览器直放，决胜序：像素→编码→fps→码率。
+  // maxHeight 只约束下面的播放链；下载要满画质，本支无视该参数
   if (opts.adaptiveOnly) {
     const avcRank = (f) => (f.mimeType || '').includes('avc1') ? 1 : 0;
     return adaptive.filter(f => usable(f) && (f.mimeType || '').startsWith('video/'))
@@ -905,10 +906,24 @@ function pickStreamList(data, kind, prefer = '', opts = {}) {
   // （hasVideo 语义 = 浏览器解得动的流存在）
   const mp4Progressive = progressive.filter(f =>
     usable(f) && (f.mimeType || '').startsWith('video/mp4'));
+  let chosen = avc.length ? avc : mp4Progressive;
+  // 播放链画质帽（正数 maxHeight）：嵌入式看台解码与缓冲吃不住无界高档。
+  // 排序前先收到 height∈(0, max]；一档都没有就只留最低的正高度层（仍可播，
+  // 不交空表）；全员都没有高度时原样保留
+  const maxH = opts.maxHeight;
+  if (typeof maxH === 'number' && maxH > 0) {
+    const positive = chosen.filter(f => (f.height || 0) > 0);
+    const within = positive.filter(f => f.height <= maxH);
+    if (within.length) {
+      chosen = within;
+    } else if (positive.length) {
+      const floor = positive.reduce((m, f) => (f.height < m ? f.height : m), Infinity);
+      chosen = positive.filter(f => f.height === floor);
+    }
+  }
   // 同像素决胜帧率再比码率——1080p60 与 1080p30 同面积，裸像素序撞上谁
   // 在前取谁（Innertube 序不定）；fps/bitrate 都是上游直给字段，缺省 0
-  return (avc.length ? avc : mp4Progressive)
-    .slice().sort((a, b) => ((b.height || 0) * (b.width || 0)) - ((a.height || 0) * (a.width || 0))
+  return chosen.slice().sort((a, b) => ((b.height || 0) * (b.width || 0)) - ((a.height || 0) * (a.width || 0))
       || (b.fps || 0) - (a.fps || 0)
       || (b.bitrate || 0) - (a.bitrate || 0));
 }

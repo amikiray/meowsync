@@ -290,8 +290,9 @@ test('探测目标 = 下发首链（排序头名），gateCache 键带 kind 互�
       ad: [
         audioF('alo', { len: '90000000', br: 70000 }),   // 巨但码率低——非首链
         audioF('ahi', { len: '5000000', br: 130000 }),   // audio 排序头名
-        videoF('vlo', { len: '99999999', h: 360 }),      // 巨但像素低
-        videoF('vhi', { len: '8000000', h: 1080 }),      // video 排序头名
+        videoF('vlo', { len: '99999999', h: 360 }),      // 帽内低像素巨档——不得因 contentLength 当探测目标
+        videoF('vmid', { len: '8000000', h: 720 }),      // 播放帽 720 内最高档 = 下发首链
+        videoF('vhi', { len: '12000000', h: 1080 }),     // 超播放帽，播放链不下发
       ],
     })
   });
@@ -302,7 +303,7 @@ test('探测目标 = 下发首链（排序头名），gateCache 键带 kind 互�
   // kind 分键：同 videoId 换 kind 不复用判定——音视频探测目标本就不同，
   // 共键会让一边的假判串到另一边
   await resolve('vid00000009', { kind: 'video' });
-  assert.equal(fetchStreamCalls[2][0], GV('v-vhi'));
+  assert.equal(fetchStreamCalls[2][0], GV('v-vmid'));    // 下发首链 = 帽内 720，不是 1080 也不是巨档 360
   assert.equal(fetchStreamCalls[3][1].headers.Range, 'bytes=7200000-'); // 8MB×0.9
   // 两键各自缓存——再来一轮零新探测
   await resolve('vid00000009', { kind: 'audio' });
@@ -412,4 +413,60 @@ test('pickStreamList video 播放链不收 webm——非 avc1 档不外泄给浏
   const out = realYt.pickStreamList(data, 'video');
   assert.equal(out.length, 1);
   assert.equal(out[0].url, GV('avc1080'));
+});
+
+test('pickStreamList video 无 maxHeight：播放链 1080p60 仍先于 1080p30', () => {
+  const v30 = { url: GV('v30'), mimeType: 'video/mp4; codecs="avc1.640028"', height: 1080, width: 1920, fps: 30, bitrate: 4500000 };
+  const v60 = { url: GV('v60'), mimeType: 'video/mp4; codecs="avc1.640032"', height: 1080, width: 1920, fps: 60, bitrate: 5500000 };
+  const out = realYt.pickStreamList(sd({ ad: [v30, v60] }), 'video');
+  assert.equal(out[0].url, GV('v60'));
+  assert.equal(out[1].url, GV('v30'));
+});
+
+test('pickStreamList video maxHeight：播放链只留帽内最高档，1080 不进首链', () => {
+  const p1080 = { url: GV('cap1080'), mimeType: 'video/mp4; codecs="avc1.640032"', height: 1080, width: 1920, fps: 60, bitrate: 8000000 };
+  // 720p30 码率高于 720p60——帽内仍走原排序：像素 → fps → 码率，fps 先于码率
+  const p720s30 = { url: GV('cap72030'), mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 720, width: 1280, fps: 30, bitrate: 9000000 };
+  const p720s60 = { url: GV('cap72060'), mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 720, width: 1280, fps: 60, bitrate: 4000000 };
+  const p360 = { url: GV('cap360'), mimeType: 'video/mp4; codecs="avc1.42e01e"', height: 360, width: 640, fps: 30, bitrate: 700000 };
+  const data = sd({ ad: [p1080, p720s30, p720s60, p360] });
+  const out = realYt.pickStreamList(data, 'video', '', { maxHeight: 720 });
+  assert.equal(out[0].url, GV('cap72060'));
+  assert.equal(out[1].url, GV('cap72030'));
+  assert.equal(out[2].url, GV('cap360'));
+  assert.equal(out.length, 3);
+});
+
+test('pickStreamList video adaptiveOnly 无视 maxHeight：下载仍取最高像素', () => {
+  const p1080 = { url: GV('dl1080'), mimeType: 'video/mp4; codecs="avc1.640032"', height: 1080, width: 1920, fps: 60, bitrate: 8000000 };
+  const p720 = { url: GV('dl720'), mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 720, width: 1280, fps: 60, bitrate: 4000000 };
+  const p360 = { url: GV('dl360'), mimeType: 'video/mp4; codecs="avc1.42e01e"', height: 360, width: 640, fps: 30, bitrate: 700000 };
+  const data = sd({ ad: [p360, p720, p1080] });
+  const out = realYt.pickStreamList(data, 'video', '', { adaptiveOnly: true, maxHeight: 720 });
+  assert.equal(out[0].url, GV('dl1080'));
+  assert.equal(out.length, 3);
+});
+
+test('pickStreamList video maxHeight：帽上无档时留最低正高度层，不交空表', () => {
+  const p1440 = { url: GV('tier1440'), mimeType: 'video/mp4; codecs="avc1.640033"', height: 1440, width: 2560, fps: 30, bitrate: 12000000 };
+  const p1080s30 = { url: GV('tier1080-30'), mimeType: 'video/mp4; codecs="avc1.640028"', height: 1080, width: 1920, fps: 30, bitrate: 4500000 };
+  const p1080s60 = { url: GV('tier1080-60'), mimeType: 'video/mp4; codecs="avc1.640032"', height: 1080, width: 1920, fps: 60, bitrate: 5500000 };
+  const data = sd({ ad: [p1440, p1080s30, p1080s60] });
+  const out = realYt.pickStreamList(data, 'video', '', { maxHeight: 720 });
+  assert.ok(out.length > 0);
+  assert.ok(out.every(f => f.height === 1080));
+  assert.equal(out[0].url, GV('tier1080-60'));
+  assert.equal(out[1].url, GV('tier1080-30'));
+});
+
+test('pickStreamList video maxHeight：无高度条目仅在全员都无高度时保留', () => {
+  const bare = { url: GV('noh'), mimeType: 'video/mp4; codecs="avc1.42e01e"', bitrate: 1000 };
+  const p720 = { url: GV('h720'), mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 720, width: 1280, fps: 30, bitrate: 2000000 };
+  const p1080 = { url: GV('h1080'), mimeType: 'video/mp4; codecs="avc1.640028"', height: 1080, width: 1920, fps: 30, bitrate: 5000000 };
+  const within = realYt.pickStreamList(sd({ ad: [bare, p720, p1080] }), 'video', '', { maxHeight: 720 });
+  assert.deepEqual(within.map(f => f.url), [GV('h720')]);
+  const above = realYt.pickStreamList(sd({ ad: [bare, p1080] }), 'video', '', { maxHeight: 720 });
+  assert.deepEqual(above.map(f => f.url), [GV('h1080')]);
+  const onlyBare = realYt.pickStreamList(sd({ ad: [bare] }), 'video', '', { maxHeight: 720 });
+  assert.deepEqual(onlyBare.map(f => f.url), [GV('noh')]);
 });

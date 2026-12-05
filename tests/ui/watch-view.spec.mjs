@@ -474,6 +474,7 @@ describe('WatchView：yt 视频位在线流', () => {
     expect(w.vm.mediaVideoUrl).toBe('https://x/yt')
     expect(w.find('video').exists()).toBe(true)
     expect(w.find('video').attributes('src')).toBe('https://x/yt')
+    expect(w.find('video').attributes('preload')).toBe('metadata')
   })
 
   it('探测未落地时 yt 支返回空串（不提前撞 CDN）', async () => {
