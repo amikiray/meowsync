@@ -1268,6 +1268,84 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
 /* atp-new 直接贴 pg-menu-head 时（无列表的裸弹窗）：头部底边已分头，
    再留顶线会叠成 2.4px 缝——与 asp-search 同型的去顶线变体 */
 .atp-new--flush { border-top: none; }
+
+/* 编辑歌单：封面预览 / 三选一 / 曲目缩略图。对话框宽仍是 .atp-dialog */
+.edit-cover-preview-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 12px 8px 4px;
+}
+.edit-cover-preview {
+  width: 96px;
+  height: 96px;
+  object-fit: cover;
+  border: var(--hairline);
+  background: var(--paper);
+}
+.edit-cover-preview--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-64);
+}
+.edit-cover-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+}
+.edit-cover-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.edit-cover-mode input { accent-color: var(--ink); }
+.edit-cover-url {
+  display: block;
+  width: calc(100% - 24px);
+  margin: 0 12px 8px;
+  box-sizing: border-box;
+  height: var(--ctrl-h-sm);
+  padding: 0 8px;
+  border: var(--hairline);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.edit-cover-url:focus-visible { outline: 1.2px solid var(--ink); outline-offset: -1.2px; }
+.edit-cover-url::placeholder { color: var(--ink-64); }
+.edit-cover-picks { padding: 0 12px 12px; }
+.edit-cover-picks-label {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--ink-64);
+}
+.edit-cover-pick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.edit-cover-pick {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  box-sizing: border-box;
+  border: var(--hairline);
+  background: var(--paper);
+  cursor: pointer;
+  overflow: hidden;
+}
+.edit-cover-pick img {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  display: block;
+}
+
 .asp-row {
   display: flex;
   align-items: center;

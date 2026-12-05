@@ -166,8 +166,8 @@
           <div class="grid-card-cover">
             <!-- alt 留空：封面与紧邻卡名同源——命名会让 SR 把名单报两遍 -->
             <img
-              v-if="coverOk(`pl:${pl.id}`, coverSizeUrl(pl.coverImgUrl, 320))"
-              :src="httpsCover(coverSizeUrl(pl.coverImgUrl, 320))"
+              v-if="coverOk(`pl:${pl.id}`, coverSizeUrl(playlistDisplayCover(pl), 320))"
+              :src="httpsCover(coverSizeUrl(playlistDisplayCover(pl), 320))"
               alt=""
               loading="lazy"
               decoding="async"
@@ -292,6 +292,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } 
 import { httpsCover } from '../lib/url'
 import { readScrollMem, writeScrollMem, restoreScrollTop } from '../lib/scroll-mem'
 import { songArtists, songCoverUrl, coverSizeUrl, songThumbUrl, songSourceTag, isSingleSongShellId, proxiedCoverUrl } from '../lib/song'
+import { playlistDisplayCover } from '../lib/playlist-edit.js'
 import { useStageCover } from '../composables/useStageCover.js'
 import PrintMarks from './PrintMarks.vue'
 import PixelIcon from './PixelIcon.vue'
@@ -363,7 +364,8 @@ export default {
         if (!live) return []
         return [{
           ...pl, ...live,
-          coverImgUrl: live.coverImgUrl || live.picUrl || pl.coverImgUrl || '',
+          // 活副本在场时封面只取展示值，不回退历史快照
+          coverImgUrl: playlistDisplayCover(live),
           trackCount: live.trackCount ?? live.tracks?.length ?? pl.trackCount
         }]
       })
@@ -597,7 +599,7 @@ export default {
       window.removeEventListener('resize', updateAllShelfNav)
     })
     return {
-      httpsCover, songArtists, coverSizeUrl, songThumbUrl, feedEl, coverErrs,
+      httpsCover, songArtists, coverSizeUrl, songThumbUrl, playlistDisplayCover, feedEl, coverErrs,
       wideViewport, plShelfEl, alShelfEl, shelfNav, updateShelfNav, scrollShelf,
       recentsOpen, heroCoverSrc
     }

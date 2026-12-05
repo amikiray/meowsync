@@ -128,8 +128,8 @@
             <div class="grid-card-cover">
               <!-- alt 置空：封面与紧邻卡名同源——名键 .grid-card-name-btn 已把名报给 SR -->
               <img
-                v-if="coverSizeUrl(playlist.coverImgUrl, 320)"
-                :src="httpsCover(coverSizeUrl(playlist.coverImgUrl, 320))"
+                v-if="coverSizeUrl(playlistDisplayCover(playlist), 320)"
+                :src="httpsCover(coverSizeUrl(playlistDisplayCover(playlist), 320))"
                 alt=""
                 loading="lazy"
                 decoding="async"
@@ -201,6 +201,7 @@ import { shareOrCopy, playlistShareUrl } from '../lib/share'
 import { toast } from '../lib/feedback'
 import { httpsCover } from '../lib/url'
 import { songCoverUrl, songThumbUrl, coverSizeUrl, songSourceTag } from '../lib/song'
+import { playlistDisplayCover } from '../lib/playlist-edit.js'
 import { SEARCH_SOURCES } from '../lib/prefs.js'
 import { formatTime } from '../lib/format'
 import PixelIcon from './PixelIcon.vue'
@@ -429,6 +430,7 @@ export default {
       songCoverUrl,
       songThumbUrl,
       coverSizeUrl,
+      playlistDisplayCover,
       adding,
       inLibrary,
       handleAdd,

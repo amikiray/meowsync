@@ -83,8 +83,8 @@
           <div class="pl-cover-wrap">
             <!-- alt 置空：封面与紧邻歌单名同源——名键 .pl-name-btn 已把名报给 SR -->
             <img
-              v-if="coverSizeUrl(playlist.coverImgUrl, 96)"
-              :src="httpsCover(coverSizeUrl(playlist.coverImgUrl, 96))"
+              v-if="coverSizeUrl(playlistDisplayCover(playlist), 96)"
+              :src="httpsCover(coverSizeUrl(playlistDisplayCover(playlist), 96))"
               alt=""
               class="pl-cover"
               loading="lazy"
@@ -159,6 +159,13 @@
               role="menuitem"
             ><PixelIcon name="play" :size="13" /> 播放歌单</button>
             <button
+              v-if="isEditableLocalPlaylistId(playlist.id)"
+              type="button"
+              class="pg-menu-item"
+              role="menuitem"
+              @click.stop="onEditPlaylist(playlist)"
+            >编辑歌单</button>
+            <button
               v-if="!isShareShell(playlist)"
               type="button"
               @click.stop="downloadPlaylist(playlist)"
@@ -229,6 +236,7 @@ import { apiErrorMessage } from '../api/http'
 import { shareOrCopy, playlistShareUrl, mixShareIds, isEmptyMixShareUrl } from '../lib/share'
 import { httpsCover as sharedHttpsCover } from '../lib/url'
 import { isLocalPlaylistId, isSingleSongShellId, coverSizeUrl } from '../lib/song'
+import { isEditableLocalPlaylistId, playlistDisplayCover } from '../lib/playlist-edit.js'
 import { isNeteasePlaylist } from '../shared/predicates.js'
 import { toast, pixelConfirm } from '../lib/feedback'
 import { cycleMenuItems } from '../lib/focus-trap'
@@ -263,7 +271,7 @@ export default {
       default: 'off'
     }
   },
-  emits: ['select-playlist', 'play-playlist', 'remove-playlist', 'playlist-downloads-deleted', 'open-create-playlist', 'view-download-progress', 'nav-view'],
+  emits: ['select-playlist', 'play-playlist', 'remove-playlist', 'playlist-downloads-deleted', 'open-create-playlist', 'edit-playlist', 'view-download-progress', 'nav-view'],
   setup(props, { emit }) {
     const openMenuId = ref(null)
     const menuPositions = ref({})
@@ -325,9 +333,11 @@ export default {
         // 按全量 7 项翻转会把菜单顶到按钮上方悬空。
         // find miss（点击瞬间列表刷新）兜底按 1 项算——比按 7 项悬空更安全
         const currentPlaylist = props.userPlaylists.find(p => p.id === playlistId)
+        // 分享壳 2；数字网易单 7；可编辑本地单多「编辑歌单」也是 7；其余不可编辑单 6
         const itemCount = !currentPlaylist ? 1
           : isShareShell(currentPlaylist) ? 2
-          : isNeteasePlaylist(currentPlaylist) ? 7 : 6
+          : isNeteasePlaylist(currentPlaylist) ? 7
+          : isEditableLocalPlaylistId(currentPlaylist.id) ? 7 : 6
         const menuHeight = itemCount * 39 + 4 // 实测项高 ≈39（含发丝分隔）
         const vw = window.innerWidth
         const vh = window.innerHeight
@@ -345,6 +355,13 @@ export default {
 
     const getMenuPosition = (playlistId) => {
       return menuPositions.value[playlistId] || { top: '0px', left: '0px' }
+    }
+
+    // 归还锚必须是 ⋯ 按钮：菜单项会随菜单卸载
+    const onEditPlaylist = (playlist) => {
+      const trigger = menuTriggerEl
+      closeMenu()
+      emit('edit-playlist', playlist.id, trigger)
     }
 
     const closeMenu = (playlistId = null, restoreFocus = false) => {
@@ -581,10 +598,13 @@ export default {
        deletePlaylistDownloads,
        isShareShell,
        isNeteasePlaylist,
+       isEditableLocalPlaylistId,
+       onEditPlaylist,
        getMenuPosition,
        cycleMenuItems,
        httpsCover,
        coverSizeUrl,
+       playlistDisplayCover,
      }
   }
 }

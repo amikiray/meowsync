@@ -12,6 +12,10 @@ import { SAVED_QUEUE_PREFIX, providerPlaylistShellId } from '../shared/predicate
 import { applyTrackOrder, groupTracksByArtist, moveTrackByIds } from '../lib/track-order.js'
 import { httpsCover } from '../lib/url.js'
 import { buildQQSong, upsertProviderShell } from '../lib/external-songs.js'
+import {
+  isEditableLocalPlaylistId, normalizePlaylistName, playlistNameTaken,
+  acceptCoverUrl, playlistHasMirrorableTrack, playlistDisplayCover,
+} from '../lib/playlist-edit.js'
 
 const PLAYLISTS_STORAGE_KEY = LS_KEYS.PLAYLISTS
 const REMOVED_DEFAULT_PLAYLISTS_KEY = LS_KEYS.REMOVED_DEFAULT_PLAYLISTS
@@ -224,7 +228,10 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         // picUrl 是歌单封面的历史别名（部分上游卡形态带它；useHomeFeed 兜底
         // 读它）——与 coverImgUrl 同函数过一遍
         coverImgUrl: healCoverUrl(p.coverImgUrl),
-        picUrl: healCoverUrl(p.picUrl),
+        // 源对象没有 picUrl 键时不要写进结果。字面量 picUrl: undefined 仍
+        // 算 hasOwn，随后「清空已经是空的封面」会被 picDirty 当成一次编辑。
+        // 已有的键照旧走 healCoverUrl（协议相对 // 升格 https）。
+        ...(Object.hasOwn(p, 'picUrl') ? { picUrl: healCoverUrl(p.picUrl) } : {}),
         tracks: Array.isArray(p.tracks) ? p.tracks.map(healExternalAr) : p.tracks,
         addedTracks: Array.isArray(p.addedTracks) ? p.addedTracks.map(healExternalAr) : undefined,
         removedTrackIds: Array.isArray(p.removedTrackIds) ? p.removedTrackIds : undefined,
@@ -713,9 +720,13 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       // applyTrackOrder 同 restored 分支口径：还在登记位的 id（远端删过又
       // 回来的曲）回原槽而非坠尾；未登记恒等落尾（本地单无覆盖层=恒等）
       songs.value = applyTrackOrder([...songs.value, entry], pl.trackOrder)
-      // 远端单的 selectedPlaylist 是 merge 快照（非库对象代理），hero 计数手动同步
+      // 远端单的 selectedPlaylist 是 merge 快照（非库对象代理），hero 计数手动同步。
+      // 本地单在 applyRemoteLibrary 之后也可能是库对象的浅拷贝：只换库对象 tracks
+      // 时拷贝还指着旧数组，hero 封面停在旧的第一首。远端详情不在库对象 tracks 上。
       if (selectedPlaylist.value !== pl) {
-        selectedPlaylist.value = { ...selectedPlaylist.value, trackCount: pl.trackCount }
+        selectedPlaylist.value = isLocalPlaylistId(pl.id)
+          ? { ...selectedPlaylist.value, trackCount: pl.trackCount, tracks: pl.tracks }
+          : { ...selectedPlaylist.value, trackCount: pl.trackCount }
       }
     }
     savePlaylistsToStorage()
@@ -751,7 +762,10 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     libPl.trackCount = Math.max(0, (libPl.trackCount ?? songs.value.length) - 1)
     songs.value = songs.value.filter(t => String(t.id) !== sid)
     if (selectedPlaylist.value !== libPl) {
-      selectedPlaylist.value = { ...selectedPlaylist.value, trackCount: libPl.trackCount }
+      // 同追加：本地单浅拷贝带上刚滤好的 tracks；远端单只补计数
+      selectedPlaylist.value = isLocalPlaylistId(libPl.id)
+        ? { ...selectedPlaylist.value, trackCount: libPl.trackCount, tracks: libPl.tracks }
+        : { ...selectedPlaylist.value, trackCount: libPl.trackCount }
     }
     savePlaylistsToStorage()
     toast(`已从《${libPl.name}》移除「${song.name}」`, 'success')
@@ -771,6 +785,12 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     songs.value = ordered
     if (isLocalPlaylistId(libPl.id)) {
       libPl.tracks = [...ordered]
+      // 选中单是另一份同 id 对象（applyRemoteLibrary 的浅拷贝）时，hero 读的是
+      // 这份 tracks。只赋刚写好的数组，不写 coverImgUrl，不另发镜像。
+      if (selectedPlaylist.value !== libPl
+          && String(selectedPlaylist.value?.id) === String(libPl.id)) {
+        selectedPlaylist.value = { ...selectedPlaylist.value, tracks: libPl.tracks }
+      }
     } else {
       // 空安全：脏行（null/无 id）不写覆盖层——落未登记类下次合并沉尾
       libPl.trackOrder = ordered
@@ -885,6 +905,47 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     createPlaylistInput.value?.focus()
   })
 
+  // 编辑自建本地单：弹窗态与新建同域，不塞进 useAddToPlaylist
+  const editPlaylistOpen = ref(false)
+  const editPlaylistId = ref(null)
+  const editPlaylistName = ref('')
+  const editCoverMode = ref('keep')
+  const editCoverUrl = ref('')
+  const editPlaylistInput = ref(null)
+  let editPrevFocus = null
+
+  const openEditPlaylist = (id, returnFocus) => {
+    if (editPlaylistOpen.value) return // 重入不清空已输入
+    if (!isEditableLocalPlaylistId(id)) return
+    const pl = userPlaylists.value.find(p => String(p.id) === String(id))
+    if (!pl) return
+    // 归还锚在同步段记下。缺省才读 activeElement——互斥收口会先归还兄弟窗
+    editPrevFocus = returnFocus ?? (typeof document !== 'undefined' ? document.activeElement : null)
+    closeCreatePlaylist()
+    const norm = normalizePlaylistName(pl.name)
+    editPlaylistId.value = pl.id
+    editPlaylistName.value = norm.ok ? norm.name : ''
+    editCoverMode.value = 'keep'
+    editCoverUrl.value = ''
+    editPlaylistOpen.value = true
+  }
+  const closeEditPlaylist = () => { editPlaylistOpen.value = false }
+
+  watch(editPlaylistOpen, async (v, _prev, onCleanup) => {
+    if (!v) return
+    const prevFocus = editPrevFocus
+    editPrevFocus = null
+    onCleanup(() => {
+      if (!(prevFocus instanceof HTMLElement)) return
+      requestAnimationFrame(() => {
+        if (prevFocus.checkVisibility?.({ visibilityProperty: true }) === false) return
+        prevFocus.focus({ preventScroll: true })
+      })
+    })
+    await nextTick()
+    editPlaylistInput.value?.focus()
+  })
+
   // 建空白本地单。返回库内响应式代理——调用方再写字段/追加曲才走依赖追踪；
   // 空名返回 null（toast/关窗由调用方决定）。名长截 40（与远端单显示
   // 口径同档，侧栏/hero 不留超长名）；重名自动编号「名(2)/(3)…」——
@@ -919,6 +980,118 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     userPlaylists.value.unshift(pl)
     savePlaylistsToStorage()
     return userPlaylists.value.find(p => p.id === pl.id) || pl
+  }
+
+  // 同一 id 的 mirrorLocalPlaylist 串行：后一次等上一次 promise 落定
+  //（成功或失败都算）再发，避免先发后到把服务端封面/名字盖回旧值。
+  // 没有在途时当次就发，关窗不 await。不同 id 互不排队。
+  const mirrorTailById = new Map()
+  const enqueueLocalMirror = (id, send, onErr) => {
+    const key = String(id)
+    const invoke = () => {
+      try {
+        return Promise.resolve(send()).catch(onErr)
+      } catch (err) {
+        onErr(err)
+      }
+    }
+    const prev = mirrorTailById.get(key)
+    const queued = prev ? prev.then(invoke, invoke) : invoke()
+    const tail = Promise.resolve(queued).then(() => {
+      if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
+    }, () => {
+      if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
+    })
+    mirrorTailById.set(key, tail)
+  }
+
+  // 改名 / 手动封面。keep 不动 coverImgUrl 与 coverCustom。
+  // url：写入校验后的地址，并记 coverCustom。
+  // clear（跟随第一首）：删掉 coverCustom，coverImgUrl 置 ''；已有 picUrl 才同步成 ''。
+  // 跟随第一首的展示值不写进库。镜像不挡返回：失败不回滚内存和刚写好的 localStorage。
+  const updateLocalPlaylist = (id, input) => {
+    const pl = userPlaylists.value.find(p => String(p.id) === String(id))
+    if (!pl || !isEditableLocalPlaylistId(id)) {
+      return { ok: false, reason: 'not-editable' }
+    }
+    const norm = normalizePlaylistName(input?.name)
+    if (!norm.ok) {
+      toast('请填写歌单名称', 'error')
+      return { ok: false, reason: 'empty-name' }
+    }
+    if (playlistNameTaken(norm.name, userPlaylists.value, pl.id)) {
+      toast('已有同名歌单', 'error')
+      return { ok: false, reason: 'duplicate' }
+    }
+    const coverMode = input?.coverMode === 'clear' || input?.coverMode === 'url'
+      ? input.coverMode
+      : 'keep'
+    let nextCover = ''
+    if (coverMode === 'url') {
+      const acc = acceptCoverUrl(input?.coverUrl)
+      if (!acc.ok) {
+        toast('封面地址无效', 'error')
+        return { ok: false, reason: 'bad-cover' }
+      }
+      nextCover = acc.url
+    }
+    const storedCover = coverMode === 'url' ? nextCover : ''
+    const picDirty = coverMode !== 'keep'
+      && Object.hasOwn(pl, 'picUrl') && pl.picUrl !== storedCover
+    let coverSame = true
+    if (coverMode === 'url') {
+      coverSame = pl.coverCustom === true && (pl.coverImgUrl || '') === nextCover && !picDirty
+    } else if (coverMode === 'clear') {
+      coverSame = !Object.hasOwn(pl, 'coverCustom') && (pl.coverImgUrl || '') === '' && !picDirty
+    }
+    if (norm.name === pl.name && coverSame) {
+      return { ok: true, changed: false, playlist: pl }
+    }
+    const writeCover = (target) => {
+      if (coverMode === 'url') {
+        target.coverImgUrl = nextCover
+        target.coverCustom = true
+        if (Object.hasOwn(target, 'picUrl')) target.picUrl = nextCover
+      } else if (coverMode === 'clear') {
+        target.coverImgUrl = ''
+        delete target.coverCustom
+        if (Object.hasOwn(target, 'picUrl')) target.picUrl = ''
+      }
+    }
+    pl.name = norm.name
+    writeCover(pl)
+    const sel = selectedPlaylist.value
+    if (sel && sel !== pl && String(sel.id) === String(pl.id)) {
+      sel.name = pl.name
+      writeCover(sel)
+    }
+    savePlaylistsToStorage()
+    if (playlistHasMirrorableTrack(pl.tracks)) {
+      const onMirrorErr = (err) => {
+        const status = err?.response?.status ?? err?.status
+        if (status === 409) toast('歌单清理中，下载页的名称和封面稍后再更新', 'info')
+        else toast('歌单已保存在本机，服务器上的名称和封面未同步', 'error')
+      }
+      // 发给镜像的是保存后的展示值（手动封面或当时第一首），库里的 coverImgUrl 不动
+      enqueueLocalMirror(pl.id, () => downloadsApi.mirrorLocalPlaylist({
+        ...pl,
+        coverImgUrl: playlistDisplayCover(pl),
+      }), onMirrorErr)
+    }
+    return { ok: true, changed: true, playlist: pl }
+  }
+
+  // 弹窗提交：失败留在窗里；成功关窗。changed 才报成功，镜像失败的 toast 随后另到、不撤这条。
+  const submitEditPlaylist = () => {
+    const res = updateLocalPlaylist(editPlaylistId.value, {
+      name: editPlaylistName.value,
+      coverMode: editCoverMode.value,
+      coverUrl: editCoverUrl.value,
+    })
+    if (!res.ok) return res
+    closeEditPlaylist()
+    if (res.changed) toast(`已更新歌单《${res.playlist.name}》`, 'success')
+    return res
   }
 
     // URL歌单加载（playlistIds 由 readShareParams 在挂载处一趟解析后传入）
@@ -1124,6 +1297,8 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     // 新建空白歌单（侧栏 + 弹窗）
     createPlaylistOpen, createPlaylistName, createPlaylistInput,
     openCreatePlaylist, closeCreatePlaylist, createLocalPlaylist,
+    editPlaylistOpen, editPlaylistId, editPlaylistName, editCoverMode, editCoverUrl, editPlaylistInput,
+    openEditPlaylist, closeEditPlaylist, updateLocalPlaylist, submitEditPlaylist,
     // URL 默认歌单加载
     loadDefaultPlaylists,
     // 选择与同步
@@ -1131,6 +1306,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     appendSongToLibraryPlaylist,
     removeSongFromPlaylist,
     applyTrackEdit,
+    applySongsOrder,
     moveSongInPlaylist,
     groupSongsByArtist,
     syncPlaylist,

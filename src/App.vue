@@ -54,6 +54,7 @@
           @play-playlist="playPlaylistFromSidebar"
           @remove-playlist="handleRemovePlaylist"
           @open-create-playlist="handleOpenCreatePlaylist"
+          @edit-playlist="handleOpenEditPlaylist"
           @playlist-downloads-deleted="handlePlaylistDownloadsDeleted"
           @view-download-progress="openDownloadsForPlaylist"
           @nav-view="onSidebarNav"
@@ -332,6 +333,106 @@
       </div>
     </Teleport>
 
+    <!-- 编辑自建本地单：结构复用新建弹窗，开关分开（新建空名、编辑要预填） -->
+    <Teleport to="body">
+      <div
+        v-if="editPlaylistOpen"
+        class="atp-overlay"
+        @mousedown="onOverlayDown"
+        @mouseup="onOverlayUp"
+        @click="onEditOverlayClick"
+      >
+        <div
+          class="atp-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑歌单"
+          @click.stop
+          @keydown="onDialogTrapKeydown"
+        >
+          <div class="pg-menu-head flex items-center justify-between gap-2">
+            <span class="truncate min-w-0">编辑歌单</span>
+            <button
+              type="button"
+              class="pg-icobtn pg-icobtn--bare pg-icobtn--sm shrink-0"
+              aria-label="关闭"
+              title="关闭"
+              @click="closeEditPlaylist()"
+            ><PixelIcon name="close" :size="13" /></button>
+          </div>
+          <div class="atp-list">
+            <div class="edit-cover-preview-wrap">
+              <img
+                v-if="coverSizeUrl(editPreviewCover, 96)"
+                class="edit-cover-preview"
+                :src="httpsCover(coverSizeUrl(editPreviewCover, 96))"
+                alt=""
+              />
+              <div v-else class="edit-cover-preview edit-cover-preview--empty"><PixelIcon name="note" :size="16" /></div>
+            </div>
+            <div class="edit-cover-modes" role="radiogroup" aria-label="封面">
+              <label class="edit-cover-mode">
+                <input type="radio" name="edit-cover-mode" value="keep" v-model="editCoverMode" />
+                <span>保留当前封面</span>
+              </label>
+              <label class="edit-cover-mode">
+                <input type="radio" name="edit-cover-mode" value="clear" v-model="editCoverMode" />
+                <span>跟随第一首</span>
+              </label>
+              <label class="edit-cover-mode">
+                <input type="radio" name="edit-cover-mode" value="url" v-model="editCoverMode" />
+                <span>使用图片地址</span>
+              </label>
+            </div>
+            <input
+              v-if="editCoverMode === 'url'"
+              v-model="editCoverUrl"
+              class="edit-cover-url"
+              aria-label="封面图片地址"
+              placeholder="https://"
+              maxlength="500"
+              @input="editCoverMode = 'url'"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitEditPlaylist()"
+            />
+            <div v-if="editCoverCandidates.length" class="edit-cover-picks">
+              <p class="edit-cover-picks-label">从曲目封面选择</p>
+              <div class="edit-cover-pick-row">
+                <button
+                  v-for="c in editCoverCandidates"
+                  :key="c.url"
+                  type="button"
+                  class="edit-cover-pick"
+                  :aria-label="editCoverPickLabel(c)"
+                  @click="pickEditCover(c.url)"
+                >
+                  <img
+                    v-if="coverSizeUrl(c.url, 36)"
+                    :src="httpsCover(coverSizeUrl(c.url, 36))"
+                    alt=""
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="atp-new">
+            <input
+              ref="editPlaylistInput"
+              v-model="editPlaylistName"
+              placeholder="歌单名…"
+              maxlength="40"
+              aria-label="歌单名称"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitEditPlaylist()"
+            />
+            <button
+              class="ink-btn ink-btn--sm"
+              :disabled="!editPlaylistName.trim()"
+              @click="submitEditPlaylist"
+            >保存</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- 点歌台：搜索网易云 / 粘歌曲链接或 ID / B 站、YouTube 链接，向当前歌单一连追加。
          复用 atp 模态皮，加宽成 asp-dialog 容纳结果行 -->
     <Teleport to="body">
@@ -493,6 +594,7 @@ import HomeFeed from './components/HomeFeed.vue'
 import { uploadFile, deleteUploadedSong } from './api/uploads'
 import { downloadsApi } from './api/downloads'
 import { isFileTrackId, isLocalPlaylistId, isEphemeralPlaylistId, coverSizeUrl } from './lib/song'
+import { acceptCoverUrl, trackCoverCandidates, playlistDisplayCover } from './lib/playlist-edit.js'
 import FeedbackHost from './components/FeedbackHost.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
 import PixelIcon from './components/PixelIcon.vue'
@@ -606,7 +708,35 @@ export default {
       loadDefaultPlaylists,
       createPlaylistOpen, createPlaylistName, createPlaylistInput,
       openCreatePlaylist, closeCreatePlaylist, createLocalPlaylist,
+      editPlaylistOpen, editPlaylistId, editPlaylistName, editCoverMode, editCoverUrl, editPlaylistInput,
+      openEditPlaylist, closeEditPlaylist, submitEditPlaylist,
     } = usePlaylistLibrary({ gates, playingPlaylistId, loading })
+
+    const editPreviewCover = computed(() => {
+      const pl = userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value))
+      if (editCoverMode.value === 'clear') {
+        if (!pl) return ''
+        const preview = { ...pl }
+        delete preview.coverCustom
+        return playlistDisplayCover(preview)
+      }
+      if (editCoverMode.value === 'url') {
+        const acc = acceptCoverUrl(editCoverUrl.value)
+        return acc.ok ? acc.url : ''
+      }
+      if (pl?.coverCustom === true) return pl.coverImgUrl || ''
+      return playlistDisplayCover(pl)
+    })
+    const editCoverCandidates = computed(() => {
+      const pl = userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value))
+      return trackCoverCandidates(pl?.tracks)
+    })
+    const editCoverPickLabel = (c) =>
+      (c?.label && c.label !== '未命名') ? `使用《${c.label}》的封面` : '使用曲目封面'
+    const pickEditCover = (url) => {
+      editCoverUrl.value = url
+      editCoverMode.value = 'url'
+    }
 
     // 新建空白歌单提交：建库对象 → 直接打开（空态与「添加歌曲」入口即见，
     // YTM 建单即落的同款行为）。selectPlaylistAndShow 处理 view 切换/导航栈
@@ -643,6 +773,7 @@ export default {
       addTargetSong.value = null
       closeSongPicker()
       closeCreatePlaylist()
+      closeEditPlaylist()
       songFormSong.value = song
       songFormOpen.value = true
     }
@@ -680,6 +811,7 @@ export default {
     }
     const onAtpOverlayClick = overlayDismiss(() => { addTargetSong.value = null })
     const onCreateOverlayClick = overlayDismiss(() => closeCreatePlaylist())
+    const onEditOverlayClick = overlayDismiss(() => closeEditPlaylist())
     const onPickerOverlayClick = overlayDismiss(() => closeSongPicker())
 
     // aria-modal 契约：Tab/Shift+Tab 把焦点钳在窗内首尾互跳（共享实现
@@ -1055,6 +1187,7 @@ export default {
       userPlaylists, selectedPlaylist, songs,
       addPlaylistToLibrary, appendSongToLibraryPlaylist, createLocalPlaylist,
       closeCreatePlaylist,
+      closeEditPlaylist,
     })
 
     // 侧栏添加键开新建弹窗：跨域互斥收口——atp/点歌台/歌曲表单若因 Tab 逃逸还开着，
@@ -1063,6 +1196,7 @@ export default {
       addTargetSong.value = null
       closeSongPicker()
       closeSongForm()
+      closeEditPlaylist()
       openCreatePlaylist()
     }
 
@@ -1071,7 +1205,16 @@ export default {
       addTargetSong.value = null
       closeCreatePlaylist()
       closeSongForm()
+      closeEditPlaylist()
       openSongPicker()
+    }
+
+    const handleOpenEditPlaylist = (id, trigger) => {
+      addTargetSong.value = null
+      closeSongPicker()
+      closeSongForm()
+      closeCreatePlaylist()
+      openEditPlaylist(id, trigger)
     }
 
     // atp 同款（行菜单「添加到歌单」/队列面板等三处 emit 共用此口）。
@@ -1083,6 +1226,7 @@ export default {
       closeSongPicker()
       closeCreatePlaylist()
       closeSongForm()
+      closeEditPlaylist()
       openAddToPlaylist(song, trigger)
     }
 
@@ -1152,6 +1296,17 @@ export default {
       // 非 Esc 键直接 return——空格/斜杠不会穿透到全局快捷键
       if (songPickerOpen.value) {
         if (e.key === 'Escape') { e.preventDefault(); closeSongPicker() }
+        return
+      }
+      // 编辑歌单与新建同级冻结：Escape 关窗不保存；其它键也不穿透到播放热键。
+      // 焦点已在对话框外（点了不可聚焦的标题）时，Tab 到不了对话框自己的
+      // onDialogTrapKeydown，这里把 Tab / Shift+Tab 钳回「编辑歌单」。
+      if (editPlaylistOpen.value) {
+        if (e.key === 'Escape') { e.preventDefault(); closeEditPlaylist() }
+        else if (e.key === 'Tab') {
+          const dialog = document.querySelector('[role="dialog"][aria-label="编辑歌单"]')
+          if (dialog) trapTabKeydown(e, dialog)
+        }
         return
       }
       // 新建歌单模态同款冻结
@@ -1587,9 +1742,9 @@ export default {
       openSongForm, closeSongForm, submitSongForm, abortSongFormUpload,
       canCreateLocalSong, handleRemovePlaylist,
       onOverlayDown, onOverlayUp,
-      onAtpOverlayClick, onCreateOverlayClick, onPickerOverlayClick,
+      onAtpOverlayClick, onCreateOverlayClick, onEditOverlayClick, onPickerOverlayClick,
       onDialogTrapKeydown,
-      handleOpenSongPicker, handleOpenAddToPlaylist, handleRemoveSongFromPlaylist,
+      handleOpenSongPicker, handleOpenAddToPlaylist, handleOpenEditPlaylist, handleRemoveSongFromPlaylist,
       queueJump,
       queueRemove,
       queueMove,
@@ -1652,6 +1807,17 @@ export default {
       createPlaylistInput,
       closeCreatePlaylist,
       submitCreatePlaylist,
+      editPlaylistOpen,
+      editPlaylistName,
+      editCoverMode,
+      editCoverUrl,
+      editPlaylistInput,
+      editPreviewCover,
+      editCoverCandidates,
+      editCoverPickLabel,
+      pickEditCover,
+      closeEditPlaylist,
+      submitEditPlaylist,
       // 裸 openCreatePlaylist 不导出——唯一入口必须过 handleOpenCreatePlaylist 的互斥收口
       handleOpenCreatePlaylist,
       removeSongFromPlaylist,

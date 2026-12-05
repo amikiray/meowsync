@@ -2,7 +2,7 @@ import { ref, computed, watch, nextTick } from 'vue'
 import { musicApi } from '../api/music.js'
 import { apiErrorMessage } from '../api/http.js'
 import { toast, toastDismiss } from '../lib/feedback.js'
-import { isSingleSongShellId, songCoverUrl } from '../lib/song.js'
+import { isSingleSongShellId } from '../lib/song.js'
 import {
   extractBiliFavlistId, isBilibiliInput, extractYouTubePlaylistId,
   isYouTubeInput, extractYouTubeId, extractQQPlaylistId, isQQInput,
@@ -18,12 +18,14 @@ import { prefSearchSource } from '../lib/prefs.js'
 //   gates.picker — 点歌台内搜索/解析竞态闸
 //   userPlaylists / selectedPlaylist / songs — 库域 state
 //   addPlaylistToLibrary / appendSongToLibraryPlaylist / createLocalPlaylist — 库域动作
-//   closeCreatePlaylist — 库域弹窗互斥收口（三弹窗显式互斥，不指望 UI 不可达兜底）
+//   closeCreatePlaylist — 库域弹窗互斥收口（不指望 UI 不可达兜底）
+//   closeEditPlaylist — 编辑歌单弹窗同款互斥；缺省空函数，旧构造器漏传不炸
 export function useAddToPlaylist({
   gates,
   userPlaylists, selectedPlaylist, songs,
   addPlaylistToLibrary, appendSongToLibraryPlaylist, createLocalPlaylist,
   closeCreatePlaylist,
+  closeEditPlaylist = () => {},
 }) {
 
   // ── 添加到歌单（待播/相关/歌单页/搜索结果行尾键共用入口） ──
@@ -53,6 +55,7 @@ export function useAddToPlaylist({
     atpPrevFocus = returnFocus || document.activeElement
     closeSongPicker() // 与点歌台显式互斥（行菜单在模态外层但防御性收口）
     closeCreatePlaylist() // 与新建歌单弹窗同款互斥
+    closeEditPlaylist()
     newPlaylistName.value = ''
     addTargetSong.value = song
   }
@@ -78,15 +81,13 @@ export function useAddToPlaylist({
     addTargetSong.value = null
   }
 
-  // 「新建歌单并加入」：建单收口在库域 createLocalPlaylist（壳构造/持久化单源），
-  // 封面取被加曲的图——空壳比封面兜底音符更有辨识度
+  // 「新建歌单并加入」：建单收口在库域 createLocalPlaylist（壳构造/持久化单源）。
+  // 自建单未手动设封面时展示跟随第一首，不把被加曲的封面写进 coverImgUrl。
   const createPlaylistAndAdd = () => {
     const name = newPlaylistName.value.trim()
     const song = addTargetSong.value
     if (!name || !song) return
-    const pl = createLocalPlaylist(name, {
-      coverImgUrl: songCoverUrl(song) // file_ 封面走 file 端点，不只认 al.picUrl
-    })
+    const pl = createLocalPlaylist(name, { coverImgUrl: '' })
     // pl 已是库内响应式代理——addSongToPlaylist 的字段赋值走依赖追踪
     if (pl) addSongToPlaylist(pl)
   }
@@ -145,6 +146,7 @@ export function useAddToPlaylist({
     pickerAbort = null
     addTargetSong.value = null // 与 atp 弹窗显式互斥——不指望 UI 不可达兜底
     closeCreatePlaylist()      // 与新建歌单弹窗同款互斥
+    closeEditPlaylist()
     songPickerQuery.value = ''
     songPickerResults.value = []
     songPickerSearching.value = false

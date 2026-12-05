@@ -5,8 +5,8 @@
     <div v-if="selectedPlaylist" class="playlist-hero">
       <div class="playlist-hero-cover-wrap pg-corners">
         <img
-          v-if="coverSizeUrl(selectedPlaylist.coverImgUrl, 240)"
-          :src="httpsCover(coverSizeUrl(selectedPlaylist.coverImgUrl, 240))"
+          v-if="coverSizeUrl(playlistDisplayCover(selectedPlaylist), 240)"
+          :src="httpsCover(coverSizeUrl(playlistDisplayCover(selectedPlaylist), 240))"
           :alt="selectedPlaylist.name"
           class="playlist-hero-cover"
         />
@@ -881,6 +881,7 @@ import PixelIcon from './PixelIcon.vue'
 import GlitchText from './GlitchText.vue'
 import { formatDuration } from '../lib/format'
 import { isVipSong, visibleSongs, isLocalPlaylistId, isSingleSongShellId, isFileTrackId, songSourceTag, songSourceName, songSourceUrl, songCoverUrl, songThumbUrl, coverSizeUrl } from '../lib/song'
+import { playlistDisplayCover } from '../lib/playlist-edit.js'
 import { serverCaps } from '../lib/caps'
 import { shareOrCopy, songShareUrl } from '../lib/share'
 import { toast } from '../lib/feedback'
@@ -1462,7 +1463,8 @@ export default {
       isFileTrackId,
       songCoverUrl,
       songThumbUrl,
-      coverSizeUrl
+      coverSizeUrl,
+      playlistDisplayCover
     }
   }
 }

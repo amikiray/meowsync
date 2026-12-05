@@ -35,6 +35,7 @@ vi.mock('../../src/lib/feedback.js', () => ({
 
 import { toast } from '../../src/lib/feedback.js'
 import { downloadsApi } from '../../src/api/downloads.js'
+import { trapTabKeydown } from '../../src/lib/focus-trap.js'
 import PlaylistPanel from '../../src/components/PlaylistPanel.vue'
 
 const writeText = vi.fn(async () => {})
@@ -353,5 +354,97 @@ describe('style.css 源钉板：grid-card 退役项与彩布登记', () => {
     expect(css).toContain('.grid-card--playing')
     expect(css).toContain('.grid-card-badge')
     expect(css).toContain('.grid-card-play')
+  })
+})
+
+describe('PlaylistPanel：编辑歌单菜单', () => {
+  it('local_pl_ 数字尾点「更多操作」出现「编辑歌单」，回传 id 与 ⋯ 按钮后关菜单', async () => {
+    wrapper = mountPanel({ id: 'local_pl_1', name: '本地', trackCount: 0, tracks: [] })
+    await nextTick()
+    const trigger = wrapper.get('button[aria-label="更多操作"]')
+    await trigger.trigger('click')
+    await nextTick()
+    const items = [...document.body.querySelectorAll('.playlist-menu .pg-menu-item')]
+    const texts = items.map(el => el.textContent.replace(/\s+/g, ''))
+    expect(texts.some(t => t.includes('编辑歌单'))).toBe(true)
+    expect(texts.indexOf('编辑歌单')).toBe(texts.indexOf('播放歌单') + 1)
+    const dl = texts.findIndex(t => t.startsWith('下载歌单') && !t.includes('视频'))
+    expect(dl).toBe(texts.indexOf('编辑歌单') + 1)
+    const editBtn = items.find(el => el.textContent.includes('编辑歌单'))
+    editBtn.click()
+    await nextTick()
+    const emitted = wrapper.emitted('edit-playlist')
+    expect(emitted?.[0]?.[0]).toBe('local_pl_1')
+    expect(emitted?.[0]?.[1]).toBe(trigger.element)
+    expect(document.body.querySelector('.playlist-menu')).toBeNull()
+  })
+
+  it('数字单、导入壳、mix、队列快照、单曲壳没有「编辑歌单」', async () => {
+    for (const id of [777, 'local_pl_qq_1', 'local_pl_mix_ab', 'saved_queue_1', 'single_song_9']) {
+      wrapper?.unmount()
+      document.body.innerHTML = ''
+      wrapper = mountPanel({ id, name: 'x', trackCount: 0, tracks: [] })
+      await nextTick()
+      await wrapper.get('button[aria-label="更多操作"]').trigger('click')
+      await nextTick()
+      const texts = [...document.body.querySelectorAll('.playlist-menu .pg-menu-item')]
+        .map(el => el.textContent)
+      expect(texts.some(t => t.includes('编辑歌单'))).toBe(false)
+    }
+  })
+
+  it('源文本用 isEditableLocalPlaylistId，可编辑分支菜单项数是 7', () => {
+    const src = readSrc('src/components/PlaylistPanel.vue')
+    expect(src).toContain('isEditableLocalPlaylistId')
+    expect(src).toMatch(/isEditableLocalPlaylistId\([^)]*\)\s*\?\s*7/)
+  })
+})
+
+describe('App.vue 编辑弹窗结构钉', () => {
+  it('aria-label、atp-dialog，Escape 关编辑窗', () => {
+    const app = readSrc('src/App.vue')
+    expect(app).toContain('aria-label="编辑歌单"')
+    const at = app.indexOf('aria-label="编辑歌单"')
+    const head = app.slice(Math.max(0, at - 400), at)
+    expect(head).toContain('atp-dialog')
+    expect(head).not.toContain('asp-dialog')
+    expect(app).toMatch(/if \(editPlaylistOpen\.value\) \{\s*if \(e\.key === 'Escape'\) \{ e\.preventDefault\(\); closeEditPlaylist\(\) \}/)
+  })
+
+  it('焦点在编辑对话框外时 Tab / Shift+Tab 钳进「编辑歌单」', () => {
+    const app = readSrc('src/App.vue')
+    const gates = app.slice(app.indexOf('if (songFormOpen.value) {'), app.indexOf('const el = e.target'))
+    const edit = gates.slice(gates.indexOf('if (editPlaylistOpen.value)'), gates.indexOf('if (createPlaylistOpen.value)'))
+    expect(edit).toMatch(/e\.key === 'Tab'/)
+    expect(edit).toContain('[role="dialog"][aria-label="编辑歌单"]')
+    expect(edit).toMatch(/trapTabKeydown\(\s*e\s*,\s*dialog\s*\)/)
+    expect(gates.split('trapTabKeydown').length - 1).toBe(1)
+
+    const realRects = Element.prototype.getClientRects
+    Element.prototype.getClientRects = function () { return [{ width: 1 }] }
+    try {
+      document.body.innerHTML = `
+        <button id="out" type="button">外</button>
+        <div role="dialog" aria-modal="true" aria-label="编辑歌单">
+          <span>编辑歌单</span>
+          <button id="edit-close" type="button">关闭</button>
+          <input id="edit-name" aria-label="歌单名称" />
+        </div>`
+      const out = document.getElementById('out')
+      const dialog = document.querySelector('[role="dialog"][aria-label="编辑歌单"]')
+      out.focus()
+      expect(document.activeElement).toBe(out)
+      const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+      expect(trapTabKeydown(tab, dialog)).toBe(true)
+      expect(tab.defaultPrevented).toBe(true)
+      expect(document.activeElement.id).toBe('edit-close')
+      out.focus()
+      const shift = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+      expect(trapTabKeydown(shift, dialog)).toBe(true)
+      expect(document.activeElement.id).toBe('edit-name')
+    } finally {
+      Element.prototype.getClientRects = realRects
+      document.body.innerHTML = ''
+    }
   })
 })
