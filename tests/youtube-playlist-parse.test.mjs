@@ -1,12 +1,37 @@
 // fetchYtPlaylistPage 解析层回归网——Innertube 响应形态漂移防御。
 // 路由测试 stub 了整个 lib，这里 stub globalThis.fetch 喂真实形态的
 // 响应体，钉死新旧两套 renderer（playlistVideoRenderer / lockupViewModel）、
-// 两套 continuation 节点、两套 header 的字段映射
+// 两套 continuation 节点、两套 header 的字段映射。
+// settings 隔离与 youtube-rd-playlist.test.mjs 同款（seed() 见
+// tests/helpers.mjs）：effective/effectiveValue 桩控——不桩的话 lib/youtube
+// 取真身 → repo.get 惰性 getDb() 开真实 dev-DB（建表迁移+健康探测写），
+// 且 YT_COOKIE/YT_PROXY env 或库里存量行会掺进认证档/代理层（多发请求，
+// 调用面钉不住）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { seed, tmpDataDir } from './helpers.mjs';
 
+// DATA_DIR 先烙再引被测链：settings→repositories→db/client 在模块载入即
+// 定 dataDir——双保险在「桩被回退/新消费点绕桩」时也只污染临时目录
+process.env.DATA_DIR = tmpDataDir('meowsync-ytparse-');
 const require = createRequire(import.meta.url);
+
+// 只认 yt_cookie/yt_proxy 两个可控位、其余键恒 null：
+//   · ytAuthForms 因 cookie 空回空 → formsWithAuth 只剩匿名 WEB 档，
+//     /v1/browse 干净环境恒一发——调用次数可钉
+//   · repo.get 零调用 → dev-DB 行不读不写
+let cookieValue = '';   // yt_cookie 生效位（本谱恒空——不碰认证档）
+let proxyValue = null;  // yt_proxy 生效位
+const realSettings = require('../src/server/lib/settings.js');
+seed('../src/server/lib/settings.js', {
+  ...realSettings,
+  effective: (k) => ({ value: k === 'yt_proxy' ? proxyValue
+    : k === 'yt_cookie' ? cookieValue : null, source: null }),
+  effectiveValue: (k) => (k === 'yt_proxy' ? proxyValue
+    : k === 'yt_cookie' ? cookieValue : null),
+});
+
 const { fetchYtPlaylistPage } = require('../src/server/lib/youtube.js');
 
 const realFetch = globalThis.fetch;

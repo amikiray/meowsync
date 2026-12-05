@@ -11,7 +11,7 @@ const { createHash } = require('crypto');
 // 热改即刻生效，重启不追陈值（biliCookie/qqCookie 同口径）
 const { effectiveValue } = require('./settings');
 // YT 出站代理（YT_PROXY）：ytDispatcher() 懒建共享——配了就把
-// youtube.com/youtubei 出口全部换道，未配 {} 空展开回落直连
+// youtube.com/youtubei 出口全部换道，未配挂共享直连兜底 Agent
 const { ytDispatcher } = require('./yt-proxy');
 const YT_TIMEOUT_MS = 15000;
 const INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
@@ -62,13 +62,19 @@ const VISITOR_TTL_MS = 30 * 60e3;
 const VISITOR_FAIL_TTL_MS = 2 * 60e3;
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
-// 代理附加位：代理未配 → 空对象空展开，fetch opts 与旧版逐字节同；
-// 在位 → dispatcher 全部 youtube.com 系请求共享同一个 ProxyAgent
-// （懒建缓存见 lib/yt-proxy.js）。cookie 与代理正交可叠加——
-// 认证头是请求内容，代理是传输通道
+// 代理附加位：代理在位 → dispatcher 全部 youtube.com 系请求共享同一个
+// ProxyAgent（懒建缓存见 lib/yt-proxy.js）；未配 → 共享直连兜底 Agent。
+// cookie 与代理正交可叠加——认证头是请求内容，代理是传输通道
+let directDispatcher = null;
 const ytFetchOpts = () => {
   const d = ytDispatcher();
-  return d ? { dispatcher: d } : {};
+  if (d) return { dispatcher: d };
+  // 直连兜底 dispatcher：未配 YT_PROXY 时全局 dispatcher 仍是 16KB 上限
+  // ——懒建共享 Agent 作直连时的 64KB 兜底（YouTube 首页响应头超默认限）
+  if (!directDispatcher) {
+    directDispatcher = new (require('undici').Agent)({ maxHeaderSize: 65536 });
+  }
+  return { dispatcher: directDispatcher };
 };
 
 // browse 端点走 WEB 形态——INNERTUBE_CLIENTS 的移动形态是为 player 选流
@@ -117,7 +123,7 @@ async function getVisitorData(extraSignal) {
       } catch (e) {
         // 内部超时/上游失败才盖负缓存章——调用方 abort 根本到不了这里
         visitorDataFailAt = Date.now();
-        console.warn('[youtube] visitorData 抓取失败:', e.message);
+        console.warn('[youtube] visitorData 抓取失败:', e.message, ...(e.cause?.code ? [e.cause.code] : []));
         return null;
       }
     })().finally(() => { visitorDataInflight = null; });
@@ -974,6 +980,13 @@ const lockupItem = (lv) => {
 // 深取稳——与 innertubeSearch 同款防御）。失效条目（isPlayable:false/
 // 无 videoId/sentinel 标题）计入 skipped 透出给前端
 async function fetchYtPlaylistPage({ listId, continuation, extraSignal }) {
+  // RD 电台单（'RD'+11 位种子 videoId 形态）：/browse 的 VLRD* browseId 恒返
+  // ERROR alert——正确通道是 /next 面板（fetchWatchNext 同端点）。RD 续页
+  // 不存在（isInfinite 无限队列，首页即全部可见）——!continuation 卡住续页
+  // 误入；RDMM/RD<非11位> 不匹配正则自动落原 /browse 分支（404 行为不变）
+  if (!continuation && /^RD[A-Za-z0-9_-]{11}$/.test(listId)) {
+    return await fetchRdPlaylistPanel({ listId, extraSignal });
+  }
   const vd = freshVisitorData();
   // cookie 在位时认证档打头、匿名 WEB 档殿后（头构造与 player/search 共用
   // ytAuthForms，负缓存窗内认证档被跳过）——bot 墙若按端点生效，歌单导入
@@ -1146,6 +1159,117 @@ async function fetchYtPlaylistPage({ listId, continuation, extraSignal }) {
   };
 }
 
+// RD 电台单面板：POST /next {videoId: 种子, playlistId: RD…} →
+// contents.twoColumnWatchNextResults.playlist.playlist（isInfinite 无限
+// 队列——首页即全部可见 ~25 条，无续页 token 可拿）。上行链与 fetchWatchNext
+// 同一条 innertubePost（同端点同 WEB 档轮替——alerts 分档/EMPTY_SHELL/
+// authRejected/noteAuth* 记账全套免重复造轮）；返回形状与
+// fetchYtPlaylistPage 对齐——路由消费 title/owner/cover/items/skipped/
+// continuation 零改动
+async function fetchRdPlaylistPanel({ listId, extraSignal }) {
+  const parseBody = (parsed) => {
+    // contents 上游漂移曾回数组形态（面包屑/双列改版）——数组宽容取含
+    // twoColumnWatchNextResults 的成员，对象形态维持原路径
+    const c = parsed?.contents;
+    const panel = (Array.isArray(c)
+      ? c.find(x => x?.twoColumnWatchNextResults)?.twoColumnWatchNextResults
+      : c?.twoColumnWatchNextResults)?.playlist?.playlist;
+    // 面板缺席先读 playabilityStatus 分档：种子视频被删/私有时 /next 常回
+    // 「无 alert、无面板、playabilityStatus 标记」的退化页——全坍缩成 502
+    // 会把死种子误导成上游故障。ERROR/UNPLAYABLE=死种子终态（ALERT_ERROR
+    // →路由 404，与 browse 侧私有/不存在单同口径）——但 reason/subreason
+    // 文本先过 ALERT_AUTH_RE：登录语义藏在该字段（status 仍是 UNPLAYABLE
+    // 壳）时升级 ALERT_AUTH+authRejected，与 alert 文本分档同口径；
+    // LOGIN_REQUIRED=凭据被拒（ALERT_AUTH+authRejected→路由 502+认证档
+    // 负缓存记账）；标记缺席维持空壳轮转（EMPTY_SHELL→502）
+    const ps = parsed?.playabilityStatus;
+    if (!panel) {
+      if (ps?.status === 'ERROR' || ps?.status === 'UNPLAYABLE') {
+        // reason/subreason 与 title 同双形态（纯串/runs·simpleText）——
+        // 归一成文本后按登录语义判据分流：命中=凭据被拒（挂 authRejected
+        // 供认证档负缓存记账），未命中才是死种子终态 ALERT_ERROR
+        const reasonText = [ps.reason, ps.subreason]
+          .map((t) => (typeof t === 'string' ? t : rendererText(t)))
+          .filter(Boolean).join(' ');
+        const e = new Error(`innertube next 种子不可播放: ${reasonText || ps.status}`);
+        e.upstreamCode = ALERT_AUTH_RE.test(reasonText) ? 'ALERT_AUTH' : 'ALERT_ERROR';
+        if (e.upstreamCode === 'ALERT_AUTH') e.authRejected = true;
+        throw e;
+      }
+      if (ps?.status === 'LOGIN_REQUIRED') {
+        const e = new Error(`innertube next 登录墙: ${ps.reason || 'LOGIN_REQUIRED'}`);
+        e.upstreamCode = 'ALERT_AUTH';
+        e.authRejected = true;
+        throw e;
+      }
+      // 面板缺席=空壳（200 无内容骨架/风控的退化页）——轮转下一形态与
+      // 歌单页 EMPTY_SHELL 同口径，终态由路由映射 502；playabilityStatus
+      // 在场的未分档标记（OK 等）并入消息供排障
+      const e = new Error(ps?.status
+        ? `innertube next RD 面板缺失（status=${ps.status}）`
+        : 'innertube next RD 面板缺失（空壳响应）');
+      e.upstreamCode = 'EMPTY_SHELL';
+      throw e;
+    }
+    // 面板在但 contents 非数组（缺席/null/裸串/普通对象）与无面板同族——
+    // 空壳/畸形退化页归 EMPTY_SHELL 轮转；「数组在场但条目全死」的
+    // 200 空 tracks+skipped 契约不动
+    if (!Array.isArray(panel.contents)) {
+      const e = new Error('innertube next RD 面板 contents 缺席/畸形');
+      e.upstreamCode = 'EMPTY_SHELL';
+      throw e;
+    }
+    const items = [];
+    const seen = new Set();
+    let skipped = 0;
+    for (const item of panel.contents) {
+      // autoplay/电台面会把条目裹进 wrapper——primaryRenderer 内才是真
+      // renderer，不拆会静默丢条目（与裸 renderer 同权收）；稀疏/null
+      // 条目防御性跳过
+      const v = item?.playlistPanelVideoRenderer
+        || item?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer;
+      if (!v) continue;   // 面板内非视频节点（菜单/续载哨兵）不算失效
+      // videoId 兜底：上游已观测漂移——videoId 置空时 id 残留在
+      // navigationEndpoint.watchEndpoint，不兜底会全条目 skipped→200 空 tracks
+      const videoId = v.videoId || v.navigationEndpoint?.watchEndpoint?.videoId;
+      // 条目 title 与面板级同双形态：纯字符串 / runs·simpleText 对象
+      const title = typeof v.title === 'string' ? v.title : rendererText(v.title);
+      // 收集闸与歌单页 pushItem 同口径：畸形 videoId/无标题/哨兵失效标题
+      // 计 skipped；isPlayable:false/unplayableText 是面板侧死曲标记（对齐
+      // browse 侧 playlistVideoRenderer 闸 :1092，防导入死曲）；同 videoId
+      // 去重（无限队列重播段不算两条）
+      if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '') || !title || DEAD_TITLE.test(title)
+        || v.isPlayable === false || v.unplayableText) {
+        skipped++; continue;
+      }
+      if (seen.has(videoId)) continue;
+      seen.add(videoId);
+      items.push({
+        videoId, title,
+        owner: rendererText(v.shortBylineText) || rendererText(v.longBylineText),
+        durationSec: parseSecs(rendererText(v.lengthText)),
+      });
+    }
+    return {
+      // title/ownerName 原生是纯字符串形态（'Mix - …'），rendererText 兜底
+      // runs/simpleText 漂移——ownerName 与 title 同判法双形态收（纯串走
+      // rendererText 会被啃成空串）；自动单创建者恒 'YouTube'，字段缺席同值兜底
+      title: typeof panel.title === 'string' ? panel.title : rendererText(panel.title),
+      owner: typeof panel.ownerName === 'string' ? panel.ownerName
+        : (rendererText(panel.ownerName) || 'YouTube'),
+      cover: items[0] ? `https://i.ytimg.com/vi/${items[0].videoId}/hqdefault.jpg` : '',
+      mediaCount: null,      // isInfinite 无限队列——无可靠总数
+      items, skipped,
+      continuation: null,    // RD 单无续页：首页=全部可见
+    };
+  };
+  // contentCheckOk/racyCheckOk 对齐真实 WEB 客户端 /next 请求——缺内容校验
+  // 应答门时种子页可退化（yt-dlp/真实前端恒带这对字段）
+  return innertubePost('next', [WEB_CLIENT],
+    { videoId: listId.slice(2), playlistId: listId,
+      contentCheckOk: true, racyCheckOk: true }, extraSignal, parseBody);
+}
+
 // /next 端点：watch 页相关视频（secondaryResults——实机 ~20 条
 // lockupViewModel）。renderer 形态与歌单页同族：lockupViewModel 为主
 //（ViewModel 迁移后的条目形态，解析器与 fetchYtPlaylistPage 共用
@@ -1230,7 +1354,10 @@ async function fetchWatchNext(videoId, extraSignal) {
     }
     return { items, mixPlaylistId };
   };
-  return innertubePost('next', [WEB_CLIENT], { videoId }, extraSignal, parseBody);
+  // contentCheckOk/racyCheckOk 对齐真实 WEB 客户端 /next 请求（与 RD 面板
+  // 同对字段）——缺内容校验应答门时 watch 页可退化
+  return innertubePost('next', [WEB_CLIENT], { videoId,
+    contentCheckOk: true, racyCheckOk: true }, extraSignal, parseBody);
 }
 
 // 搜索建议（typeahead）：suggestqueries.google.com 的 firefox client 路径

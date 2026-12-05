@@ -4,12 +4,37 @@
 // - 'https://www.youtube.com' GET 首页 → 返回嵌 VISITOR_DATA 的 HTML
 // - '…/youtubei/v1/player' POST → 返回 streamingData
 // 每用例 delete require.cache 重载拿干净模块级缓存（vd/失败冷却/单飞簿）。
+// settings 隔离与 youtube-rd-playlist.test.mjs 同款：effective/
+// effectiveValue 桩控 yt_cookie/yt_proxy 恒空——不桩的话 lib/youtube 取
+// 真身 → repo.get 惰性 getDb() 开真实 dev-DB，且 YT_COOKIE/YT_PROXY env
+// 或库里存量行会掺进认证档/代理层（多发 player 请求，调用次数钉不住）。
+// 桩放顶层播种：freshYt() 只删被测模块自己的 require.cache 条目，settings
+// 桩留在缓存里——每次重载 youtube.js 拿到的仍是桩身
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { seed, tmpDataDir } from './helpers.mjs';
 
+// DATA_DIR 先烙再引被测链：settings→repositories→db/client 在模块载入即
+// 定 dataDir——双保险在「桩被回退/新消费点绕桩」时也只污染临时目录
+process.env.DATA_DIR = tmpDataDir('meowsync-ytvisitor-');
 const require = createRequire(import.meta.url);
 const YT_PATH = '../src/server/lib/youtube.js';
+
+// 只认 yt_cookie/yt_proxy 两个可控位、其余键恒 null：
+//   · ytAuthForms 因 cookie 空回空 → formsWithAuth 只剩匿名档，
+//     player 干净环境恒一发——调用次数可钉
+//   · repo.get 零调用 → dev-DB 行不读不写
+let cookieValue = '';   // yt_cookie 生效位（本谱恒空——不碰认证档）
+let proxyValue = null;  // yt_proxy 生效位
+const realSettings = require('../src/server/lib/settings.js');
+seed('../src/server/lib/settings.js', {
+  ...realSettings,
+  effective: (k) => ({ value: k === 'yt_proxy' ? proxyValue
+    : k === 'yt_cookie' ? cookieValue : null, source: null }),
+  effectiveValue: (k) => (k === 'yt_proxy' ? proxyValue
+    : k === 'yt_cookie' ? cookieValue : null),
+});
 
 const calls = [];                 // fetch 调用流水（url 字符串）
 let homepageImpl = async () => ({

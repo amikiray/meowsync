@@ -1,7 +1,8 @@
 // YouTube 出站代理通道（yt_proxy / YT_PROXY，secret 键——URL 可内嵌
 // user:pass@ 凭据位）：YouTube 系域名的服务端外联统一经这里判定出口。
 // 三面消费方：
-//   lib/youtube.js          Innertube 四发 fetch 的 dispatcher 位
+//   lib/youtube.js          六发出站 fetch 的 dispatcher 位
+//                           （player/search/browse/next/suggest/首页）
 //   routes/proxy.js         /audio-proxy googlevideo 转发的 dispatcher 位
 //   services/download-io.js 下载链 fetchStream（googlevideo 拉流/SABR Range
 //                           探测/ytimg 封面）的隧道型 agent 对
@@ -79,7 +80,12 @@ function ytDispatcher() {
   cachedAgent = null;
   cachedKey = '';
   if (u) {
-    cachedAgent = new ProxyAgent(u);
+    // maxHeaderSize=65536（64KB）：YouTube 首页响应头实测超 16KB（undici 默认）
+    // 导致 visitorData 抓取必现 UND_ERR_HEADERS_OVERFLOW——64KB 与 Node.js
+    // http parser 可选上限对齐。本 dispatcher 作用于 ytFetchOpts 覆盖的全部
+    // 出站（含 suggestqueries.google.com——非 YT 域亦同通道）；isYoutubeHost
+    // 闸只存在于 routes/proxy.js 与 routes/img-proxy.js 两个消费方
+    cachedAgent = new ProxyAgent({ uri: u, maxHeaderSize: 65536 });
     cachedKey = key;
   }
   prev?.destroy().catch(() => {}); // 旧池异步关——吞错防 unhandledRejection
