@@ -17,6 +17,12 @@ import {
   acceptCoverUrl, playlistHasMirrorableTrack, playlistDisplayCover,
 } from '../lib/playlist-edit.js'
 
+// Safari 15.3 没有 Object.hasOwn，Vite 4 的默认构建目标含 Safari 14。
+// 歌单库一加载就会进 sanitizeStoredPlaylists，这里必须自备判断。
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
 const PLAYLISTS_STORAGE_KEY = LS_KEYS.PLAYLISTS
 const REMOVED_DEFAULT_PLAYLISTS_KEY = LS_KEYS.REMOVED_DEFAULT_PLAYLISTS
 // saved_queue_ 队列存盘双封顶：个数 FIFO 修剪（队列快照是临时产物，
@@ -231,7 +237,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         // 源对象没有 picUrl 键时不要写进结果。字面量 picUrl: undefined 仍
         // 算 hasOwn，随后「清空已经是空的封面」会被 picDirty 当成一次编辑。
         // 已有的键照旧走 healCoverUrl（协议相对 // 升格 https）。
-        ...(Object.hasOwn(p, 'picUrl') ? { picUrl: healCoverUrl(p.picUrl) } : {}),
+        ...(hasOwn(p, 'picUrl') ? { picUrl: healCoverUrl(p.picUrl) } : {}),
         tracks: Array.isArray(p.tracks) ? p.tracks.map(healExternalAr) : p.tracks,
         addedTracks: Array.isArray(p.addedTracks) ? p.addedTracks.map(healExternalAr) : undefined,
         removedTrackIds: Array.isArray(p.removedTrackIds) ? p.removedTrackIds : undefined,
@@ -360,8 +366,13 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       const hit = list.find(p => String(p.id) === String(sel.id))
       if (hit) {
         // hit 是持久化形态（远端单无 tracks 缓存）——摊开合并不丢
-        // 选中快照上的详情字段，同时让远端字段（名/封面/同步字段）生效
-        selectedPlaylist.value = { ...sel, ...hit }
+        // 选中快照上的详情字段，同时让远端字段（名/封面/同步字段）生效。
+        // 跟随第一首会把 coverCustom 键删掉。hit 自己没有这个键时，展开
+        // 留着 sel 上的 true，hero 会把已经清空的 coverImgUrl 当成手动封面。
+        // hit 有这个键就保留合并结果。
+        const merged = { ...sel, ...hit }
+        if (!hasOwn(hit, 'coverCustom')) delete merged.coverCustom
+        selectedPlaylist.value = merged
       } else {
         gates.select.invalidate()
         loadingSongs.value = false
@@ -982,29 +993,6 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     return userPlaylists.value.find(p => p.id === pl.id) || pl
   }
 
-  // 同一 id 的 mirrorLocalPlaylist 串行：后一次等上一次 promise 落定
-  //（成功或失败都算）再发，避免先发后到把服务端封面/名字盖回旧值。
-  // 没有在途时当次就发，关窗不 await。不同 id 互不排队。
-  const mirrorTailById = new Map()
-  const enqueueLocalMirror = (id, send, onErr) => {
-    const key = String(id)
-    const invoke = () => {
-      try {
-        return Promise.resolve(send()).catch(onErr)
-      } catch (err) {
-        onErr(err)
-      }
-    }
-    const prev = mirrorTailById.get(key)
-    const queued = prev ? prev.then(invoke, invoke) : invoke()
-    const tail = Promise.resolve(queued).then(() => {
-      if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
-    }, () => {
-      if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
-    })
-    mirrorTailById.set(key, tail)
-  }
-
   // 改名 / 手动封面。keep 不动 coverImgUrl 与 coverCustom。
   // url：写入校验后的地址，并记 coverCustom。
   // clear（跟随第一首）：删掉 coverCustom，coverImgUrl 置 ''；已有 picUrl 才同步成 ''。
@@ -1037,12 +1025,12 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     }
     const storedCover = coverMode === 'url' ? nextCover : ''
     const picDirty = coverMode !== 'keep'
-      && Object.hasOwn(pl, 'picUrl') && pl.picUrl !== storedCover
+      && hasOwn(pl, 'picUrl') && pl.picUrl !== storedCover
     let coverSame = true
     if (coverMode === 'url') {
       coverSame = pl.coverCustom === true && (pl.coverImgUrl || '') === nextCover && !picDirty
     } else if (coverMode === 'clear') {
-      coverSame = !Object.hasOwn(pl, 'coverCustom') && (pl.coverImgUrl || '') === '' && !picDirty
+      coverSame = !hasOwn(pl, 'coverCustom') && (pl.coverImgUrl || '') === '' && !picDirty
     }
     if (norm.name === pl.name && coverSame) {
       return { ok: true, changed: false, playlist: pl }
@@ -1051,11 +1039,11 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       if (coverMode === 'url') {
         target.coverImgUrl = nextCover
         target.coverCustom = true
-        if (Object.hasOwn(target, 'picUrl')) target.picUrl = nextCover
+        if (hasOwn(target, 'picUrl')) target.picUrl = nextCover
       } else if (coverMode === 'clear') {
         target.coverImgUrl = ''
         delete target.coverCustom
-        if (Object.hasOwn(target, 'picUrl')) target.picUrl = ''
+        if (hasOwn(target, 'picUrl')) target.picUrl = ''
       }
     }
     pl.name = norm.name
@@ -1072,11 +1060,15 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         if (status === 409) toast('歌单清理中，下载页的名称和封面稍后再更新', 'info')
         else toast('歌单已保存在本机，服务器上的名称和封面未同步', 'error')
       }
-      // 发给镜像的是保存后的展示值（手动封面或当时第一首），库里的 coverImgUrl 不动
-      enqueueLocalMirror(pl.id, () => downloadsApi.mirrorLocalPlaylist({
+      // 发给镜像的是保存当下的展示值（手动封面或当时第一首），库里的 coverImgUrl 不动。
+      // 名字、封面、曲序在调用当下就复制好；同 id 的排队在 downloadsApi 里。
+      const frozenTracks = Array.isArray(pl.tracks) ? pl.tracks.slice() : []
+      downloadsApi.mirrorLocalPlaylist({
         ...pl,
+        name: pl.name,
         coverImgUrl: playlistDisplayCover(pl),
-      }), onMirrorErr)
+        tracks: frozenTracks,
+      }).catch(onMirrorErr)
     }
     return { ok: true, changed: true, playlist: pl }
   }
@@ -1307,6 +1299,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     removeSongFromPlaylist,
     applyTrackEdit,
     applySongsOrder,
+    applyRemoteLibrary,
     moveSongInPlaylist,
     groupSongsByArtist,
     syncPlaylist,

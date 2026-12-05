@@ -415,7 +415,7 @@ describe('编辑歌单：保存', () => {
     expect(downloadsApi.mirrorLocalPlaylist).not.toHaveBeenCalled()
   })
 
-  it('同一歌单连续两次保存：后发的镜像等先发落定，关窗不等待', async () => {
+  it('连续保存立刻带上当时的名字和封面，失败不回滚，关窗不等待', async () => {
     let release
     const gate = new Promise((resolve) => { release = resolve })
     const seen = []
@@ -441,21 +441,69 @@ describe('编辑歌单：保存', () => {
     expect(second.ok).toBe(true)
     expect(second.changed).toBe(true)
     lib.updateLocalPlaylist(other.id, { name: '乙改', coverMode: 'keep', coverUrl: '' })
-    expect(seen.map(s => `${s.id}:${s.name}`)).toEqual(['local_pl_1:第一次', 'local_pl_2:乙改'])
+    expect(seen.map(s => `${s.id}:${s.name}`)).toEqual([
+      'local_pl_1:第一次', 'local_pl_1:第二次', 'local_pl_2:乙改',
+    ])
+    expect(seen[1].coverImgUrl).toBe('https://p1.music.126.net/new.jpg')
     expect(pl.name).toBe('第二次')
     release()
     await vi.waitFor(() => {
-      expect(seen.map(s => `${s.id}:${s.name}`)).toEqual([
-        'local_pl_1:第一次', 'local_pl_2:乙改', 'local_pl_1:第二次',
-      ])
+      expect(toast).toHaveBeenCalledWith('歌单已保存在本机，服务器上的名称和封面未同步', 'error')
     })
-    expect(seen[2].coverImgUrl).toBe('https://p1.music.126.net/new.jpg')
-    expect(toast).toHaveBeenCalledWith('歌单已保存在本机，服务器上的名称和封面未同步', 'error')
     expect(pl.name).toBe('第二次')
     expect(pl.coverImgUrl).toBe('https://p1.music.126.net/new.jpg')
     const row = storedList().find(p => p.id === pl.id)
     expect(row.name).toBe('第二次')
     expect(row.coverImgUrl).toBe('https://p1.music.126.net/new.jpg')
+  })
+
+  it('远端合并去掉库对象上已不存在的 coverCustom，展示回到第一首', () => {
+    const lib = makeLib()
+    const firstCover = 'https://p1.music.126.net/first.jpg'
+    const pl = put(lib, {
+      id: 'local_pl_1', name: '自建', coverImgUrl: '',
+      tracks: [
+        { id: 1, name: '甲', al: { picUrl: firstCover } },
+        { id: 2, name: '乙', al: { picUrl: 'https://p1.music.126.net/second.jpg' } },
+      ],
+    })
+    expect(Object.hasOwn(pl, 'coverCustom')).toBe(false)
+    expect(pl.coverImgUrl).toBe('')
+    lib.selectedPlaylist.value = { ...pl, coverCustom: true }
+    expect(lib.selectedPlaylist.value).not.toBe(pl)
+    lib.applyRemoteLibrary()
+    expect(Object.hasOwn(lib.selectedPlaylist.value, 'coverCustom')).toBe(false)
+    expect(playlistDisplayCover(lib.selectedPlaylist.value)).toBe(firstCover)
+  })
+
+  it('保存跟随第一首后镜像封面是当时第一首，之后调序不改已抓到的参数', () => {
+    const lib = makeLib()
+    const firstCover = 'https://p1.music.126.net/first.jpg'
+    const secondCover = 'https://p1.music.126.net/second.jpg'
+    const pl = put(lib, {
+      id: 'local_pl_1', name: '自建',
+      coverImgUrl: 'https://p1.music.126.net/custom.jpg', coverCustom: true,
+      tracks: [
+        { id: 1, name: '甲', al: { picUrl: firstCover } },
+        { id: 2, name: '乙', al: { picUrl: secondCover } },
+      ],
+    })
+    const res = lib.updateLocalPlaylist(pl.id, { name: '自建', coverMode: 'clear', coverUrl: '' })
+    expect(res.ok).toBe(true)
+    expect(res.changed).toBe(true)
+    expect(downloadsApi.mirrorLocalPlaylist).toHaveBeenCalledTimes(1)
+    const arg = downloadsApi.mirrorLocalPlaylist.mock.calls[0][0]
+    expect(arg.coverImgUrl).toBe(firstCover)
+    expect(arg.name).toBe('自建')
+    expect(arg.tracks.map(t => t.id)).toEqual([1, 2])
+    expect(arg.tracks).not.toBe(pl.tracks)
+    pl.tracks.reverse()
+    pl.name = '后来改的'
+    expect(arg.coverImgUrl).toBe(firstCover)
+    expect(arg.name).toBe('自建')
+    expect(arg.tracks.map(t => t.id)).toEqual([1, 2])
+    expect(pl.coverImgUrl).toBe('')
+    expect(storedList().find(p => p.id === pl.id).coverImgUrl).toBe('')
   })
 
   it('名字按码点截到 40，且以 emoji 结尾', () => {

@@ -458,6 +458,100 @@ describe('downloadsApi：队列/任务形状', () => {
     expect(body.tracks[1].ar).toEqual([{ name: '裸串也收' }])
     expect(body.tracks[2].ar).toEqual([{ name: '对象形' }, { name: '混排串' }])
   })
+
+  it('同一 id 两次 mirror 串行；跟随第一首的 coverImgUrl 取调用当下的第一首', async () => {
+    const firstCover = 'https://p1.music.126.net/first.jpg'
+    const secondCover = 'https://p1.music.126.net/second.jpg'
+    let release = () => {}
+    const gate = new Promise((resolve) => { release = resolve })
+    let mirrorPosts = 0
+    http.post.mockImplementation((url, data) => {
+      if (url !== '/downloads/local/mirror') return Promise.resolve({ code: 200, data: {} })
+      mirrorPosts += 1
+      if (mirrorPosts === 1) return gate.then(() => ({ code: 200, data: {} }))
+      return Promise.resolve({ code: 200, data: {} })
+    })
+    const tracks = [
+      { id: 1, name: '甲', al: { picUrl: firstCover } },
+      { id: 2, name: '乙', al: { picUrl: secondCover } },
+    ]
+    const pl = { id: 'local_pl_9001', name: '跟随', coverImgUrl: '', tracks }
+    const first = downloadsApi.mirrorLocalPlaylist(pl)
+    pl.name = '改了'
+    pl.tracks = [tracks[1], tracks[0]]
+    pl.coverImgUrl = 'https://p1.music.126.net/nope.jpg'
+    await vi.waitFor(() => expect(http.post).toHaveBeenCalledTimes(1))
+    expect(http.post.mock.calls[0][1]).toMatchObject({
+      localId: 'local_pl_9001',
+      name: '跟随',
+      coverImgUrl: firstCover,
+    })
+    expect(http.post.mock.calls[0][1].tracks.map(t => t.id)).toEqual([1, 2])
+
+    const second = downloadsApi.mirrorLocalPlaylist({
+      id: 'local_pl_9001', name: '第二次', coverImgUrl: '', tracks,
+    })
+    const other = downloadsApi.mirrorLocalPlaylist({
+      id: 'local_pl_9002', name: '乙', coverImgUrl: '', coverCustom: true,
+      tracks: [{ id: 3, name: '丙' }],
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(http.post).toHaveBeenCalledTimes(2)
+    expect(http.post.mock.calls[1][1].localId).toBe('local_pl_9002')
+
+    release()
+    await first
+    await other
+    await second
+    expect(http.post).toHaveBeenCalledTimes(3)
+    expect(http.post.mock.calls[2][1]).toMatchObject({
+      localId: 'local_pl_9001',
+      name: '第二次',
+      coverImgUrl: firstCover,
+    })
+    expect(http.post.mock.invocationCallOrder[2]).toBeGreaterThan(http.post.mock.invocationCallOrder[0])
+  })
+
+  it('未发出的 mirror 被 removeLocalMirror 取消，DELETE 等在途 POST 落定', async () => {
+    let release = () => {}
+    const gate = new Promise((resolve) => { release = resolve })
+    let mirrorPosts = 0
+    http.post.mockImplementation((url) => {
+      if (url !== '/downloads/local/mirror') return Promise.resolve({ code: 200, data: {} })
+      mirrorPosts += 1
+      if (mirrorPosts === 1) return gate.then(() => ({ code: 200, data: {} }))
+      return Promise.resolve({ code: 200, data: {} })
+    })
+    const id = 'local_pl_9003'
+    const pl = {
+      id, name: '在途', coverCustom: true,
+      coverImgUrl: 'https://p1.music.126.net/a.jpg',
+      tracks: [{ id: 1, name: '甲', al: { picUrl: 'https://p1.music.126.net/a.jpg' } }],
+    }
+    const inflight = downloadsApi.mirrorLocalPlaylist(pl)
+    await vi.waitFor(() => expect(http.post).toHaveBeenCalledTimes(1))
+
+    const pending = downloadsApi.mirrorLocalPlaylist({ ...pl, name: '还没发' })
+    const removed = downloadsApi.removeLocalMirror(id)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(http.post).toHaveBeenCalledTimes(1)
+    expect(http.delete).not.toHaveBeenCalled()
+
+    release()
+    await inflight
+    await expect(pending).resolves.toEqual({})
+    expect(http.post).toHaveBeenCalledTimes(1)
+    await removed
+    expect(http.delete).toHaveBeenCalledTimes(1)
+    expect(http.delete.mock.calls[0][0]).toBe(`/downloads/local/mirror/${encodeURIComponent(id)}`)
+    expect(http.delete.mock.invocationCallOrder[0]).toBeGreaterThan(http.post.mock.invocationCallOrder[0])
+
+    const again = downloadsApi.mirrorLocalPlaylist({ ...pl, name: '重建' })
+    await again
+    expect(http.post).toHaveBeenCalledTimes(2)
+    expect(http.post.mock.calls[1][1].name).toBe('重建')
+    expect(http.post.mock.invocationCallOrder[1]).toBeGreaterThan(http.delete.mock.invocationCallOrder[0])
+  })
 })
 
 describe('settingsApi：GET/PUT/ai-test 通道', () => {

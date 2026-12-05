@@ -47,6 +47,13 @@ function isLocalFileCover(parsed) {
     && parsed.searchParams.get('playlistId') === 'local_uploads'
 }
 
+// 绝对地址存规范形。URL 解析器会把协议和主机收成小写，但原串还是 HTTP://
+// 时，渲染器用 resolveApiBaseUrl() 做区分大小写的前缀比较会对不上，
+// 再去碰非默认端口，封面变占位。相对路径不走这里。
+function canonicalAbsoluteCover(u) {
+  return `${u.protocol}//${u.host}${u.pathname}${u.search}${u.hash}`
+}
+
 export function acceptCoverUrl(raw) {
   if (typeof raw !== 'string') return { ok: false, reason: 'empty' }
   const url = raw.trim()
@@ -59,14 +66,14 @@ export function acceptCoverUrl(raw) {
   const { relative, parsed: u } = parsed
   // 工件地址：相对形，或任意主机/端口的 http(s)（开发端口在这条上放行）
   if (isLocalFileCover(u) && (relative || u.protocol === 'http:' || u.protocol === 'https:')) {
-    return { ok: true, url }
+    return { ok: true, url: relative ? url : canonicalAbsoluteCover(u) }
   }
   if (!relative
     && (u.protocol === 'http:' || u.protocol === 'https:')
     && !u.username && !u.password
     && u.port === ''
     && isImgProxyHost(u.hostname)) {
-    return { ok: true, url }
+    return { ok: true, url: canonicalAbsoluteCover(u) }
   }
   return { ok: false, reason: 'bad' }
 }

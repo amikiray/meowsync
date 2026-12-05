@@ -1,4 +1,5 @@
 import http, { API_BASE_URL } from './http.js';
+import { playlistDisplayCover } from '../lib/playlist-edit.js';
 
 // 共享实例已统一剥 r.data（返回 {code,...} body）+ 10s 默认超时：
 // 轮询/查询类请求挂起时必须能 settle——裸 axios 无超时会让
@@ -78,6 +79,30 @@ const projectLocalDelta = (delta) => delta ? {
       .map(String).slice(0, 2000)
   }
 } : {}
+
+// 同一 localId 的镜像 POST 与 removeLocalMirror 的 DELETE 共用一条队尾。
+// 后一次等上一次落定（成功或失败都算）再发，下载镜像不会越过编辑镜像，
+// 先发后到把空封面盖回去。
+// removeLocalMirror 把该 id 的 cancelGen 加一：还没轮到的 POST 到队首时
+// 发现代次已过，直接成功返回、不发请求，编辑侧也就不会弹失败 toast。
+// 已经发出的 POST 继续落定；DELETE 排在当前队尾，等它结束再删。
+// 之后新的 mirrorLocalPlaylist 捕获的是加一之后的代次，不会被这次取消吞掉，
+// 并且排在 DELETE 后面——同 id 又建镜像是合法的。
+const mirrorTailById = new Map()
+const mirrorCancelGenById = new Map()
+
+function enqueueMirrorOp(localId, run) {
+  const key = String(localId)
+  const prev = mirrorTailById.get(key) || Promise.resolve()
+  const queued = prev.then(run, run)
+  const tail = queued.then(() => {
+    if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
+  }, () => {
+    if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
+  })
+  mirrorTailById.set(key, tail)
+  return queued
+}
 
 export const downloadsApi = {
   createQueue: (playlistId, options = {}) => {
@@ -206,19 +231,32 @@ export const downloadsApi = {
   // 的曲目数（网易云数字、qq_/bv_/yt_ 前缀之外的不明 id 形态）；
   // truncated = 投影超服务端上限被截断时置真
   mirrorLocalPlaylist: (playlist) => {
-    const tracks = (playlist.tracks || []).map(projectTrackForDownload)
-    return http.post(`/downloads/local/mirror`, {
+    // 请求体在调用当下就冻结。跟随第一首时库里的 coverImgUrl 仍是空串，
+    // 发给服务端的是此刻的 playlistDisplayCover，不写回库。
+    // 之后用户调序或改名，已经排进队列的这一次不再变。
+    const key = String(playlist.id)
+    const seenGen = mirrorCancelGenById.get(key) || 0
+    const tracks = (playlist.tracks || []).slice()
+    const body = {
       localId: playlist.id,
       name: playlist.name,
-      coverImgUrl: playlist.coverImgUrl || '',
-      tracks
-    }, { timeout: 30000 });
+      coverImgUrl: playlistDisplayCover(playlist) || '',
+      tracks: tracks.map(projectTrackForDownload),
+    }
+    return enqueueMirrorOp(key, () => {
+      if ((mirrorCancelGenById.get(key) || 0) > seenGen) return {}
+      return http.post(`/downloads/local/mirror`, body, { timeout: 30000 })
+    })
   },
 
-  // 本地单从库中移除时清服务端镜像（行+任务+文件级联）。fire-and-forget 即可——
+  // 本地单从库中移除时清服务端镜像（行+任务+文件级联）。与同 id 的镜像 POST
+  // 串行：还没开始的 POST 直接成功结束，DELETE 等已经发出的 POST 落定再发。
   // 失败仅留孤儿行，不阻塞前端删除
   removeLocalMirror: (localId) => {
-    return http.delete(`/downloads/local/mirror/${encodeURIComponent(localId)}`);
+    const key = String(localId)
+    mirrorCancelGenById.set(key, (mirrorCancelGenById.get(key) || 0) + 1)
+    return enqueueMirrorOp(key, () =>
+      http.delete(`/downloads/local/mirror/${encodeURIComponent(localId)}`))
   },
 
   // 歌曲级歌词时间校准：GET 无行时返回 offsetMs:0；PUT 写绝对值（0=删行复位）

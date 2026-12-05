@@ -121,6 +121,21 @@ describe('acceptCoverUrl', () => {
     assert.equal(audioR.reason, 'bad')
   })
 
+  test('大写协议的 file_ 绝对地址存成小写规范形；小写与相对路径原样', () => {
+    const upper = 'HTTP://127.0.0.1:3101/downloads/songs/file_abc12345/file?playlistId=local_uploads&kind=cover'
+    const got = acceptCoverUrl(upper)
+    assert.equal(got.ok, true)
+    assert.equal(got.url.startsWith('http:'), true)
+    assert.equal(got.url, 'http://127.0.0.1:3101/downloads/songs/file_abc12345/file?playlistId=local_uploads&kind=cover')
+    const lower = acceptCoverUrl('https://p1.music.126.net/a.jpg')
+    assert.equal(lower.ok, true)
+    assert.equal(lower.url, 'https://p1.music.126.net/a.jpg')
+    const rel = '/downloads/songs/file_abc12345/file?playlistId=local_uploads&kind=cover'
+    const relGot = acceptCoverUrl(rel)
+    assert.equal(relGot.ok, true)
+    assert.equal(relGot.url, rel)
+  })
+
   test('子目录前缀下的 file_ 封面仍接受，不收紧主机', () => {
     const q = 'playlistId=local_uploads&kind=cover'
     const rel = `/music/downloads/songs/file_abc12345/file?${q}`
