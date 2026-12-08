@@ -73,7 +73,11 @@ export function usePagedList({
     watch(resetWhen, () => reset())
   }
 
-  onBeforeUnmount(() => observer?.disconnect())
+  onBeforeUnmount(() => {
+    sentinelEl = null
+    observer?.disconnect()
+    observer = null
+  })
 
   return {
     rows, hasMore, renderedCount,

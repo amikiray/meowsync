@@ -47,6 +47,13 @@ export function useSearchNav({
   const searchSongQuery = ref('')
   const searchSongTotal = ref(null)
   const searchSongLoadingMore = ref(false)
+  let loadMoreSeq = 0
+  let searchAbort = null
+  const resetSearchAbort = () => {
+    searchAbort?.abort()
+    searchAbort = new AbortController()
+    return searchAbort.signal
+  }
   // QQ 深挖页游标：>0 表示当前单曲结果集来自 QQ 源且已拉到第 N 页——
   // QQ 上游吃页码 p 不吃 offset，深挖发 p=N+1；0=网易云口径（深挖按
   // 现有结果数当 offset）。两个搜索 handler 都复位它，不能做成算出来的
@@ -177,7 +184,11 @@ export function useSearchNav({
     try { applyUrlNav() } finally { suppressNavPush = false }
   }
   window.addEventListener('popstate', onPopState)
-  onBeforeUnmount(() => window.removeEventListener('popstate', onPopState))
+  onBeforeUnmount(() => {
+    window.removeEventListener('popstate', onPopState)
+    searchAbort?.abort()
+    searchAbort = null
+  })
 
   const watchBack = () => {
     // 当前条目是我们 push 的 → 站内还有上一页可回；否则（分享链冷启动）回首页
@@ -410,6 +421,9 @@ export function useSearchNav({
     centerView.value = 'search'
     pushNavState()
     const myReq = gates.search.claim()
+    const signal = resetSearchAbort()
+    loadMoreSeq++
+    searchSongLoadingMore.value = false
     searching.value = true
     // 双区同清（与另三 handler 对称）：歌单腿在途期间残留下的旧源卡片区
     // 挂在新区块上会误导阅读——尤其从 qq: 结果切回网易云双腿时
@@ -422,8 +436,8 @@ export function useSearchNav({
     searchSource.value = 'netease' // 源戳随 handler 立案定调（结果页头/单腿 hint 的口径）
     try {
       const [plRes, songRes] = await Promise.allSettled([
-        musicApi.searchPlaylists(query),
-        musicApi.searchSongsPage(query, { limit: 20 })
+        musicApi.searchPlaylists(query, 100, signal),
+        musicApi.searchSongsPage(query, { limit: 20, signal })
       ])
       if (!gates.search.isCurrent(myReq)) return
       // 两腿全败 = 搜索不可用而非「零结果」——必须报出，否则失败被吞成
@@ -456,21 +470,23 @@ export function useSearchNav({
     if (!ytDive && searchSongTotal.value == null) return
     if (searchSongTotal.value != null && searchSongResults.value.length >= searchSongTotal.value) return
     searchSongLoadingMore.value = true
+    const myLoadMoreSeq = ++loadMoreSeq
+    const signal = searchAbort?.signal
     try {
       let more, total, nextYt = null
       if (ytDive) {
         // YT 深挖：不透明 continuation 游标原样回传——失败游标不动可重试
-        const r = await musicApi.searchYouTubeSongs(q, { limit: 20, continuation: ytContinuation.value })
+        const r = await musicApi.searchYouTubeSongs(q, { limit: 20, continuation: ytContinuation.value, signal })
         more = (r.items || []).map(buildYouTubeSong)
         nextYt = r.continuation ?? null
       } else if (qqSongPage > 0) {
         // QQ 深挖：页码游标——取第 N+1 页；失败游标不动可重试
-        const r = await musicApi.searchQQSongs(q, { limit: 20, page: qqSongPage + 1 })
+        const r = await musicApi.searchQQSongs(q, { limit: 20, page: qqSongPage + 1, signal })
         more = (r.songs || []).map(buildQQSong)
         total = r.total
       } else {
         const r = await musicApi.searchSongsPage(q, {
-          limit: 20, offset: searchSongResults.value.length,
+          limit: 20, offset: searchSongResults.value.length, signal,
         })
         more = r.songs
         total = r.total
@@ -497,9 +513,8 @@ export function useSearchNav({
         toast('加载更多失败，点按重试', 'error')
       }
     } finally {
-      // 复位不能带闸——flag 只挡 loadMore 重入非世代态，闸了会让
-      // 新搜索的深挖永远看到 flag=true 而 early-return 死掉
-      searchSongLoadingMore.value = false
+      // 按单调序号释放：新搜索已在入口清零并升号，过期深挖收尾不会误解新搜索的深挖锁
+      if (myLoadMoreSeq === loadMoreSeq) searchSongLoadingMore.value = false
     }
   }
 
@@ -511,6 +526,9 @@ export function useSearchNav({
     centerView.value = 'search'
     pushNavState()
     const myReq = gates.search.claim()
+    const signal = resetSearchAbort()
+    loadMoreSeq++
+    searchSongLoadingMore.value = false
     searching.value = true
     searchResults.value = []
     searchSongResults.value = []
@@ -521,8 +539,8 @@ export function useSearchNav({
     searchSource.value = 'qq' // 源戳：本批结果出自 QQ 双腿
     try {
       const [songRes, plRes] = await Promise.allSettled([
-        musicApi.searchQQSongs(kw, { limit: 20, page: 1 }),
-        musicApi.searchQQPlaylists(kw, { limit: 20 }),
+        musicApi.searchQQSongs(kw, { limit: 20, page: 1, signal }),
+        musicApi.searchQQPlaylists(kw, { limit: 20, signal }),
       ])
       if (!gates.search.isCurrent(myReq)) return
       // 双腿全败 = QQ 搜索不可用而非「零结果」——与 handlePlaylistSearch
@@ -552,6 +570,9 @@ export function useSearchNav({
     centerView.value = 'search'
     pushNavState()
     const myReq = gates.search.claim()
+    const signal = resetSearchAbort()
+    loadMoreSeq++
+    searchSongLoadingMore.value = false
     searching.value = true
     searchResults.value = []
     searchSongResults.value = []
@@ -561,7 +582,7 @@ export function useSearchNav({
     ytContinuation.value = null
     searchSource.value = 'yt' // 源戳：本批结果出自 YT 单腿
     try {
-      const r = await musicApi.searchYouTubeSongs(kw, { limit: 20 })
+      const r = await musicApi.searchYouTubeSongs(kw, { limit: 20, signal })
       if (!gates.search.isCurrent(myReq)) return
       searchSongResults.value = (r.items || []).map(buildYouTubeSong)
       searchSongQuery.value = kw
@@ -585,6 +606,9 @@ export function useSearchNav({
     centerView.value = 'search'
     pushNavState()
     const myReq = gates.search.claim()
+    const signal = resetSearchAbort()
+    loadMoreSeq++
+    searchSongLoadingMore.value = false
     searching.value = true
     searchResults.value = []
     searchSongResults.value = []
@@ -594,7 +618,7 @@ export function useSearchNav({
     ytContinuation.value = null
     searchSource.value = 'bili' // 源戳：本批结果出自 B 站单腿
     try {
-      const r = await musicApi.searchBiliSongs(kw)
+      const r = await musicApi.searchBiliSongs(kw, { signal })
       if (!gates.search.isCurrent(myReq)) return
       searchSongResults.value = (r.items || []).map(buildBilibiliSong)
       searchSongQuery.value = kw
@@ -620,6 +644,10 @@ export function useSearchNav({
     centerView.value = 'search'
     pushNavState()
     gates.search.claim() // 压死在途关键词搜索——迟到回包不得盖掉本结果
+    searchAbort?.abort()
+    searchAbort = null
+    loadMoreSeq++
+    searchSongLoadingMore.value = false
     searching.value = false // 被顶搜索的 finally 不会再复位（闸失配），这里代收
     searchResults.value = []
     searchSongResults.value = [song]

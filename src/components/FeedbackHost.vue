@@ -101,12 +101,13 @@ export default {
     let lastFocused = null
     watch(() => state.confirm, async (c) => {
       if (c) {
-        lastFocused = document.activeElement
+        if (!lastFocused) lastFocused = document.activeElement
         await nextTick()
         cancelBtn.value?.focus()
-      } else if (lastFocused?.isConnected) {
-        lastFocused.focus()
+      } else {
+        const target = lastFocused
         lastFocused = null
+        if (target?.isConnected) target.focus()
       }
     })
 

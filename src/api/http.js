@@ -44,7 +44,10 @@ http.interceptors.request.use(
     // URLSearchParams 走 append，其它异常形态告警透传（当前无此调用方）
     const p = config.params
     if (p instanceof URLSearchParams) {
-      p.append('_t', String(Date.now()))
+      // 拷贝 URLSearchParams 再 set，不就地 mutate 调用方实例
+      const next = new URLSearchParams(p)
+      next.set('_t', String(Date.now()))
+      config.params = next
     } else if (p == null || isPlainObject(p)) {
       config.params = { ...p, _t: Date.now() }
     } else {
@@ -55,24 +58,24 @@ http.interceptors.request.use(
   error => Promise.reject(error)
 )
 
+// 供裸 fetch/XHR 通道（uploads.js / music.js 流式下载）复用的 401 踢门检查
+export function checkAuthGateResponse(status, marker, url = '') {
+  if (status === 401 && marker === 'required' && !String(url).startsWith('/auth/')) {
+    authState.enabled = true
+    authState.setupRequired = false
+    authState.authenticated = false
+    authState.expired = true
+    return true
+  }
+  return false
+}
+
 http.interceptors.response.use(
   response => response.data,
   error => {
-    // 会话过期/被服务端清扫：踢回登录门。只认服务端 authGate 下发的
-    // x-ms-auth 标记——上游透传的裸 401（如 song_url）不带此头，
-    // 不误触登出；同时不依赖本地 enabled 标志（探活失败时服务端仍标记）
     const url = error?.config?.url || ''
     const marker = error?.response?.headers?.['x-ms-auth']
-    if (error?.response?.status === 401
-      && marker === 'required'
-      && !url.startsWith('/auth/')) {
-      authState.enabled = true
-      // 服务端既已要求登录，users 必非空——清掉探活期留下的陈旧
-      // setupRequired，否则略过 setup 的用户被踢后看到建号页而非登录页
-      authState.setupRequired = false
-      authState.authenticated = false
-      authState.expired = true
-    }
+    checkAuthGateResponse(error?.response?.status, marker, url)
     return Promise.reject(error)
   }
 )

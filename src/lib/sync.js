@@ -96,7 +96,19 @@ let libWriteAt = 0                // 歌单库最近一次本地写刻——删�
                                   // 语义虚增），与 doc 写戳打在脏标记同口径
 let failStreak = 0
 let flushing = false
+let flushingPromise = null        // 在途 push Promise——pull 让行，防并发互踩基线
 let pulling = null                // 在途 pull Promise——推送让行，防盖写刚到位的远端值
+let syncEpoch = 0                 // 复位世代号：resetSyncState 递增，阻断旧在途回调回写
+
+const isAuthRequiredError = (err) =>
+  err?.response?.status === 401 && err?.response?.headers?.['x-ms-auth'] === 'required'
+
+const pauseSyncOnAuthLoss = () => {
+  clearTimeout(flushTimer); flushTimer = null
+  clearTimeout(retryTimer); retryTimer = null
+  clearTimeout(pullRetryTimer); pullRetryTimer = null
+  closeSyncEvents()
+}
 
 const safeGetLs = (k) => { try { return localStorage.getItem(k) } catch { return null } }
 // 返回成败：远端值落盘失败（配额满等）时调用方不得登记 knownContent——
@@ -253,10 +265,11 @@ const onStorageWrite = (lsKey) => {
     // 写时刻才是争夺远程值的真正论据
     if (DOC_LS_KEYS.has(lsKey)) stampMeta(lsKey, Date.now())
   }
-  // 歌单库写刻同口径打在脏标记——buildChanges 给「推送过又消失」的 id
-  // 盖墓碑戳时取它（=删除发生的那次写），比构建时刻更接近真实删除刻
+  // 歌单库写刻同口径打在脏标记——同时立即写入 LIB_INDEX 写戳（不再推迟到
+  // buildChanges 现场取 Date.now()，防离线重试或防抖窗内覆盖他端新顺序）
   if (lsKey === LS_KEYS.PLAYLISTS || lsKey === LS_KEYS.REMOVED_DEFAULT_PLAYLISTS) {
     libWriteAt = Date.now()
+    stampMeta(LIB_INDEX, libWriteAt)
   }
   dirty.add(lsKey)
   scheduleFlush()
@@ -274,24 +287,24 @@ export function attachWriteHook() { setWriteHook(onStorageWrite) }
 
 // ── 远端值应用 ──
 const applyRemoteDoc = (lsKey, item) => {
-  if (!DOC_LS_KEYS.has(lsKey)) return // 不认识的 doc 键不落本机
+  if (!DOC_LS_KEYS.has(lsKey)) return true // 不认识的 doc 键不落本机
   const remoteTs = clampRemoteTs(item?.updatedAt)
   // LWW 本地赢：本地写戳更高则远端值丢弃——本地项留在脏集里随后推回去
-  if (metaTs(lsKey) > remoteTs) { dirty.add(lsKey); return }
+  if (metaTs(lsKey) > remoteTs) { dirty.add(lsKey); return true }
+  let persisted = true
   if (item.deleted) {
     safeRmLs(lsKey)
     knownContent.delete(lsKey)
-    remoteDeleted.add(lsKey) // 标记墓碑态——订阅者 removeItem 回声不二次盖戳
+    remoteDeleted.add(lsKey)
   } else {
-    // doc 值传输形态=LS 原始串；非串值（兼容服务端将来发对象）序列化落
     const raw = typeof item.value === 'string' ? item.value : JSON.stringify(item.value ?? null)
-    // 落盘失败不登记 knownContent——没写成的远端值记作已知态会让随后
-    // 本地写回旧值被判成「变更」推回去（回声判据反向咬人）
-    if (safeSetLs(lsKey, raw)) knownContent.set(lsKey, raw)
+    persisted = safeSetLs(lsKey, raw)
+    if (persisted) knownContent.set(lsKey, raw)
     remoteDeleted.delete(lsKey)
   }
-  if (remoteTs > 0) stampMeta(lsKey, remoteTs)
-  dispatchApply(lsKey)
+  if (persisted && remoteTs > 0) stampMeta(lsKey, remoteTs)
+  if (persisted) dispatchApply(lsKey)
+  return persisted
 }
 
 // 歌单库合并：per-playlist LWW——远端赢替换/插入，本地赢留存并标记回推；
@@ -301,6 +314,7 @@ const mergeRemoteLibrary = (items, libIndex) => {
   const arr = Array.isArray(saved) ? saved.filter(p => p && p.id != null) : []
   let touched = false
   let localWon = false
+  let persisted = true
   for (const item of items) {
     const id = item.key.slice(PLAYLIST_PREFIX.length)
     const remoteTs = clampRemoteTs(item.updatedAt)
@@ -375,11 +389,12 @@ const mergeRemoteLibrary = (items, libIndex) => {
           const raw = JSON.stringify(v.removedDefaultPlaylists)
           if (safeSetLs(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, raw)) {
             knownContent.set(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, raw)
+          } else {
+            persisted = false
           }
           dispatchApply(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS)
         }
         if (Array.isArray(v.order)) {
-          // 按远端顺序重排；未登记 id（本端新增未上行）保持相对位序坠尾
           const pos = new Map(v.order.map((pid, i) => [String(pid), i]))
           const decorated = arr.map((p, i) => [p, pos.get(String(p.id)) ?? v.order.length + i])
           decorated.sort((a, b) => a[1] - b[1])
@@ -392,61 +407,59 @@ const mergeRemoteLibrary = (items, libIndex) => {
         }
       }
     } else if (metaTs(LIB_INDEX) > idxTs) {
-      // 本地 lib:index 更新——远端旧值留在服务端会漂着，标脏回推收敛
       localWon = true
     }
   }
 
   if (touched) {
-    // 远端值回写跳过脏标记的是「写钩口径」，这里裸 setItem + 手动登记
-    // 已知同步态——与 writeJSON(remoteApplied) 同效但路径更短。
-    // 落盘失败不登记：没写成的远端值记作已知态会让本地旧值反被当变更推回
     const raw = JSON.stringify(arr)
-    if (safeSetLs(LS_KEYS.PLAYLISTS, raw)) knownContent.set(LS_KEYS.PLAYLISTS, raw)
+    if (safeSetLs(LS_KEYS.PLAYLISTS, raw)) {
+      knownContent.set(LS_KEYS.PLAYLISTS, raw)
+    } else {
+      persisted = false
+    }
     dispatchApply(LS_KEYS.PLAYLISTS)
   }
-  // 本地赢项回推收敛（远端旧值/墓碑留在服务端会漂着）
   if (localWon) dirty.add(LS_KEYS.PLAYLISTS)
+  return persisted
 }
 
 const applyRemoteItems = (items) => {
-  if (!Array.isArray(items) || !items.length) return
+  if (!Array.isArray(items) || !items.length) return true
+  let allPersisted = true
   const plItems = []
   let libIndex = null
   for (const item of items) {
     if (!item || typeof item.key !== 'string') continue
     if (item.key === LIB_INDEX) { libIndex = item; continue }
     if (item.key.startsWith(PLAYLIST_PREFIX)) { plItems.push(item); continue }
-    if (item.key.startsWith(DOC_PREFIX)) applyRemoteDoc(item.key.slice(DOC_PREFIX.length), item)
+    if (item.key.startsWith(DOC_PREFIX)) {
+      if (!applyRemoteDoc(item.key.slice(DOC_PREFIX.length), item)) allPersisted = false
+    }
   }
-  if (plItems.length || libIndex) mergeRemoteLibrary(plItems, libIndex)
-  // 远端应用可能带出本地赢回推——统一排在应用之后（写盘先于推送）
+  if (plItems.length || libIndex) {
+    if (!mergeRemoteLibrary(plItems, libIndex)) allPersisted = false
+  }
   if (dirty.size) scheduleFlush()
+  return allPersisted
 }
 
-// ── 增量拉取 ──
-// since=交付水位线，服务端单调 seq 域（非时钟域——serverTime 仅诊断不回喂）。
-// 翻页天然 keyset：每页消化后 since=本页最大 seq 续拉（seq>since 严格大于，
-// 同 seq 项已在同页全送达——不漏不重，无需独立游标）。
-// 水位线不变量：只有「已应用」的 seq 许进 SINCE_KEY——收集 loop 只推进内存
-// since 不落盘：拉到未应用的页若先落盘，apply 失败/中断后的重拉会按新
-// 水位线永久跳过这批项。applyRemoteItems 成功才把 max(seq) 一次性写盘。
-// 不逐页 apply 的理由：lib:index 的顺序重排要在全量歌单项齐了才正确——
-// 分页应用会让晚到页的单按「未登记 id 坠尾」规则误排
 export async function pullFromServer() {
   if (!inited || pulling) return pulling
+  const myEpoch = syncEpoch
   pullLastTry = Date.now()
   pulling = (async () => {
     try {
+      if (flushingPromise) await flushingPromise.catch(() => {})
+      if (!inited || myEpoch !== syncEpoch) return
       const storedSince = Math.max(0, Number(readJSON(SINCE_KEY, 0)) || 0)
       let since = storedSince
       const items = []
       let guard = 0
       for (;;) {
         const resp = await syncApi.pull(since)
+        if (!inited || myEpoch !== syncEpoch) return
         if (!resp || resp.code !== 200) break
-        // 本页最大 seq=续拉游标；缺 seq 域的项不进水位线——契约外数据
-        // 若把游标推过去，这批项就再也拉不回了
         let pageMax = since
         if (Array.isArray(resp.items)) {
           items.push(...resp.items)
@@ -457,22 +470,18 @@ export async function pullFromServer() {
         }
         const progressed = pageMax > since
         since = pageMax
-        // 本页零进展（空页/全缺 seq）即契约违背——续拉只会原地重发，
-        // 断开防空转；guard 兜页数上限
         if (!resp.hasMore || !progressed || ++guard >= 100) break
       }
-      applyRemoteItems(items)
-      // 应用成功水位线才落盘（拉到≠消化）；零推进（空拉/异常页）不写
-      if (since > storedSince) {
+      const allPersisted = applyRemoteItems(items)
+      if (allPersisted && since > storedSince) {
         writeJSON(SINCE_KEY, since, { remoteApplied: true })
       }
-    } catch {
-      // 离线/未登录 401/404/网络错一律静默——本机缓存仍是权威。
-      // 首拉失败不能等下次启动：留一趟轻量排程重试，回前台/回网事件
-      // 也经 onSyncForeground 低频补拉（同一节流窗，不引长轮询）
+    } catch (err) {
+      if (myEpoch !== syncEpoch) return
+      if (isAuthRequiredError(err)) { pauseSyncOnAuthLoss(); return }
       schedulePullRetry()
     } finally {
-      pulling = null
+      if (myEpoch === syncEpoch) pulling = null
     }
   })()
   return pulling
@@ -555,9 +564,9 @@ const buildChanges = (keys) => {
       })
       plTombstones.push(id)
     }
-    // lib:index 恒随歌单写更新——顺序+移除名单与歌单项同批出行保持一致
+    // lib:index 取写入时刻戳（metaTs(LIB_INDEX) / libWriteAt），而非推/重试刻 Date.now()
     const removed = readJSON(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, [])
-    libIndexTs = Date.now()
+    libIndexTs = metaTs(LIB_INDEX) || libWriteAt || Date.now()
     changes.push({
       key: LIB_INDEX,
       value: {
@@ -571,103 +580,107 @@ const buildChanges = (keys) => {
   return { changes, docRaws, plPuts, plTombstones, libIndexTs }
 }
 
+const adoptConflicts = (conflicts) => {
+  const adopted = []
+  for (const c of conflicts) {
+    if (!c || typeof c.key !== 'string') continue
+    const it = c.item
+    if (!it || typeof it !== 'object' || Array.isArray(it)) continue
+    adopted.push({ ...it, key: c.key })
+  }
+  if (adopted.length) applyRemoteItems(adopted)
+}
+
 const flushPush = async () => {
   if (flushing || !dirty.size) return
+  const myEpoch = syncEpoch
   flushing = true
   const batch = [...dirty]
   dirty.clear()
-  try {
-    // 在途拉取先落地——否则推送会把刚拉到的远端值当本地变更回顶
-    if (pulling) await pulling
-    const built = buildChanges(batch)
-    // 单条 value>256KB 会让服务端整批 400——剔出超限项保批次；
-    // 其基线不推进（本就不是可同步物，下趟照样被剔，告警可追）。
-    // 字节口径与服务端 valueJsonOf 同源：墓碑恒 'null'、undefined 归一
-    // null——按真实落库串形计量，不算请求侧脏形态
-    const sendable = []
-    for (const c of built.changes) {
-      const valueBytes = byteLen(c.deleted
-        ? 'null'
-        : JSON.stringify(c.value === undefined ? null : c.value))
-      if (valueBytes > PUSH_MAX_VALUE_BYTES) {
-        console.warn('[sync] 单条 value 超 256KB 上限，跳过推送:', c.key)
-        built.docRaws.delete(c.key.startsWith(DOC_PREFIX) ? c.key.slice(DOC_PREFIX.length) : c.key)
-        if (c.key.startsWith(PLAYLIST_PREFIX)) built.plPuts.delete(c.key.slice(PLAYLIST_PREFIX.length))
-        continue
-      }
-      sendable.push({ ch: c, valueBytes })
-    }
-    if (sendable.length) {
-      const conflicts = []
-      const rejected = []
-      // 条数+字节双闸切块，谁先到顶谁开新块——只按 500 条切时首同步
-      // ~16 个 256KB 歌单即撞服务端 4MB 整批闸（必败批次进退避死循环）。
-      // 块首行豁免字节闸（与服务端 pull 页首行同口径）：单项已过 256KB
-      // 闸天然装得进预算，豁免只兜「单项超阈永远发不出」的死路
-      let chunk = []
-      let chunkBytes = 0
-      const sendChunk = async () => {
-        const resp = await syncApi.push(chunk)
-        if (!resp || resp.code !== 200) throw new Error(`sync push code=${resp?.code}`)
-        if (Array.isArray(resp.conflicts)) conflicts.push(...resp.conflicts)
-        if (Array.isArray(resp.rejected)) rejected.push(...resp.rejected)
-        chunk = []
-        chunkBytes = 0
-      }
-      for (const s of sendable) {
-        if (chunk.length >= PUSH_CHUNK_SIZE
-          || (chunk.length > 0 && chunkBytes + s.valueBytes > PUSH_BATCH_BUDGET_BYTES)) {
-          await sendChunk()
+  const run = (async () => {
+    try {
+      if (pulling) await pulling
+      if (!inited || myEpoch !== syncEpoch) return
+      const built = buildChanges(batch)
+      const sendable = []
+      for (const c of built.changes) {
+        const valueBytes = byteLen(c.deleted
+          ? 'null'
+          : JSON.stringify(c.value === undefined ? null : c.value))
+        if (valueBytes > PUSH_MAX_VALUE_BYTES) {
+          console.warn('[sync] 单条 value 超 256KB 上限，跳过推送:', c.key)
+          built.docRaws.delete(c.key.startsWith(DOC_PREFIX) ? c.key.slice(DOC_PREFIX.length) : c.key)
+          if (c.key.startsWith(PLAYLIST_PREFIX)) built.plPuts.delete(c.key.slice(PLAYLIST_PREFIX.length))
+          continue
         }
-        chunk.push(s.ch)
-        chunkBytes += s.valueBytes
+        sendable.push({ ch: c, valueBytes })
       }
-      if (chunk.length) await sendChunk()
-      // 成功才推进基线：失败重试要靠旧基线 diff 出同一批变更
-      for (const [k, raw] of built.docRaws) {
-        if (raw === null) knownContent.delete(k)
-        else knownContent.set(k, raw)
+      if (sendable.length) {
+        const rejected = []
+        let chunk = []
+        let chunkBytes = 0
+        const sendChunk = async () => {
+          const sent = chunk
+          chunk = []
+          chunkBytes = 0
+          const resp = await syncApi.push(sent)
+          if (!inited || myEpoch !== syncEpoch) return
+          if (!resp || resp.code !== 200) throw new Error(`sync push code=${resp?.code}`)
+          if (Array.isArray(resp.rejected)) rejected.push(...resp.rejected)
+          if (Array.isArray(resp.conflicts) && resp.conflicts.length) {
+            adoptConflicts(resp.conflicts)
+          }
+        }
+        for (const s of sendable) {
+          if (chunk.length >= PUSH_CHUNK_SIZE
+            || (chunk.length > 0 && chunkBytes + s.valueBytes > PUSH_BATCH_BUDGET_BYTES)) {
+            await sendChunk()
+            if (!inited || myEpoch !== syncEpoch) return
+          }
+          chunk.push(s.ch)
+          chunkBytes += s.valueBytes
+        }
+        if (chunk.length) await sendChunk()
+        if (!inited || myEpoch !== syncEpoch) return
+        // 仅当在途期间本地未被新写覆写时才推进该键基线
+        for (const [k, raw] of built.docRaws) {
+          if (dirty.has(k)) continue
+          const cur = safeGetLs(k)
+          if (cur !== raw) continue
+          if (raw === null) knownContent.delete(k)
+          else knownContent.set(k, raw)
+        }
+        for (const [id, ts] of built.plPuts) {
+          if ((pushedPlStamps.get(id) || 0) < ts) pushedPlStamps.set(id, ts)
+        }
+        for (const id of built.plTombstones) pushedPlStamps.delete(id)
+        if (built.libIndexTs && metaTs(LIB_INDEX) < built.libIndexTs) {
+          stampMeta(LIB_INDEX, built.libIndexTs)
+        }
+        failStreak = 0
+        if (rejected.length) {
+          console.warn('[sync] 部分变更被服务端拒绝:',
+            rejected.map(r => r?.key ?? r).join(', '))
+        }
       }
-      for (const [id, ts] of built.plPuts) pushedPlStamps.set(id, ts)
-      for (const id of built.plTombstones) pushedPlStamps.delete(id)
-      if (built.libIndexTs) stampMeta(LIB_INDEX, built.libIndexTs)
-      failStreak = 0
-      // 服务端平局/本地落后留旧的项回包在 conflicts——采纳远端值落 LS。
-      // 回包形 {key,item:{key?,value,updatedAt,deleted,seq}}：item 内层 key
-      // 只是冗余可缺字段，一律以外层 c.key 为准铺平——直接喂 c.item 时
-      // 无 key 的项会被 applyRemoteItems 形状闸丢光，LWW 负方永久分叉
-      //（基线已推进、脏集已清，本地旧值永远等不到重判）
-      const adopted = []
-      for (const c of conflicts) {
-        if (!c || typeof c.key !== 'string') continue
-        const it = c.item
-        if (!it || typeof it !== 'object' || Array.isArray(it)) continue
-        adopted.push({ ...it, key: c.key })
-      }
-      applyRemoteItems(adopted)
-      if (rejected.length) {
-        // 硬拒项的基线已随本批推进、脏集已清——服务端硬拒（形状/大小闸）
-        // 重发必败，不再重试是刻意（告警留痕可追）
-        console.warn('[sync] 部分变更被服务端拒绝:',
-          rejected.map(r => r?.key ?? r).join(', '))
+    } catch (err) {
+      if (myEpoch !== syncEpoch) return
+      for (const k of batch) dirty.add(k)
+      if (isAuthRequiredError(err)) { pauseSyncOnAuthLoss(); return }
+      failStreak++
+      const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (failStreak - 1))
+      clearTimeout(retryTimer)
+      retryTimer = setTimeout(() => { retryTimer = null; void flushPush() }, delay)
+    } finally {
+      if (myEpoch === syncEpoch) {
+        flushing = false
+        flushingPromise = null
+        if (dirty.size && !flushTimer && !retryTimer) scheduleFlush()
       }
     }
-  } catch {
-    // 离线/401/404/网络错：脏集回收 + 指数退避；下次 markDirty 也会再试。
-    // 本地写已落 LS——同步只是叠加层，失败不回滚本地
-    for (const k of batch) dirty.add(k)
-    failStreak++
-    const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (failStreak - 1))
-    clearTimeout(retryTimer)
-    retryTimer = setTimeout(() => { retryTimer = null; void flushPush() }, delay)
-  } finally {
-    flushing = false
-    // 在途互踩窗收口：本趟在途期间新脏排到的防抖定时器触发时撞 flushing
-    // 闸早退——定时器已耗散，只复位不重排会把这批脏键停摆到下一写事件。
-    // retryTimer 在跑说明失败退避链已接管（catch 排了 retry），不抢；
-    // flushTimer 还在则说明在途期的写已自排下一趟，也不重复排
-    if (dirty.size && !flushTimer && !retryTimer) scheduleFlush()
-  }
+  })()
+  flushingPromise = run
+  return run
 }
 
 const scheduleFlush = () => {
@@ -694,7 +707,27 @@ const onSyncVisibility = () => {
   if (document.visibilityState === 'hidden') flushNow()
   else onSyncForeground()
 }
-const onSyncOnline = () => onSyncForeground()
+// 恢复联网：旁路 60s 节流，重置退避并立即拉取+推送积压脏键
+const onSyncOnline = () => {
+  if (!inited) return
+  failStreak = 0
+  clearTimeout(retryTimer); retryTimer = null
+  clearTimeout(pullRetryTimer); pullRetryTimer = null
+  if (!syncEvents) attachSyncEvents()
+  void pullFromServer()
+  if (dirty.size) flushNow()
+}
+// 跨 Tab 一致性：另一 Tab 修改 SYNC_META（含 plTomb 墓碑）或同步键时失效内存缓存并刷新订阅者
+const onCrossTabStorage = (e) => {
+  if (!inited) return
+  if (e.key === null || e.key === META_KEY) docMeta = null
+  if (e.key && SYNC_LS_KEYS.has(e.key)) {
+    const cur = safeGetLs(e.key)
+    if (cur === null) knownContent.delete(e.key)
+    else knownContent.set(e.key, cur)
+    dispatchApply(e.key)
+  }
+}
 
 // ── 实时失效通知（SSE /sync/events）──
 // initSync 成功后挂 EventSource：服务端同桶 push 落地即广播
@@ -799,6 +832,7 @@ export function initSync() {
   if (typeof window !== 'undefined') {
     window.addEventListener('pagehide', onSyncPageHide)
     window.addEventListener('online', onSyncOnline)
+    window.addEventListener('storage', onCrossTabStorage)
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onSyncVisibility)
@@ -816,11 +850,12 @@ export function initSync() {
   if (firstSync) {
     for (const k of SYNC_LS_KEYS) {
       if (safeGetLs(k) === null) continue
-      // doc 键必须有 LWW 写戳才出得了门（服务端拒非正数 ts）——存量键
-      // 盖极小戳 SEED_TS 而非「现在」：远端只要有真实戳就经 conflicts
-      // 回包采纳，陈旧本地值不得以首同步刻压死远端新值
       if (DOC_LS_KEYS.has(k) && !metaTs(k)) stampMeta(k, SEED_TS)
       dirty.add(k)
+    }
+    if (!metaTs(LIB_INDEX) && (safeGetLs(LS_KEYS.PLAYLISTS) !== null
+      || safeGetLs(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS) !== null)) {
+      stampMeta(LIB_INDEX, SEED_TS)
     }
   }
   // SETUP_DISMISSED 是白名单里唯一绕过钩子的写点（auth-state.js 裸 setItem，
@@ -840,6 +875,7 @@ export function initSync() {
 // 测试隔离/引擎复位：清脏集、订阅表、基线与计时器并摘掉写钩——
 // 生产路径只进 initSync，本函数是给 spec 用的逃生口
 export function resetSyncState() {
+  syncEpoch++
   inited = false
   dirty.clear()
   pendingWrites.clear()
@@ -851,6 +887,7 @@ export function resetSyncState() {
   futureTsWarned = false
   failStreak = 0
   flushing = false
+  flushingPromise = null
   pulling = null
   firstDirtyAt = 0
   libWriteAt = 0
@@ -864,6 +901,7 @@ export function resetSyncState() {
   if (typeof window !== 'undefined') {
     window.removeEventListener('pagehide', onSyncPageHide)
     window.removeEventListener('online', onSyncOnline)
+    window.removeEventListener('storage', onCrossTabStorage)
   }
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', onSyncVisibility)

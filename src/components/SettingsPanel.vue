@@ -251,6 +251,8 @@ export default {
     const afterSave = (r, keys) => {
       applyFields(r?.fields, keys)
       ai.value = r?.ai || ai.value
+      testGen++
+      testing.value = false
       testResult.value = null // 配置已变，旧测试结果不再对应
       // AI 启用态/caps 凭据是会话缓存——不落缓存失效，新配置要等刷新才生效
       aiApi.invalidateStatus()
@@ -259,6 +261,7 @@ export default {
     }
 
     const saveAi = async () => {
+      if (saving.value) return
       saving.value = true
       try {
         const patch = {
@@ -278,7 +281,7 @@ export default {
 
     const saveCookie = async (key) => {
       const v = cookieDrafts[key].trim()
-      if (!v) return
+      if (!v || saving.value) return
       saving.value = true
       try {
         const r = await settingsApi.save({ [key]: v })
@@ -291,6 +294,7 @@ export default {
     }
 
     const clearOverride = async (key) => {
+      if (saving.value) return
       saving.value = true
       try {
         const r = await settingsApi.save({ [key]: '' })
@@ -320,11 +324,11 @@ export default {
       } catch (e) {
         if (gen === testGen) testResult.value = { ok: false, message: apiErrorMessage(e) }
       } finally {
-        testing.value = false
+        if (gen === testGen) testing.value = false
       }
     }
-    // 输入一改旧结果即失效——避免「连接成功」挂在已改的配置下误导
-    watch([aiBase, aiKey, aiModelName], () => { testGen++; testResult.value = null })
+    // 输入一改旧结果即失效——避免「连接成功」挂在已改的配置下误导，同时解锁 testing 供立即重测
+    watch([aiBase, aiKey, aiModelName], () => { testGen++; testing.value = false; testResult.value = null })
     const testResultText = computed(() => {
       const r = testResult.value
       if (!r) return ''

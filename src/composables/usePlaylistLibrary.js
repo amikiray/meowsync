@@ -1,4 +1,4 @@
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { musicApi } from '../api/music.js'
 import { downloadsApi } from '../api/downloads.js'
 // /cover 惰性封面解析走统一 axios 实例——登录态部署需要 withCredentials 会话
@@ -263,6 +263,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
   // 重试，规格内行为）靠 memo 挡本轮重打；不写持久态，刷新自然复位。
   // 整轮静默：封面是增强不是阻塞，任何失败都不打扰 UI
   const qqCoverAsked = new Set()
+  let disposed = false
   const healMissingQqCovers = () => {
     // 收集闸与写回闸共用同一谓词：qq_ 前缀 + 非 custom + al 对象 + picUrl
     // 空。写回不拿扫描期捕获的引用——await 期间 applyRemoteLibrary 会
@@ -297,12 +298,13 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     let healedAny = false
     let next = 0
     const worker = async () => {
-      while (next < todo.length) {
+      while (!disposed && next < todo.length) {
         const [id, ne] = todo[next++]
         try {
           const data = await http.get('/cover', {
             params: { id, ...(ne ? { ne } : {}) }, timeout: 15000,
           })
+          if (disposed) return
           const cover = data?.cover
           if (typeof cover !== 'string' || !/^https?:\/\//i.test(cover)) continue
           // 官封伴随专辑名：非空串且曲 al.name 空同补「未知专辑」展示；
@@ -327,7 +329,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       // 簿记写收口与 healExternalAr 同款 PRESERVE_TS——封面回填是本地
       // 展示修复不是用户编辑，远端采纳路径顶掉 updatedAt 会拿愈合时刻
       // 参与 per-playlist LWW 竞争
-      if (healedAny) savePlaylistsToStorage(PRESERVE_TS)
+      if (!disposed && healedAny) savePlaylistsToStorage(PRESERVE_TS)
     }).catch(() => {})
   }
 
@@ -373,6 +375,20 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         const merged = { ...sel, ...hit }
         if (!hasOwn(hit, 'coverCustom')) delete merged.coverCustom
         selectedPlaylist.value = merged
+        // 同步刷新当前展示行表：防止后续拖拽/按歌手排序把远端新增曲覆盖抹掉
+        if (isLocalPlaylistId(hit.id)) {
+          songs.value = Array.isArray(hit.tracks) ? [...hit.tracks] : []
+        } else if (songs.value.length > 0 || (hit.addedTracks?.length ?? 0) > 0) {
+          const prevAddedIds = new Set((sel.addedTracks || []).map(t => String(t?.id)))
+          const removedSet = new Set((hit.removedTrackIds || []).map(String))
+          const baseRemote = songs.value.filter(t => t && !prevAddedIds.has(String(t.id)) && !removedSet.has(String(t.id)))
+          const baseIds = new Set(baseRemote.map(t => String(t.id)))
+          const nextAdded = (hit.addedTracks || []).filter(t => t && !baseIds.has(String(t.id)) && !removedSet.has(String(t.id)))
+          songs.value = applyTrackOrder(
+            [...baseRemote, ...nextAdded].map(t => applyTrackOverrides(t, hit.trackOverrides)),
+            hit.trackOrder
+          )
+        }
       } else {
         gates.select.invalidate()
         loadingSongs.value = false
@@ -392,7 +408,11 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     // 远端采纳后同样跑惰性封面回填——他端落下的 qq_ 空封面曲本端自愈
     healMissingQqCovers()
   }
-  onRemoteApply(PLAYLISTS_STORAGE_KEY, applyRemoteLibrary)
+  const unsubRemoteLibrary = onRemoteApply(PLAYLISTS_STORAGE_KEY, applyRemoteLibrary)
+  onBeforeUnmount(() => {
+    disposed = true
+    unsubRemoteLibrary?.()
+  })
 
   const addPlaylistToLibrary = async (playlist) => {
     try {
@@ -604,7 +624,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         // trackOrder/trackOverrides 同剥：陈旧快照经 merged 摊回库对象会回退
         // libPl 刚写入的新值（force 重选快照路径是未来的地雷引信）
         const { addedTracks: _a, removedTrackIds: _r, lastRemoteIds: _l, lastSyncedAt: _s,
-          trackOrder: _t, trackOverrides: _o, ...plBase } = playlist
+          trackOrder: _t, trackOverrides: _o, updatedAt: _u, ...plBase } = playlist
         const merged = { ...plBase, ...(fullPlaylist || {}) }
         const localDelta = addedTracks.length - keptRemoved.length
         if (localDelta) {
@@ -621,6 +641,12 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
           // libPl 可挡——丢了就是「本次同步消费一次墓碑，二次同步复活已删曲」
           merged.removedTrackIds = keptRemoved
           merged.addedTracks = addedTracks
+        } else {
+          // 选中态同步带上库对象最新覆盖字段，避免后续读取 selectedPlaylist 时丢同步态
+          if (libPl.removedTrackIds !== undefined) merged.removedTrackIds = libPl.removedTrackIds
+          if (libPl.addedTracks !== undefined) merged.addedTracks = libPl.addedTracks
+          if (libPl.trackOrder !== undefined) merged.trackOrder = libPl.trackOrder
+          if (libPl.trackOverrides !== undefined) merged.trackOverrides = libPl.trackOverrides
         }
         selectedPlaylist.value = merged
 
@@ -770,7 +796,9 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       const removed = libPl.removedTrackIds || []
       if (!removed.map(String).includes(sid)) libPl.removedTrackIds = [...removed, sid]
     }
-    libPl.trackCount = Math.max(0, (libPl.trackCount ?? songs.value.length) - 1)
+    libPl.trackCount = isLocalPlaylistId(libPl.id)
+      ? libPl.tracks.length
+      : Math.max(0, (libPl.trackCount ?? songs.value.length) - 1)
     songs.value = songs.value.filter(t => String(t.id) !== sid)
     if (selectedPlaylist.value !== libPl) {
       // 同追加：本地单浅拷贝带上刚滤好的 tracks；远端单只补计数

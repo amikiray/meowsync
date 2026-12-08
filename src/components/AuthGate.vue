@@ -79,13 +79,14 @@ export default {
       if (this.busy) return
       this.busy = true
       this.error = ''
+      let succeeded = false
       try {
         const body = this.effectiveSetup
           ? await authApi.setup(this.username, this.password)
           : await authApi.login(this.username, this.password)
         if (body?.code === 200) {
-          // 登录态确立后整页重载：以 cookie 重新走一遍初始化管线，
-          // 免去把 App.vue 的启动序列重构成可重入
+          // 登录态确立后整页重载：保持 busy=true 直到页面重载/卸载，防重复提交
+          succeeded = true
           this.$emit('authed')
           return
         }
@@ -98,7 +99,7 @@ export default {
         }
         this.error = apiErrorMessage(e)
       } finally {
-        this.busy = false
+        if (!succeeded) this.busy = false
       }
     }
   }

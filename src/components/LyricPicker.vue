@@ -237,6 +237,7 @@ export default {
     }
   },
   mounted() {
+    this._unmounted = false
     this._aborter = new AbortController()
     this._prevFocus = document.activeElement
     // 焦点先落窗体——Esc/↑↓ 键处理挂在 dialog 根的 @keydown（冒泡段）上
@@ -247,9 +248,13 @@ export default {
     this._onWinKeyCapture = (e) => {
       const d = this.$refs.dialogEl
       if (!d || d.contains(e.target)) return
+      // 让位更高层的确认/模态对话框（如 FeedbackHost alertdialog）及浏览器组合快捷键
+      if (e.target instanceof Element && e.target.closest('[role="alertdialog"], [role="dialog"]')) return
+      if (e.metaKey || e.ctrlKey || e.altKey || /^F\d+$/.test(e.key)) return
       // 冒泡屏蔽先行：漏出窗的键一律不放给 App 全局热键——Tab 也不例外
       // （屏蔽与是否消费是两事，消费与否由下面分支自决）
       e.stopPropagation()
+      if (e.isComposing || e.keyCode === 229) return
       // Tab 漏窗=回收进窗不是吞掉——键盘用户的回窗通道：点遮罩把焦点洗回
       // body（或 busy 期聚焦钮被 disable 掉焦）后，Tab 若也被吞死键盘就再
       // 回不到窗内（死锁）。不先 preventDefault——消费与否交 trap 内部判：
@@ -267,6 +272,7 @@ export default {
     this.load()
   },
   beforeUnmount() {
+    this._unmounted = true
     this._aborter?.abort()
     window.removeEventListener('keydown', this._onWinKeyCapture, true)
     this._prevFocus?.focus?.({ preventScroll: true })
@@ -432,10 +438,12 @@ export default {
       this.pickError = ''
       try {
         await musicApi.pickManualLyric({ id: this.song0.id, extId: c.extId, token: c.token })
+        if (this._unmounted) return
         toast(`已绑定 ${this.sourceBadge(c.source)} 词源`, 'success')
         this.$emit('applied', this.song0.id)
         this.$emit('close')
       } catch (e) {
+        if (this._unmounted) return
         const status = e?.response?.status ?? e?.bizCode
         if (status === 404) {
           this.pickError = '该词源已失效'
@@ -453,10 +461,12 @@ export default {
       this.pickError = ''
       try {
         await musicApi.clearManualLyric(this.song0.id)
+        if (this._unmounted) return
         toast('已恢复自动匹配', 'success')
         this.$emit('applied', this.song0.id)
         this.$emit('close')
       } catch (e) {
+        if (this._unmounted) return
         toast(apiErrorMessage(e), 'error')
       } finally {
         this.busy = false
@@ -497,10 +507,12 @@ export default {
       this.pickError = ''
       try {
         await musicApi.setManualLyric({ id: this.song0.id, lrc: this.entryText })
+        if (this._unmounted) return
         toast('已保存手动录入的歌词', 'success')
         this.$emit('applied', this.song0.id)
         this.$emit('close')
       } catch (e) {
+        if (this._unmounted) return
         const status = e?.response?.status ?? e?.bizCode
         if (status === 400) {
           this.pickError = apiErrorMessage(e)

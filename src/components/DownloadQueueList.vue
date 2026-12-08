@@ -59,13 +59,13 @@
         >
         <div class="dql-cover-wrap">
           <img
-            v-if="getQueueCover(queue) && !dqlCoverErrs.has(queue.id)"
+            v-if="getQueueCover(queue) && dqlCoverErrs.get(queue.id) !== getQueueCover(queue)"
             :src="getQueueCover(queue)"
             alt=""
             class="dql-cover"
             loading="lazy"
             decoding="async"
-            @error="dqlCoverErrs.add(queue.id)"
+            @error="dqlCoverErrs.set(queue.id, $event.target.getAttribute('src') || getQueueCover(queue))"
           />
           <div v-else class="dql-cover dql-cover--fb"><PixelIcon name="note" :size="18" /></div>
         </div>
@@ -105,66 +105,66 @@
         >
           <PixelIcon name="kebab" :size="15" />
         </button>
-
-        <Teleport to="body">
-          <div
-            v-if="openMenuId === queue.id"
-            class="pg-menu queue-menu"
-            role="menu"
-            aria-label="队列操作"
-            :style="getMenuPosition(queue.id)"
-            @keydown="cycleMenuItems"
-          >
-            <button
-              v-if="['pending', 'cancelled'].includes(queue.status)"
-              @click.stop="runQueueAction('start', queue.id)"
-              class="pg-menu-item"
-              role="menuitem"
-            >启动</button>
-            <button
-              v-if="queue.status === 'running'"
-              @click.stop="runQueueAction('pause', queue.id)"
-              class="pg-menu-item"
-              role="menuitem"
-            >暂停</button>
-            <button
-              v-if="queue.status === 'paused'"
-              @click.stop="runQueueAction('resume', queue.id)"
-              class="pg-menu-item"
-              role="menuitem"
-            >恢复</button>
-            <button
-              v-if="['pending', 'running', 'paused'].includes(queue.status)"
-              @click.stop="runQueueAction('cancel', queue.id)"
-              class="pg-menu-item"
-              role="menuitem"
-            >取消</button>
-            <button
-              @click.stop="runQueueAction('select', queue)"
-              class="pg-menu-item"
-              role="menuitem"
-            >详情</button>
-            <button
-              v-if="canRetry(queue)"
-              @click.stop="runQueueAction('retry', queue.id)"
-              class="pg-menu-item"
-              role="menuitem"
-            >重试</button>
-            <button
-              v-if="canDelete(queue)"
-              @click.stop="runQueueAction('delete', queue.id)"
-              class="pg-menu-item pg-menu-item--danger"
-              role="menuitem"
-            >删除</button>
-          </div>
-        </Teleport>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="openQueue"
+        class="pg-menu queue-menu"
+        role="menu"
+        aria-label="队列操作"
+        :style="getMenuPosition(openQueue.id)"
+        @keydown="cycleMenuItems"
+      >
+        <button
+          v-if="['pending', 'cancelled'].includes(openQueue.status)"
+          @click.stop="runQueueAction('start', openQueue.id)"
+          class="pg-menu-item"
+          role="menuitem"
+        >启动</button>
+        <button
+          v-if="openQueue.status === 'running'"
+          @click.stop="runQueueAction('pause', openQueue.id)"
+          class="pg-menu-item"
+          role="menuitem"
+        >暂停</button>
+        <button
+          v-if="openQueue.status === 'paused'"
+          @click.stop="runQueueAction('resume', openQueue.id)"
+          class="pg-menu-item"
+          role="menuitem"
+        >恢复</button>
+        <button
+          v-if="['pending', 'running', 'paused'].includes(openQueue.status)"
+          @click.stop="runQueueAction('cancel', openQueue.id)"
+          class="pg-menu-item"
+          role="menuitem"
+        >取消</button>
+        <button
+          @click.stop="runQueueAction('select', openQueue)"
+          class="pg-menu-item"
+          role="menuitem"
+        >详情</button>
+        <button
+          v-if="canRetry(openQueue)"
+          @click.stop="runQueueAction('retry', openQueue.id)"
+          class="pg-menu-item"
+          role="menuitem"
+        >重试</button>
+        <button
+          v-if="canDelete(openQueue)"
+          @click.stop="runQueueAction('delete', openQueue.id)"
+          class="pg-menu-item pg-menu-item--danger"
+          role="menuitem"
+        >删除</button>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script setup>
-import { onBeforeUnmount, reactive, ref, watch, nextTick } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch, nextTick } from 'vue'
 import { httpsCover } from '../lib/url'
 import { coverSizeUrl } from '../lib/song'
 import { queueStatusMeta, statusChipClass, queueProgress, queueStatusFilterOptions } from '../lib/downloadStatus.js'
@@ -202,9 +202,10 @@ const props = defineProps({
 const emit = defineEmits(['start', 'pause', 'resume', 'cancel', 'retry', 'delete', 'select', 'update:search-query', 'update:status-filter'])
 
 const openMenuId = ref(null)
+const openQueue = computed(() => openMenuId.value == null ? null : (props.queues.find(q => q.id === openMenuId.value) || null))
 const menuPosition = ref({ top: '0px', left: '0px' })
-// 封面 @error 簿记：裂图位换音符兜底格（HomeFeed coverErrs 同口径——按队列 id 记账）
-const dqlCoverErrs = reactive(new Set())
+// 封面 @error 簿记：按 (queueId -> failedSrc) 记账，coverImgUrl 换新后自动放行重绘
+const dqlCoverErrs = reactive(new Map())
 // 最近开菜单的 ⋯键本体——Esc 解散菜单时焦点归还它，不落 body
 let menuTriggerEl = null
 

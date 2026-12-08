@@ -195,18 +195,26 @@ watch(
   { immediate: true }
 )
 
+// 单次遍历按状态分桶，taskStats 直接派生自 groupedTasks（避免 7 次全量 .filter）
+const groupedTasks = computed(() => {
+  const failed = []
+  const downloading = []
+  const pending = []
+  const completed = []
+  for (const task of props.tasks) {
+    if (task.status === 'failed') failed.push(task)
+    else if (task.status === 'downloading') downloading.push(task)
+    else if (task.status === 'pending') pending.push(task)
+    else if (task.status === 'completed') completed.push(task)
+  }
+  return { failed, downloading, pending, completed }
+})
+
 const taskStats = computed(() => ({
   total: props.tasks.length,
-  downloading: props.tasks.filter(task => task.status === 'downloading').length,
-  completed: props.tasks.filter(task => task.status === 'completed').length,
-  failed: props.tasks.filter(task => task.status === 'failed').length
-}))
-
-const groupedTasks = computed(() => ({
-  failed: props.tasks.filter(task => task.status === 'failed'),
-  downloading: props.tasks.filter(task => task.status === 'downloading'),
-  pending: props.tasks.filter(task => task.status === 'pending'),
-  completed: props.tasks.filter(task => task.status === 'completed')
+  downloading: groupedTasks.value.downloading.length,
+  completed: groupedTasks.value.completed.length,
+  failed: groupedTasks.value.failed.length
 }))
 
 // 每组独立渐进渲染窗——大队列的 pending/completed 都可上千，全量渲卡。

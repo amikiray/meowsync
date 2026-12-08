@@ -9,7 +9,7 @@
       role="slider"
       aria-label="播放进度"
       :aria-valuenow="Math.round(seekProgress)"
-      :aria-valuetext="`${formatTime(currentTime)} / ${formatTime(duration)}`"
+      :aria-valuetext="`${formatTime(activeCurrentTime)} / ${formatTime(duration)}`"
       aria-valuemin="0"
       aria-valuemax="100"
       tabindex="0"
@@ -23,7 +23,7 @@
       @pointermove="onProgressPointerMove"
       @pointerup="onProgressPointerUp"
       @pointercancel="onProgressPointerCancel"
-      @lostpointercapture="onProgressPointerUp"
+      @lostpointercapture="onProgressLostCapture"
     >
       <div class="player-progress-fill bp-progress-fill" :style="{ '--p': seekProgress }"></div>
     </div>
@@ -48,7 +48,7 @@
             <img
               v-if="coverUrl"
               :src="httpsCover(coverUrl)"
-              :alt="`封面：${currentSong.name}`"
+              :alt="`封面：${currentSong?.name || ''}`"
               class="track-cover"
               :class="{ 'playing-animation': isPlaying }"
             />
@@ -108,7 +108,7 @@
           ><PixelIcon :name="playModeIcon" :size="20" /></button>
           <!-- YTM：time-info 在中列走带簇尾部（repeat 之后），不在右簇 -->
           <span class="player-time hidden lg:inline">
-            {{ formatTime(currentTime) }} / {{ formatTime(duration) }}
+            {{ formatTime(activeCurrentTime) }} / {{ formatTime(duration) }}
           </span>
         </div>
 
@@ -151,7 +151,7 @@
 </template>
 
 <script>
-import { ref, computed } from 'vue'
+import { ref, computed, inject } from 'vue'
 import { formatTime } from '../lib/format'
 import { songArtists, songThumbUrl } from '../lib/song'
 import { httpsCover } from '../lib/url'
@@ -171,7 +171,7 @@ export default {
     },
     currentTime: {
       type: Number,
-      default: 0
+      default: null
     },
     duration: {
       type: Number,
@@ -179,7 +179,7 @@ export default {
     },
     volume: {
       type: Number,
-      default: 0.5
+      default: 50
     },
     muted: {
       type: Boolean,
@@ -230,7 +230,10 @@ export default {
     // 底栏 ~50px 槽位走 CDN 缩略图（96 给 retina 档），不拉原始分辨率
     const coverUrl = computed(() => songThumbUrl(props.currentSong, 96))
 
-    // 进度条拖拽状态：按下期间 UI 播放在这里走，不跟随 props.currentTime 抢
+    const injectedCurrentTime = inject('playerCurrentTime', null)
+    const activeCurrentTime = computed(() => props.currentTime ?? injectedCurrentTime?.value ?? 0)
+
+    // 进度条拖拽状态：按下期间 UI 播放在这里走，不跟随 activeCurrentTime 抢
     const dragActive = ref(false)
     const dragProgress = ref(0)
     // 多指隔离：第二指 pointerdown 不得覆写进行中的拖拽（RemoteController 同款纪律）
@@ -238,7 +241,7 @@ export default {
 
     const seekProgress = computed(() => {
       if (dragActive.value) return dragProgress.value * 100
-      return props.duration ? (props.currentTime / props.duration) * 100 : 0
+      return props.duration ? (activeCurrentTime.value / props.duration) * 100 : 0
     })
 
     // 队尾判定：仅 list 顺序模式在队尾时禁「下一首」——loop 回卷 / single 自循环始终有效。
@@ -263,6 +266,7 @@ export default {
 
     const positionFromEvent = (e, bar) => {
       const rect = bar.getBoundingClientRect()
+      if (!rect.width) return dragProgress.value
       const x = e.clientX - rect.left
       return Math.min(1, Math.max(0, x / rect.width))
     }
@@ -275,7 +279,7 @@ export default {
 
     const nudgeSeek = (sec) => {
       if (!props.currentSong) return
-      const target = Math.max(0, Math.min(props.duration || 0, props.currentTime + sec))
+      const target = Math.max(0, Math.min(props.duration || 0, activeCurrentTime.value + sec))
       emit('seek', props.duration ? target / props.duration : 0)
     }
 
@@ -301,6 +305,14 @@ export default {
       emit('seek', positionFromEvent(e, e.currentTarget))
     }
 
+    // 失捕获（如切窗/手势中断）时事件 clientX 可能为 0：提交已知 dragProgress 而非跳回 00:00
+    const onProgressLostCapture = (e) => {
+      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
+      dragActive.value = false
+      dragPointerId.value = null
+      emit('seek', dragProgress.value)
+    }
+
     /* 浏览器接管手势（pan-y 竖滑起步）时只收拖拽态不 emit——
        用户本意是滚动页面，按触点位置 seek 是误操作 */
     const onProgressPointerCancel = (e) => {
@@ -314,6 +326,7 @@ export default {
       songArtists,
       httpsCover,
       coverUrl,
+      activeCurrentTime,
       seekProgress,
       atQueueEnd,
       atQueueStart,
@@ -323,6 +336,7 @@ export default {
       onProgressPointerDown,
       onProgressPointerMove,
       onProgressPointerUp,
+      onProgressLostCapture,
       onProgressPointerCancel
     }
   }

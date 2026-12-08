@@ -1,4 +1,4 @@
-import api, { API_BASE_URL, downloadTokenHeaders } from './http.js'
+import api, { API_BASE_URL, downloadTokenHeaders, checkAuthGateResponse } from './http.js'
 import { httpsCover } from '../lib/url.js'
 import { parseLrc, lrcOffsetSec, mergeTranslations as mergeLrcTranslations, neteaseLyricBody } from '../shared/lrc.js'
 
@@ -21,14 +21,20 @@ function isRetryable(error) {
   return !(status >= 400 && status < 500)
 }
 
-async function withRetry(fn, retries = RETRY_COUNT) {
+async function withRetry(fn, retries = RETRY_COUNT, signal = null) {
   for (let i = 0; i < retries; i++) {
     try {
       return await fn()
     } catch (error) {
-      if (isAbortError(error) || !isRetryable(error) || i === retries - 1) throw error
-      console.warn(`请求失败，${RETRY_DELAY}ms 后重试 (${i + 1}/${retries})`, error.message)
-      await new Promise(resolve => setTimeout(resolve, RETRY_DELAY * (i + 1)))
+      if (isAbortError(error) || signal?.aborted || !isRetryable(error) || i === retries - 1) throw error
+      const waitMs = RETRY_DELAY * (i + 1)
+      console.warn(`请求失败，${waitMs}ms 后重试 (${i + 1}/${retries})`, error.message)
+      await new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(error); return }
+        const onAbort = () => { clearTimeout(t); reject(error) }
+        const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, waitMs)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
     }
   }
 }
@@ -260,13 +266,17 @@ export const musicApi = {
     // 兼容 auth-gate 收编的 ?url= 兜底
     // [/?] 双形态都算已代理：/t/<token>（vault 链）与 ?url=（旧壳/调试通道）——
     // 防未来 vault→query 形态漂移时套出代理包代理的双包坏链
-    const alreadyProxied = /\/audio-proxy[/?]/.test(downloadData.url)
+    const alreadyProxied = downloadData.url.startsWith('/audio-proxy/')
+      || downloadData.url.startsWith('/audio-proxy?')
+      || (API_BASE_URL && (downloadData.url.startsWith(`${API_BASE_URL}/audio-proxy/`)
+        || downloadData.url.startsWith(`${API_BASE_URL}/audio-proxy?`)))
     const proxyUrl = alreadyProxied ? downloadData.url
       : `${API_BASE_URL}/audio-proxy?url=${encodeURIComponent(downloadData.url)}`
     const blobResponse = await fetch(proxyUrl, {
       credentials: 'same-origin',
       signal: AbortSignal.timeout(BLOB_FETCH_TIMEOUT_MS)
     })
+    checkAuthGateResponse(blobResponse.status, blobResponse.headers?.get?.('x-ms-auth'), proxyUrl)
     if (!blobResponse.ok) {
       // 服务端错误体是 {code,message}——「请求太频繁」/「stream token expired」
       // 这类具体原因上屏好过裸状态码（与 saveStreamAsFile 同口径）。
@@ -1009,9 +1019,9 @@ export const musicApi = {
 
   // QQ 歌单详情（disstid → 归一曲目列表，导入本地歌单用）：
   // 服务端 200 条/页串行拉取上限 ~75s——客户端上限 90s 不早退
-  getQQPlaylist: async (id) => {
+  getQQPlaylist: async (id, abortSignal = null) => {
     const response = await api.get('/qq/playlist', {
-      params: { id }, timeout: 90000
+      params: { id }, timeout: 90000, signal: abortSignal
     }).catch(err => {
       if (err?.response?.data?.message) throw resolveRethrow(err)
       throw err
@@ -1022,20 +1032,22 @@ export const musicApi = {
   }
 }
 
-// QQ 登录态惰性单飞（会话级 memo）：QQ 上游已关匿名取流后，qq 死腿终态
-// 文案分档（「明确未配 Cookie→可操作指引」）与引导 toast 共用这一判据——
-// 裸打会让每首 qq 曲多发一跳 /qq/status。
-// 返回 true/false/null：false=服务端明确回未配凭据；null=探测失败/回包
-// 缺 loggedIn 字段（getQqStatus 已归 null）或调用整体抛错（尾部 catch
-// 兜底）——消费面把 null 当「可能有登录态」归通用终态句：谎报配置指引
-// 比少报更误导。
-// 缓存语义=会话级：中途配上 Cookie 后须经下方 qqStatusReset 复位重探
-// （caps.js refreshServerCaps 已挂接——设置页存凭据即清）；不 reset 则
-// 终态分档吃旧值到整页刷新
 let qqStatusPromise = null
-export const qqLoggedIn = () => qqStatusPromise ??= musicApi.getQqStatus()
-  .then(r => r.loggedIn)
-  .catch(() => null)
+export const qqLoggedIn = () => {
+  if (!qqStatusPromise) {
+    qqStatusPromise = musicApi.getQqStatus()
+      .then(r => {
+        // 探测失败（loggedIn===null）不永久缓存，下次调用允许重新探测
+        if (r?.loggedIn === null) qqStatusPromise = null
+        return r?.loggedIn ?? null
+      })
+      .catch(() => {
+        qqStatusPromise = null
+        return null
+      })
+  }
+  return qqStatusPromise
+}
 
 // 凭据变更复位口：QQ_COOKIE 保存/清除后本 memo 不自动失效——caps.js
 // refreshServerCaps（设置页存凭据的统一刷新口）挂接清缓存，下跳
@@ -1075,6 +1087,7 @@ async function saveStreamAsFile(url, fileName) {
     headers: downloadTokenHeaders(),
     signal: AbortSignal.timeout(BLOB_FETCH_TIMEOUT_MS)
   })
+  checkAuthGateResponse(resp.status, resp.headers?.get?.('x-ms-auth'), url)
   if (!resp.ok) {
     // 服务端错误体是 {code,message}——「该视频没有可代理的音频流」这类
     // 具体原因上屏好过裸状态码。不带「下载失败:」前缀——toast 层固定补，防双显

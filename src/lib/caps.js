@@ -13,12 +13,15 @@ export async function loadServerCaps() {
   loaded = true
   const seq = capsSeq
   try {
-    const caps = { qq: await musicApi.getQqStatus() }
-    if (seq === capsSeq) serverCaps.value = caps
+    const qq = await musicApi.getQqStatus()
+    // getQqStatus 内部吞错并返回 { loggedIn: null }：null 表示探测失败，
+    // 必须释放 loaded 锁避免首探瞬断导致 QQ VIP 曲目整会话被误隐藏
+    if (qq?.loggedIn === null) {
+      if (seq === capsSeq) loaded = false
+      return
+    }
+    if (seq === capsSeq) serverCaps.value = { qq }
   } catch {
-    // 保守默认 + 释闩：初载失败（网络抖/服务未起）不该把闩咬死整会话——
-    // 否则 QQ 凭据态永久按无凭据保守，vip 曲被误隐到刷新。seq 失配
-    // 说明 refresh 已换代接管在途请求，闩归它处置，本代不插手
     if (seq === capsSeq) loaded = false
   }
 }

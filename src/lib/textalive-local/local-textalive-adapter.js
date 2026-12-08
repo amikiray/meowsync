@@ -529,6 +529,10 @@ export function createLocalTextAliveVideo(lines = [], durationSeconds = 0) {
     })
   })
 
+  // 重叠/快节奏歌词下，前一行尾部词块 startTime 可能大于下一行首词块 startTime；
+  // 稳定按 startTime 升序排齐，保证 canvas-manager 的单调滑窗不把已开唱的下一行挡在区间外
+  chars.sort((a, b) => a.startTime - b.startTime)
+
   for (let i = 0; i < chars.length - 1; i += 1) {
     chars[i].next = chars[i + 1]
   }

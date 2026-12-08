@@ -1,4 +1,4 @@
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { musicApi } from '../api/music.js'
 import { apiErrorMessage } from '../api/http.js'
 import { toast, toastDismiss } from '../lib/feedback.js'
@@ -163,8 +163,13 @@ export function useAddToPlaylist({
 
   // 目标单失活（selectPlaylist catch 置 null / popstate 换单）→ 弹窗语义目标
   // 消失，关窗防「标题空白 + 加到意外单」
-  watch(selectedPlaylist, (v) => {
-    if (!v && songPickerOpen.value) closeSongPicker()
+  watch(selectedPlaylist, (v, prev) => {
+    if (songPickerOpen.value && (!v || (prev && String(v.id) !== String(prev.id)))) closeSongPicker()
+  })
+
+  onBeforeUnmount(() => {
+    pickerAbort?.abort()
+    pickerAbort = null
   })
 
   // Esc 由 onGlobalKeydown 统一冻结；焦点归还与 atp 同款
@@ -202,13 +207,14 @@ export function useAddToPlaylist({
       }
       if (!libPl) { toast('歌单入库失败，无法添加', 'error'); return }
       const res = appendSongToLibraryPlaylist(libPl, song)
+      const sameTarget = String(selectedPlaylist.value?.id) === String(plId)
       if (res === 'exists') {
-        songPickerAdded.value = new Set([...songPickerAdded.value, sid])
-        if (songPickerOpen.value) toast(`「${song.name}」已在《${libPl.name}》里`, 'info')
+        if (sameTarget) songPickerAdded.value = new Set([...songPickerAdded.value, sid])
+        if (songPickerOpen.value && sameTarget) toast(`「${song.name}」已在《${libPl.name}》里`, 'info')
       } else if (res === 'added' || res === 'restored') {
-        songPickerAdded.value = new Set([...songPickerAdded.value, sid])
-        if (songPickerOpen.value) toast(`${collected ? '已收藏歌单，' : ''}已加入《${libPl.name}》`, 'success')
-      } else if (songPickerOpen.value) {
+        if (sameTarget) songPickerAdded.value = new Set([...songPickerAdded.value, sid])
+        if (songPickerOpen.value && sameTarget) toast(`${collected ? '已收藏歌单，' : ''}已加入《${libPl.name}》`, 'success')
+      } else if (songPickerOpen.value && sameTarget) {
         toast('这首歌无法加入歌单', 'error')
       }
     } finally {
@@ -296,7 +302,8 @@ export function useAddToPlaylist({
       if (/^(?:netease|163|wy)[:：]/i.test(q)) {
         const kw = q.replace(/^(?:netease|163|wy)[:：]/i, '').trim()
         if (!kw) return
-        const list = await musicApi.searchSongs(kw, 30)
+        if (!pickerAbort || pickerAbort.signal.aborted) pickerAbort = new AbortController()
+        const list = await musicApi.searchSongs(kw, 30, pickerAbort.signal)
         if (!gates.picker.isCurrent(mySeq) || !songPickerOpen.value) return
         songPickerResults.value = list || []
         if (!list?.length) toast('没有找到相关歌曲', 'info')
@@ -477,7 +484,8 @@ export function useAddToPlaylist({
           return
         }
         // 歌曲 ID 是单一目标——直加。getSongDetail 未命中抛错走 catch
-        const song = await musicApi.getSongDetail(songId)
+        if (!pickerAbort || pickerAbort.signal.aborted) pickerAbort = new AbortController()
+        const song = await musicApi.getSongDetail(songId, pickerAbort.signal)
         if (!gates.picker.isCurrent(mySeq) || !songPickerOpen.value) return
         await resolveToPickedSong(song)
         return
@@ -515,7 +523,8 @@ export function useAddToPlaylist({
         if (!songPickerResults.value.length) toast('B 站没有找到相关歌曲', 'info')
         return
       }
-      const list = await musicApi.searchSongs(q, 30)
+      if (!pickerAbort || pickerAbort.signal.aborted) pickerAbort = new AbortController()
+      const list = await musicApi.searchSongs(q, 30, pickerAbort.signal)
       if (!gates.picker.isCurrent(mySeq) || !songPickerOpen.value) return
       songPickerResults.value = list || []
       if (!list?.length) toast('没有找到相关歌曲', 'info')

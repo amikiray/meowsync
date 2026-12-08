@@ -586,7 +586,7 @@
 </template>
 
 <script>
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, inject } from 'vue'
 import { useVirtualList, dividerPadAdjust, dividerRowShift } from '../composables/useVirtualList.js'
 import { useStageCover } from '../composables/useStageCover.js'
 import { readScrollMem, writeScrollMem, restoreScrollTop } from '../lib/scroll-mem'
@@ -622,7 +622,7 @@ export default {
     currentSong: { type: Object, default: null },
     isPlaying: { type: Boolean, default: false },
     // 音频时钟（秒，RAF 更新）——外部导入曲视频模式的画面以此锚定做漂移校正
-    currentTime: { type: Number, default: 0 },
+    currentTime: { type: Number, default: null },
     songSwitching: { type: Boolean, default: false },
     queue: { type: Array, default: () => [] },
     queueTitle: { type: String, default: '' },
@@ -661,6 +661,8 @@ export default {
     'lyric-fetch', 'lyric-align', 'download-song'
   ],
   setup(props, { emit }) {
+    const injectedCurrentTime = inject('playerCurrentTime', null)
+    const activeCurrentTime = computed(() => props.currentTime ?? injectedCurrentTime?.value ?? 0)
     const queueContainer = ref(null)
     const lyricContainer = ref(null)
     const viewEl = ref(null)
@@ -687,7 +689,10 @@ export default {
       scrollRestoreCancels.forEach(fn => fn?.()) // 等待窗内卸载即停轮询
       writeScrollMem('watch:view', { top: viewEl.value?.scrollTop ?? 0 })
       writeScrollMem('watch:main', { top: mainColEl.value?.scrollTop ?? 0 })
-      writeScrollMem('watch:related', { top: relatedEl.value?.scrollTop ?? 0 })
+      // 仅在相关栏可见时记录其滚动位，避免在队列/歌词 tab 卸载时用 0 覆写历史位置
+      if (props.tab === 'related' && relatedEl.value) {
+        writeScrollMem('watch:related', { top: relatedEl.value.scrollTop })
+      }
     })
 
     // 待播队列真虚拟滚动：滑窗替代前缀窗——队列可达千曲规模（快照自
@@ -849,10 +854,11 @@ export default {
       const rowH = diffs.length
         ? diffs[diffs.length >> 1]
         : (draggedRow ? draggedRow.getBoundingClientRect().height : 0)
-      const total = props.queue.length
 
       const onMove = (e) => {
         if (e.pointerId !== pid || dragIndex.value === -1 || !rowH) return
+        const total = props.queue.length
+        if (total <= 0) return
         const cTop = container.getBoundingClientRect().top
         const y = e.clientY - cTop + container.scrollTop
         // 换算原点 = 顶 spacer（bindQueueAnchor 锚位）顶缘的滚动坐标——锚
@@ -1044,6 +1050,7 @@ export default {
     let touchStartY = 0
     const onWatchTouchStart = (e) => { touchStartY = e.targetTouches?.[0]?.clientY ?? 0 }
     const pauseLyricFollow = (e) => {
+      if (props.tab !== 'lyrics') return
       if (isScrollport(lyricContainer.value) && !lyricContainer.value.contains(e.target)) return
       if (e.type === 'touchmove'
         && Math.abs((e.targetTouches?.[0]?.clientY ?? touchStartY) - touchStartY) < SWIPE_SLOP_PX) return
@@ -1148,17 +1155,17 @@ export default {
       if (v) v.pause()
     }
     if (typeof window !== 'undefined') {
-      window.addEventListener('fullscreenchange', onFullscreenChange)
-      window.addEventListener('webkitfullscreenchange', onFullscreenChange)
-      window.addEventListener('fullscreenerror', onFullscreenError)
-      window.addEventListener('webkitfullscreenerror', onFullscreenError)
+      document.addEventListener('fullscreenchange', onFullscreenChange)
+      document.addEventListener('webkitfullscreenchange', onFullscreenChange)
+      document.addEventListener('fullscreenerror', onFullscreenError)
+      document.addEventListener('webkitfullscreenerror', onFullscreenError)
       window.addEventListener('keydown', onFsKey)
       document.addEventListener('visibilitychange', onVis)
       onBeforeUnmount(() => {
-        window.removeEventListener('fullscreenchange', onFullscreenChange)
-        window.removeEventListener('webkitfullscreenchange', onFullscreenChange)
-        window.removeEventListener('fullscreenerror', onFullscreenError)
-        window.removeEventListener('webkitfullscreenerror', onFullscreenError)
+        document.removeEventListener('fullscreenchange', onFullscreenChange)
+        document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
+        document.removeEventListener('fullscreenerror', onFullscreenError)
+        document.removeEventListener('webkitfullscreenerror', onFullscreenError)
         clearTimeout(controlsHideTimer)
         clearTimeout(mediaRetryTimer)
         activeDragEnd?.() // 拖拽中卸载：摘 window 指针监听
@@ -1281,6 +1288,9 @@ export default {
     // 队列/相关行缩略图 error 记黑集（key=行 key）——403/坏源图换
     // fallback 音符壳并不再重试请求；Set 直接存 reactive 模板可直读
     const thumbErrs = ref(new Set())
+    watch(() => props.queue, () => {
+      if (thumbErrs.value.size > 500) thumbErrs.value.clear()
+    })
     // 有无「确定可放」的视频源：bv 对象稿按 hasVideo、裸 bv_ id（缺对象
     // 老行）乐观放行（mediaVideoUrl 同口径——BV 号在 id 即视频稿）、yt 有
     // videoId 即计入（在线位经 YT_PROXY 恢复后与 bv 同口径乐观，裸 yt_ id
@@ -1528,12 +1538,13 @@ export default {
       // （ended 元素 play 会从头重播再 ended，每帧一遍是风暴）、不重发
       // 不可达 seek。回拖音频到流尾内即解锁（比较基准是 seekEnd 而非
       // duration——duration 元数据可能虚高）
-      const atTail = props.currentTime >= seekEnd
+      const curTime = activeCurrentTime.value
+      const atTail = curTime >= seekEnd
         && (v.ended || v.currentTime >= seekEnd - VIDEO_DRIFT_SEC)
       if (props.isPlaying && v.paused && !mediaPlayTrying && !atTail) {
         tryMediaPlay(v)
       } else if (!props.isPlaying && !v.paused) v.pause()
-      const target = Math.min(props.currentTime, dur)
+      const target = Math.min(curTime, dur)
       // 卡顿期赋值 currentTime 会中止拉取并重启解码器，每次完成立刻又落后，逐帧重 seek 打满 CPU。
       // 已在 seeking 时不叠；画面已能续播后的校正最多 2s 一次。
       if (!v.seeking && !atTail && v.readyState >= 3
@@ -1545,22 +1556,37 @@ export default {
         }
       }
     }
-    watch(() => props.currentTime, syncMediaVideo)
+    watch(activeCurrentTime, syncMediaVideo)
     watch(() => props.isPlaying, syncMediaVideo)
     // 切歌/开关视频时 src 变化或元素重建——等到新 metadata 落地再对齐时钟，
     // 避免对空 player 空 seek；监听键含 mediaVideoUrl——同曲换源（本地档
     // 解码失败回落在线流）active/key 都不变，但新资源要从 0 起播需重对齐
     // immediate 覆盖挂载瞬间条件已满足的情形（syncMediaVideo 也兜底）
-    watch([mediaVideoActive, mediaVideoKey, mediaVideoUrl], async () => {
+    watch([mediaVideoActive, mediaVideoKey, mediaVideoUrl], async (_val, _old, onCleanup) => {
       if (!mediaVideoActive.value) return
+      let cancelled = false
+      let removeMetaListener = null
+      onCleanup(() => {
+        cancelled = true
+        removeMetaListener?.()
+        removeMetaListener = null
+      })
       pokeControls() // 重挂（沉浸层关/切歌/开关视频）亮一轮控件，沿用自隐计时
       await nextTick()
+      if (cancelled) return
       const v = mediaVideoRef.value
       if (!v) return
       mediaPlayTrying = false // 新元素不继承旧元素可能永不 settle 的 play 闩
-      const align = () => { v.currentTime = props.currentTime }
+      const align = () => {
+        if (cancelled) return
+        const dur = Number.isFinite(v.duration) ? v.duration : Infinity
+        v.currentTime = Math.min(activeCurrentTime.value, dur)
+      }
       if (v.readyState >= 1) align()
-      else v.addEventListener('loadedmetadata', align, { once: true })
+      else {
+        v.addEventListener('loadedmetadata', align, { once: true })
+        removeMetaListener = () => v.removeEventListener('loadedmetadata', align)
+      }
       // hidden 闸：后台 tab 里换曲/重挂不许起播——静音视频后台自走=整首白烧
       // 流+解码；align 照常（seek 静默无流损），回前台由 onVis→syncMediaVideo 续播
       if (props.isPlaying && !document.hidden) tryMediaPlay(v)
@@ -1700,6 +1726,12 @@ export default {
         .then(m => m.notifyUnlockManualChange?.(songId))
         .catch(() => {})
     }
+    watch(() => props.currentSong, (s) => {
+      if (!s) {
+        lyricPickerOpen.value = false
+        sourcePickerOpen.value = false
+      }
+    })
 
     onMounted(() => {
       document.addEventListener('pointerdown', onMenuDocPointerDown)

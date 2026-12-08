@@ -167,6 +167,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
         return
       }
 
+      closeDownloadMenu()
       try {
         serverDownloadingStates.value[song.id] = true
         await downloadsApi.deleteSongDownload(ownerPlaylistId, song.id)
@@ -183,11 +184,12 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
         // 在途标记无条件复位：它按 songId 记到请求结算为止——切走歌单
         // 也要清，否则残留成永久「下载中」
         serverDownloadingStates.value[song.id] = false
-        closeDownloadMenu()
       }
     } else {
       // 下载到服务器：提交即返回任务行，终态靠状态轮询（不再同步挂起 HTTP——
       // 长下载不会被反代/浏览器超时切断，重试也不会撞出脏响应）
+      // 点击即关菜单（与 downloadSongDirect 同口径），避免分钟级轮询收尾误关用户新开的别曲菜单
+      closeDownloadMenu()
       try {
         serverDownloadingStates.value[song.id] = true
         // 两处判定都锚定 ownerPlaylistId（进入时捕获的 id）而非活 computed
@@ -222,15 +224,20 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
           // 终态，切回仍「下载中」；状态写/toast 仍由 stillCurrent 单独把守
           while (!viewDisposed && Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 1500))
+            if (viewDisposed) return
             let stData
             try {
               const st = await downloadsApi.getSongDownloadStatus(ownerPlaylistId, song.id)
               stData = st?.data
-              pollErrors = 0
             } catch (pollErr) {
               if (++pollErrors >= 3) throw pollErr
               continue
             }
+            if (stData == null) {
+              if (++pollErrors >= 3) throw new Error('下载状态响应异常')
+              continue
+            }
+            pollErrors = 0
             if (stData?.downloaded) {
               terminal = 'completed'
               break
@@ -269,7 +276,6 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
       } finally {
         // 在途标记无条件复位（与删除分支同口径）——按 songId 记到结算为止
         serverDownloadingStates.value[song.id] = false
-        closeDownloadMenu()
       }
     }
   }
@@ -277,21 +283,19 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
   // 「下载视频到服务器」= 同一生命周期，只多传 wantVideo
   const downloadServerVideo = (song) => toggleServerDownload(song, true)
 
-  // 监听歌曲列表/歌单变化，自动查询状态；切歌单先清旧状态防止串标
-  watch(() => props.selectedPlaylist?.id, () => {
-    serverDownloadedStates.value = {}
-    // 在途标记不清：按 songId 跟随任务到终态——切回仍显「下载中」，
-    // 重复下载入口被在途守卫挡住（轮询跨切单续跑，finally 负责复位）
-    closeDownloadMenu() // 菜单目标已随歌单失效，不留悬空菜单
-    checkAllSongsDownloadStatus()
-  })
-
-  // 成员指纹闸：状态映射按 songId 键控与顺序无关——纯重排（同 id 集新引用，
-  // 如歌单排序模式每次位移都重赋值）不该触发整表重拉。sort 拷贝不改原数组
+  // 合并监听歌单与曲目成员指纹：同 tick 内歌单切换+曲目变更只触发一次 listTasks，
+  // 避免重复拉取；纯重排（同 id 集新引用）仍被指纹挡住
+  let lastPlaylistId = props.selectedPlaylist?.id
   let lastSongsFingerprint = ''
-  watch(() => props.songs, (list) => {
-    const fp = (list || []).map(t => String(t?.id)).sort().join(',')
-    if (fp === lastSongsFingerprint) return
+  watch([() => props.selectedPlaylist?.id, () => props.songs], ([plId, list]) => {
+    const plChanged = String(plId ?? '') !== String(lastPlaylistId ?? '')
+    if (plChanged) {
+      lastPlaylistId = plId
+      serverDownloadedStates.value = {}
+      closeDownloadMenu() // 菜单目标已随歌单失效，不留悬空菜单
+    }
+    const fp = `${plId ?? ''}|${(list || []).map(t => String(t?.id)).sort().join(',')}`
+    if (!plChanged && fp === lastSongsFingerprint) return
     lastSongsFingerprint = fp
     checkAllSongsDownloadStatus()
   }, { immediate: true })

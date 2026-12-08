@@ -16,23 +16,24 @@ export const relatedSourceOf = (song) => {
   return 'netease'
 }
 
-const firstArtistOf = (song) => (song?.ar || song?.artists || [])[0]?.name
+const firstArtistOf = (song) => {
+  const list = Array.isArray(song?.ar) && song.ar.length
+    ? song.ar
+    : (Array.isArray(song?.artists) ? song.artists : [])
+  const first = list[0]
+  return typeof first === 'string' ? first : first?.name
+}
 
-// 相关拉取：返回 { source, items }；缺料返回 null = 该曲无相关面——
-// bv_/yt_ 解不出源凭据（id 即凭据，理论不可达但兜脏数据）、qq_/数值曲
-// 无首艺人、QQ 侧哨兵艺人。调用方按空集刊出且不回落错源（bv_ 曲拿 UP
-// 主名搜网易云曲库得到的是假相关）。
-// 种曲剔除收在本层：上游相似接口可能把种曲本体混进结果——bv 按解出
-// bvid 比对（种曲 bv_X_p2 多P形态的回包常带 bv_X P1 本体，整 id 比对
-// 会漏），yt 按 videoId，qq/netease 按整 id
-export const relatedFetch = async (song) => {
+export const relatedFetch = async (song, abortSignal = null) => {
   if (song?.id == null) return null
   const seedId = String(song.id)
   const source = relatedSourceOf(song)
   if (source === 'bili') {
     const bvid = song.bilibili?.bvid || BV_TRACK_ID_RE.exec(seedId)?.[1]
     if (!bvid) return null
-    const r = await musicApi.getBiliRelated(bvid)
+    const r = abortSignal
+      ? await musicApi.getBiliRelated(bvid, abortSignal)
+      : await musicApi.getBiliRelated(bvid)
     return {
       source,
       items: (r?.items || []).map(buildBilibiliSong)
@@ -42,7 +43,9 @@ export const relatedFetch = async (song) => {
   if (source === 'yt') {
     const videoId = song.youtube?.videoId || YT_TRACK_ID_RE.exec(seedId)?.[1]
     if (!videoId) return null
-    const r = await musicApi.getYouTubeRelated(videoId)
+    const r = abortSignal
+      ? await musicApi.getYouTubeRelated(videoId, abortSignal)
+      : await musicApi.getYouTubeRelated(videoId)
     return {
       source,
       items: (r?.items || []).map(buildYouTubeSong)
@@ -50,13 +53,10 @@ export const relatedFetch = async (song) => {
     }
   }
   const artist = firstArtistOf(song)
-  // qq_ 上游相似匿名全拒 → 按首艺人搜 QQ 曲库（服务端降级口径的前端对应面）；
-  // 其余（网易云数值/file_）照旧网易云艺人搜索。buildQQSong 的无艺人兜底
-  // 哨兵（QQ_ARTIST_FALLBACK）拿去做搜索词必返垃圾——同字面量判拒
   if (!artist || (source === 'qq' && artist === QQ_ARTIST_FALLBACK)) return null
   const items = source === 'qq'
-    ? ((await musicApi.searchQQSongs(artist, { limit: 15, page: 1 }))?.songs || []).map(buildQQSong)
-    : await musicApi.searchSongs(artist, 15)
+    ? ((await musicApi.searchQQSongs(artist, abortSignal ? { limit: 15, page: 1, signal: abortSignal } : { limit: 15, page: 1 }))?.songs || []).map(buildQQSong)
+    : (abortSignal ? await musicApi.searchSongs(artist, 15, abortSignal) : await musicApi.searchSongs(artist, 15))
   return {
     source,
     items: (items || []).filter(s => s?.id != null && String(s.id) !== seedId),

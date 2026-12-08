@@ -50,6 +50,10 @@ const pickFor = (ch) => {
   return pool[Math.random() * pool.length | 0]
 }
 
+// 模块级单例：避免每个 GlitchText 实例重复创建 Intl.Segmenter 与正则
+const CJK = /[\u2E80-\u2FDF\u3005-\u303B\u3040-\u30FF\u31A0-\u31BF\u31C0-\u31EF\u31F0-\u31FF\u3100-\u312F\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u1100-\u11FF\uFF66-\uFF9F\uFF01-\uFF65\uFFE0-\uFFE6]|[\u{20000}-\u{2FA1F}]/u
+const grapheme = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
 export default {
   name: 'GlitchText',
   props: {
@@ -59,14 +63,7 @@ export default {
     ambient: { type: Boolean, default: true }
   },
   setup(props) {
-    // 按「断行单元」分词：字素簇粒度（Intl.Segmenter——ZWJ emoji/肤色修饰/
-    // 组合符保持整簇，腐蚀不落半字符）；CJK 系（汉字/假名/谚文/注音/增补
-    // 平面）逐字独立 token 可字间断行，长东亚标题不被 nowrap 顶住溢出；
-    // 空白符（含全角空格）不入腐蚀池：累加进前 token 的 gap 原样渲染；
-    // 行首无前 token 时落成 chars 为空的 gap-only token——渲染空
-    // .glitch-word + gap 文本保空白，空 chars 不产生 corruptible 键
-    const CJK = /[\u2E80-\u2FDF\u3005-\u303B\u3040-\u30FF\u31A0-\u31BF\u31C0-\u31EF\u31F0-\u31FF\u3100-\u312F\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u1100-\u11FF\uFF66-\uFF9F\uFF01-\uFF65\uFFE0-\uFFE6]|[\u{20000}-\u{2FA1F}]/u
-    const grapheme = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    // 按「断行单元」分词（共享模块级 CJK 与 Intl.Segmenter）
     const words = computed(() => {
       const out = []
       let buf = [] // 连续非 CJK 字素簇 → 一个 Latin 词 token（nowrap 保词形）

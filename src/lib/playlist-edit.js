@@ -59,13 +59,15 @@ export function acceptCoverUrl(raw) {
   const url = raw.trim()
   if (!url) return { ok: false, reason: 'empty' }
   if (url.length > 500) return { ok: false, reason: 'too-long' }
-  if (/\s/.test(url)) return { ok: false, reason: 'bad' }
+  if (/[\s\\]/.test(url)) return { ok: false, reason: 'bad' }
   if (url.startsWith('//')) return { ok: false, reason: 'bad' }
   const parsed = parseCoverInput(url)
   if (!parsed) return { ok: false, reason: 'bad' }
   const { relative, parsed: u } = parsed
-  // 工件地址：相对形，或任意主机/端口的 http(s)（开发端口在这条上放行）
-  if (isLocalFileCover(u) && (relative || u.protocol === 'http:' || u.protocol === 'https:')) {
+  if (relative && u.host !== 'cover-parse.invalid') return { ok: false, reason: 'bad' }
+  // 工件地址：相对形，或无凭据的 http(s)（开发端口放行，凭据形与反斜杠一律拒）
+  if (isLocalFileCover(u) && !u.username && !u.password
+    && (relative || u.protocol === 'http:' || u.protocol === 'https:')) {
     return { ok: true, url: relative ? url : canonicalAbsoluteCover(u) }
   }
   if (!relative

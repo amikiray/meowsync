@@ -147,7 +147,6 @@
           :queue="playingSongs"
           :queue-title="queueTitle"
           :queue-owner="queueOwner"
-          :current-time="currentTime"
           :lyrics="lyrics"
           :current-lyric-index="currentLyricIndex"
           :loading-lyrics="loadingLyrics"
@@ -200,7 +199,6 @@
       v-if="!isFullscreenPlayerOpen"
       :current-song="currentSong"
       :is-playing="isPlaying"
-      :current-time="currentTime"
       :duration="duration"
       :volume="volume"
       :muted="volume === 0"
@@ -549,7 +547,6 @@
       v-if="isFullscreenPlayerOpen && currentSong"
       :current-song="currentSong"
       :is-playing="isPlaying"
-      :current-time="currentTime"
       :duration="duration"
       :volume="volume"
       :lyrics="lyrics"
@@ -568,7 +565,7 @@
 </template>
 
 <script>
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, defineAsyncComponent } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, defineAsyncComponent, provide } from 'vue'
 import { authApi } from './api/auth'
 import { authState, authRequired, dismissSetup } from './lib/auth-state'
 import AuthGate from './components/AuthGate.vue'
@@ -608,7 +605,19 @@ import PixelIcon from './components/PixelIcon.vue'
 // 重载没有恢复路径。reload 时 index.html 走 no-cache 拿到新 hash 自愈；
 // 挂起 promise 防 loader resolve undefined 触发 Vue 警告
 const lazyView = (loader) => defineAsyncComponent(() =>
-  loader().catch(() => { location.reload(); return new Promise(() => {}) }))
+  loader().catch((err) => {
+    // 防离线/CDN 故障下的无限重载死循环：10s 内只自动重载一次
+    try {
+      const now = Date.now()
+      const last = Number(sessionStorage.getItem('ms_chunk_reload_at') || 0)
+      if (!Number.isFinite(last) || now - last > 10000) {
+        sessionStorage.setItem('ms_chunk_reload_at', String(now))
+        location.reload()
+        return new Promise(() => {})
+      }
+    } catch { /* 隐私模式忽略 storage 失败 */ }
+    throw err
+  }))
 // WatchView/SongList 是热路径：挂载后 idle 预取同名模块暖 chunk 缓存，
 // 首次导航命中内存模块表零等待
 const PlaylistGrid = lazyView(() => import('./components/PlaylistGrid.vue'))
@@ -663,14 +672,14 @@ export default {
     // ——与初始读同口径。关窗 nextTick 必须挂在 ref 赋值**之后**：watcher 是
     // pre-flush 任务，ref 一变才入队；若先挂 nextTick 再改 ref，关窗回调会
     // 排在 watcher job 前面跑，窗口提前关上，降级值照样被回写推回去
-    onRemoteApply(LS_KEYS.WATCH_TAB, () => {
+    const unsubWatchTab = onRemoteApply(LS_KEYS.WATCH_TAB, () => {
       watchTabRemoteApplying = true
       const t = readJSON(LS_KEYS.WATCH_TAB)
       watchTab.value = WATCH_TABS.includes(t) ? t : 'queue'
       void nextTick(() => { watchTabRemoteApplying = false })
     })
     // 建号略过标记跨端跟随（auth-state.js 裸写不经钩，拉取侧照常能落地）
-    onRemoteApply(LS_KEYS.SETUP_DISMISSED, () => {
+    const unsubSetupDismissed = onRemoteApply(LS_KEYS.SETUP_DISMISSED, () => {
       try { authState.setupDismissed = localStorage.getItem(LS_KEYS.SETUP_DISMISSED) === '1' } catch { /* 隐私模式 */ }
     })
     // 对称地：运行时 dismissSetup() 的裸 setItem 也绕过写钩——补脏随下趟推出
@@ -843,20 +852,28 @@ export default {
         && (isLocalPlaylistId(pl.id) || selectedPlaylistInLibrary.value)
     })
 
-    // 在途上传的 abort 句柄——「中止上传」键/Esc(busy) 走它断 xhr
+    // 在途上传的 abort 句柄——「中止上传」键/Esc(busy) 走它断 xhr 与多文件循环
     let songFormAbort = null
     const abortSongFormUpload = () => songFormAbort?.()
-    const runUpload = (args) => {
-      const up = uploadFile(args)
-      songFormAbort = up.abort
-      return up.promise.finally(() => { if (songFormAbort === up.abort) songFormAbort = null })
-    }
 
     const submitSongForm = async ({ song, meta, files, setProgress, setError }) => {
       // 自重入闸：组件 props.busy 经调度器异步刷新，同 tick 双击可穿组件内闸
       if (songFormBusy.value) return
       songFormBusy.value = true
       let createdSongId = null
+      let submitAborted = false
+      let activeUploadAbort = null
+      const abortCurrent = () => {
+        submitAborted = true
+        activeUploadAbort?.()
+      }
+      songFormAbort = abortCurrent
+      const runUpload = (args) => {
+        if (submitAborted) return Promise.reject(new Error('已取消'))
+        const up = uploadFile(args)
+        activeUploadAbort = up.abort
+        return up.promise.finally(() => { if (activeUploadAbort === up.abort) activeUploadAbort = null })
+      }
       // 目标单按提交时刻锁定——上传可能跑数秒，期间切单（watcher 关窗但
       // async 继续跑）后读 selectedPlaylist 会把编辑写进新歌单的 overrides
       const submitPlId = selectedPlaylist.value?.id
@@ -880,11 +897,13 @@ export default {
           createdSongId = songId
           const uploaded = {}
           for (const kind of KIND_ORDER) {
+            if (submitAborted) throw new Error('已取消')
             const f = files[kind]
             if (!f) continue
             await runUpload({ kind, file: f, songId, onProgress: v => setProgress(kind, v) })
             uploaded[kind] = true
           }
+          if (submitAborted) throw new Error('已取消')
           const track = {
             id: songId,
             name: meta.name,
@@ -917,9 +936,15 @@ export default {
           }
           toast(`已添加《${track.name}》`, 'success')
         } else {
+          // 上传文件前先校验目标歌单是否在库可写，避免覆盖服务端文件后才提示无法保存
+          if (!submitPlId || !userPlaylists.value.some(p => String(p.id) === String(submitPlId))) {
+            toast('歌单未入库，编辑无法持久保存——请先收藏该歌单', 'error')
+            return
+          }
           const sid = song.id
           if (isFileTrackId(sid)) {
             for (const kind of KIND_ORDER) {
+              if (submitAborted) throw new Error('已取消')
               const f = files[kind]
               if (!f) continue
               await runUpload({ kind, file: f, songId: sid, onProgress: v => setProgress(kind, v) })
@@ -935,6 +960,7 @@ export default {
               reloadLyrics()
             }
           }
+          if (submitAborted) throw new Error('已取消')
           // 未入库的歌单（未收藏远端单）没有可持久化的落点——applyTrackEdit
           // 静默 miss 不能配「已保存」的 toast，明说让用户先收藏
           if (!submitPlId || !applyTrackEdit(submitPlId, sid, meta, Object.keys(filePatch).length ? filePatch : null)) {
@@ -961,7 +987,7 @@ export default {
         toast(e?.message === '已取消' ? '已取消上传' : msg, e?.message === '已取消' ? 'info' : 'error')
       } finally {
         songFormBusy.value = false
-        songFormAbort = null
+        if (songFormAbort === abortCurrent) songFormAbort = null
       }
     }
 
@@ -1165,6 +1191,7 @@ export default {
     } = useExternalImport({
       gates,
       userPlaylists, selectedPlaylist, songs, loadingSongs, savePlaylistsToStorage,
+      playingPlaylistId,
       healMissingQqCovers,
       searchQuery, currentSong,
       playSong: (s, o) => playSong(s, o),
@@ -1172,6 +1199,10 @@ export default {
       selectPlaylistAndShow: (p, o) => selectPlaylistAndShow(p, o),
       showSingleResult: (s, src) => showSingleResult(s, src),
     })
+
+    // 60Hz 播放进度经 provide 下发给 WatchView / BottomPlayer / FullscreenPlayer，
+    // 避免 App 根模板因读取 currentTime 导致整棵应用树每秒 60 次重渲染
+    provide('playerCurrentTime', currentTime)
 
     // 「加入歌单」域（composables/useAddToPlaylist.js）：atp 弹窗（指定曲→选单）+
     // 点歌台弹窗（当前单内搜/粘曲追加），两弹窗显式互斥
@@ -1267,6 +1298,7 @@ export default {
       // 其 onload 的 autoplay 分支会在门后出声；对已停实例 pause 是 no-op，
       // 重新登录本就整页 reload，无需恢复路径
       if (h) h.pause() // 暂停而非销毁——门后不留声
+      abortSongFormUpload()
       disconnectRemoteHost()
       teardownMediaSession()
       resolveConfirm(false) // 无悬挂框是 no-op；有则按「取消」结算不悬挂
@@ -1277,6 +1309,8 @@ export default {
     const onGlobalKeydown = (e) => {
       // 弹门期壳已卸载——热键不得在门后控播放（F2 同一场景的窗口侧闸）
       if (authRequired()) return
+      // IME 合成中（拼音选词等）放行，避免候选窗按 Esc 误关模态丢输入
+      if (e.isComposing || e.keyCode === 229) return
       // 确认框未决时全局快捷键全部冻结（/ 偷焦点会破焦点陷阱，F 会在遮罩下隐形切全屏）
       if (isConfirmOpen()) {
         // 兜底：焦点逃出 overlay 时仍能关。Esc 消费一律 preventDefault 打戳——
@@ -1290,12 +1324,20 @@ export default {
       if (songFormOpen.value) {
         // busy 期 Esc 映射到中止上传——大文件在飞时 Escape 的直觉就是「停」
         if (e.key === 'Escape') { e.preventDefault(); songFormBusy.value ? abortSongFormUpload() : closeSongForm() }
+        else if (e.key === 'Tab') {
+          const dialog = document.querySelector('.sf-dialog[role="dialog"]')
+          if (dialog) trapTabKeydown(e, dialog)
+        }
         return
       }
       // 点歌台模态冻结。Esc 连框内焦点也收（输入态下 Esc 的直觉就是关窗）；
       // 非 Esc 键直接 return——空格/斜杠不会穿透到全局快捷键
       if (songPickerOpen.value) {
         if (e.key === 'Escape') { e.preventDefault(); closeSongPicker() }
+        else if (e.key === 'Tab') {
+          const dialog = document.querySelector('.asp-dialog[role="dialog"]')
+          if (dialog) trapTabKeydown(e, dialog)
+        }
         return
       }
       // 编辑歌单与新建同级冻结：Escape 关窗不保存；其它键也不穿透到播放热键。
@@ -1312,11 +1354,19 @@ export default {
       // 新建歌单模态同款冻结
       if (createPlaylistOpen.value) {
         if (e.key === 'Escape') { e.preventDefault(); closeCreatePlaylist() }
+        else if (e.key === 'Tab') {
+          const dialog = document.querySelector('[role="dialog"][aria-label="新建歌单"]')
+          if (dialog) trapTabKeydown(e, dialog)
+        }
         return
       }
       // 添加到歌单模态同款冻结——否则 Tab 到框外后 /、f、空格全部穿透生效
       if (addTargetSong.value) {
         if (e.key === 'Escape') { e.preventDefault(); addTargetSong.value = null }
+        else if (e.key === 'Tab') {
+          const dialog = document.querySelector('.atp-dialog[role="dialog"]')
+          if (dialog) trapTabKeydown(e, dialog)
+        }
         return
       }
       if (e.key === 'Escape') {
@@ -1592,12 +1642,22 @@ export default {
       // 浏览器空闲期把模块拉进内存表，首次导航时 defineAsyncComponent 同步
       // 命中不转圈。放初始化尾部执行，不与首屏关键请求争带宽；catch 吞掉
       // 断网/部署错配的 rejection——真 demand-load 时 lazyView 兜底重载
-      const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 1200))
-      idle(() => {
-        import('./components/WatchView.vue').catch(() => {})
-        import('./components/SongList.vue').catch(() => {})
-      })
+      const hasIdle = typeof window.requestIdleCallback === 'function'
+      idleHandle = hasIdle
+        ? window.requestIdleCallback(() => {
+            idleHandle = null
+            import('./components/WatchView.vue').catch(() => {})
+            import('./components/SongList.vue').catch(() => {})
+          })
+        : setTimeout(() => {
+            idleHandle = null
+            import('./components/WatchView.vue').catch(() => {})
+            import('./components/SongList.vue').catch(() => {})
+          }, 1200)
+      idleUsesRic = hasIdle
     }
+    let idleHandle = null
+    let idleUsesRic = false
 
     onMounted(async () => {
       // 登录探活先行：需要登录而未认证时 AuthGate 接管，初始化整段押后
@@ -1632,8 +1692,15 @@ export default {
       }
     })
 
-    // 组件卸载：音频/定时器/WS 由各 composable 自收；此处摘全局监听
+    // 组件卸载：音频/定时器/WS 由各 composable 自收；此处摘全局监听与远端订阅
     onBeforeUnmount(() => {
+      unsubWatchTab?.()
+      unsubSetupDismissed?.()
+      if (idleHandle !== null) {
+        if (idleUsesRic) window.cancelIdleCallback?.(idleHandle)
+        else clearTimeout(idleHandle)
+        idleHandle = null
+      }
       window.removeEventListener('keydown', onGlobalKeydown)
       if (ptrTouchDevice) {
         document.removeEventListener('touchstart', onPtrTouchStart)

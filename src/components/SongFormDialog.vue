@@ -104,7 +104,7 @@
                   class="pg-icobtn pg-icobtn--sm pg-icobtn--bare"
                   :aria-label="`移除已选的${slot.label}`"
                   :disabled="busy"
-                  @click="picked[slot.kind] = null"
+                  @click="picked[slot.kind] = null; delete progress[slot.kind]"
                 ><PixelIcon name="close" :size="11" /></button>
               </div>
               <input

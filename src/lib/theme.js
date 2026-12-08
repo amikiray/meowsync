@@ -91,7 +91,8 @@ export function applyRemoteTheme() {
 // main.js 启动时调用一次：应用持久化主题 + 自愈存储 + 跨标签页同步
 // （storage 事件只在其他同源文档触发；e.key===null 表示 localStorage.clear()）
 export function initTheme() {
-  setTheme(stored.value) // 经 setTheme 规范化+回写：非法值/旧键残留在此自愈
+  // 仅应用内存/DOM 主题，不回写 localStorage：避免旧版客户端启动时抹掉同步来的新版未知主题 id
+  applyTheme(stored.value)
   window.addEventListener('storage', (e) => {
     if (e.key === null || e.key === STORAGE_KEY) {
       stored.value = readStoredTheme()

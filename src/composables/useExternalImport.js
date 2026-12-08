@@ -40,6 +40,7 @@ const RESULT_SOURCE = { bilibili: 'bili', youtube: 'yt', qq: 'qq' }
 export function useExternalImport({
   gates,
   userPlaylists, selectedPlaylist, songs, loadingSongs, savePlaylistsToStorage,
+  playingPlaylistId = null,
   searchQuery, currentSong,
   playSong, enterWatch, selectPlaylistAndShow,
   // 缺省空函数：未注入 dep 时 asResult 结果静默不展示——好过抛 TypeError
@@ -56,7 +57,10 @@ export function useExternalImport({
       .map((p, i) => isSingleSongShellId(p.id) ? i : -1)
       .filter(i => i !== -1)
     for (const i of tempIndexes.slice(SINGLE_SHELL_CAP).reverse()) {
-      userPlaylists.value.splice(i, 1)
+      const [removed] = userPlaylists.value.splice(i, 1)
+      if (playingPlaylistId?.value != null && removed && String(playingPlaylistId.value) === String(removed.id)) {
+        playingPlaylistId.value = null
+      }
     }
   }
 
@@ -123,8 +127,9 @@ export function useExternalImport({
       currentSong.value = song
       songs.value = shell.tracks || []
 
-      await playSong(song)
+      // 先切入 watch 视图再等 playSong（其内含歌词慢链），避免用户切走后被迟到的 enterWatch 劫持视图
       enterWatch()
+      await playSong(song)
     } catch (error) {
       if (!gates.mediaImport.isCurrent(myReq)) return // 过期请求的转跳/失败都不打扰用户
       // 服务端把输入解成了 QQ 歌单/B 站收藏夹（短链跳解形态前端谓词看不穿）——
@@ -132,16 +137,16 @@ export function useExternalImport({
       // redirectDataOf 归一 .data（resolve 重抛）与 .response.data（裸 axios）双口径
       const errData = redirectDataOf(error)
       if (errData?.disstid) {
-        importQQPlaylist(errData.disstid)
-        return
+        toastDismiss(resolving)
+        return await importQQPlaylist(errData.disstid)
       }
       if (errData?.favlist) {
-        importBiliFavlist(errData.favlist)
-        return
+        toastDismiss(resolving)
+        return await importBiliFavlist(errData.favlist)
       }
       if (errData?.playlist) {
-        importYouTubePlaylist(errData.playlist)
-        return
+        toastDismiss(resolving)
+        return await importYouTubePlaylist(errData.playlist)
       }
       console.error(`❌ ${spec.tag} 导入失败:`, error)
       searchQuery.value = input // 失败还原输入——用户可直接回车重试
@@ -320,6 +325,8 @@ export function useExternalImport({
       if (existingPlaylist && !existingPlaylist.tracks?.length) {
         const songDetail = await musicApi.getSongDetail(songId)
         if (!gates.mediaImport.isCurrent(myReq)) return
+        // await 窗内 applyRemoteLibrary 可能已整表换壳，重新定位活对象
+        existingPlaylist = userPlaylists.value.find(p => p.id === tempPlaylistId) || existingPlaylist
         existingPlaylist.tracks = [songDetail]
         existingPlaylist.trackCount = 1
         savePlaylistsToStorage()
@@ -333,9 +340,9 @@ export function useExternalImport({
         currentSong.value = existingPlaylist.tracks[0]
         songs.value = existingPlaylist.tracks || []
 
-        // 自动播放并进入 watch 播放页
-        await playSong(existingPlaylist.tracks[0])
+        // 先切 watch 再等 playSong，防止慢歌词阻塞/劫持视图
         enterWatch()
+        await playSong(existingPlaylist.tracks[0])
       } else {
         console.log('🎵 创建新的单曲分享歌单')
         // 获取歌曲详情
@@ -343,20 +350,26 @@ export function useExternalImport({
         if (!gates.mediaImport.isCurrent(myReq)) return
         console.log('🎵 获取到歌曲详情:', songDetail)
 
-        // 创建一个临时歌单包含这首歌
-        const tempPlaylist = {
-          id: tempPlaylistId,
-          name: `单曲分享 - ${songDetail.name}`,
-          coverImgUrl: songDetail.al?.picUrl || songDetail.album?.picUrl || '',
-          creator: { nickname: '分享歌曲' },
-          trackCount: 1,
-          tracks: [songDetail]
+        // await 窗内可能已存在同 id 壳（远端同步或并发导入），复查避免重复入库
+        let tempPlaylist = userPlaylists.value.find(p => p.id === tempPlaylistId)
+        if (tempPlaylist) {
+          tempPlaylist.tracks = [songDetail]
+          tempPlaylist.trackCount = 1
+        } else {
+          // 创建一个临时歌单包含这首歌
+          tempPlaylist = {
+            id: tempPlaylistId,
+            name: `单曲分享 - ${songDetail.name}`,
+            coverImgUrl: songDetail.al?.picUrl || songDetail.album?.picUrl || '',
+            creator: { nickname: '分享歌曲' },
+            trackCount: 1,
+            tracks: [songDetail]
+          }
+          // 添加到用户歌单列表；临时分享歌单数量设上限，每分享一首
+          // 永久长一个歌单会把列表无限撑长——保留最近 10 个
+          userPlaylists.value.unshift(tempPlaylist)
+          pruneSingleSongShells()
         }
-
-        // 添加到用户歌单列表；临时分享歌单数量设上限，每分享一首
-        // 永久长一个歌单会把列表无限撑长——保留最近 10 个
-        userPlaylists.value.unshift(tempPlaylist)
-        pruneSingleSongShells()
         savePlaylistsToStorage()
 
         // 设置当前歌曲（selectedPlaylist 同步指向临时歌单：
@@ -365,9 +378,9 @@ export function useExternalImport({
         currentSong.value = songDetail
         songs.value = tempPlaylist.tracks || []
 
-        // 自动播放并进入 watch 播放页
-        await playSong(songDetail)
+        // 先切 watch 再等 playSong，防止慢歌词阻塞/劫持视图
         enterWatch()
+        await playSong(songDetail)
       }
 
       console.log('✅ 单首歌曲分享加载完成并开始播放')
@@ -425,6 +438,7 @@ export function useExternalImport({
       const detailMap = new Map()
       // 批量详情按 50/块切分——上游单请求 ids 串过长会被截断
       for (let i = 0; i < numericIds.length; i += 50) {
+        if (!gates.mediaImport.isCurrent(myReq)) return
         const chunk = await musicApi.getSongsDetail(numericIds.slice(i, i + 50))
         for (const s of chunk) detailMap.set(String(s.id), s)
       }
@@ -468,7 +482,9 @@ export function useExternalImport({
         toast('歌单曲目全部解析失败，请稍后重试', 'error')
         return
       }
-      const pl = existing || {
+      // await 窗内 applyRemoteLibrary 可能已整表换壳，重新按 id 查找活对象
+      const liveExisting = userPlaylists.value.find(p => String(p.id) === mixId)
+      const pl = liveExisting || {
         id: mixId, name,
         coverImgUrl: tracks[0]?.al?.picUrl || '',
         creator: { nickname: '分享导入' },
@@ -478,7 +494,7 @@ export function useExternalImport({
       pl.trackCount = tracks.length
       if (name !== '分享歌单') pl.name = name
       if (!pl.coverImgUrl) pl.coverImgUrl = tracks[0]?.al?.picUrl || ''
-      if (existing) {
+      if (liveExisting) {
         // 空壳重建也要提头——留在原位的旧壳可能被下面的封顶剪枝当场剪掉
         const idx = userPlaylists.value.findIndex(p => String(p.id) === mixId)
         if (idx > 0) {
@@ -498,6 +514,10 @@ export function useExternalImport({
         pruned.push(p.id)
         return false
       })
+      if (playingPlaylistId?.value != null
+          && pruned.some(pid => String(pid) === String(playingPlaylistId.value))) {
+        playingPlaylistId.value = null
+      }
       for (const pid of pruned) downloadsApi.removeLocalMirror(pid).catch(() => {})
       savePlaylistsToStorage()
       // force：existing 空壳可能正被选中——同 id 短路会留下陈旧空列表视图

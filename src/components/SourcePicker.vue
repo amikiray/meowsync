@@ -47,7 +47,7 @@
               autocomplete="off"
               spellcheck="false"
               :disabled="busy || !song0?.id"
-              @keydown.enter.prevent="runSearch"
+              @keydown.enter="onSearchEnter"
             />
           </div>
           <button
@@ -91,7 +91,7 @@
               spellcheck="false"
               maxlength="500"
               :disabled="busy || !song0?.id"
-              @keydown.enter.prevent="bindDirect"
+              @keydown.enter="onDirectEnter"
             />
           </div>
           <button
@@ -319,6 +319,7 @@ export default {
     }
   },
   mounted() {
+    this._unmounted = false
     this._aborter = new AbortController()
     this._prevFocus = document.activeElement
     // 焦点先落窗体——Esc/↑↓ 键处理挂在 dialog 根的 @keydown（冒泡段）上
@@ -329,8 +330,13 @@ export default {
     this._onWinKeyCapture = (e) => {
       const d = this.$refs.dialogEl
       if (!d || d.contains(e.target)) return
-      e.preventDefault()
+      // 让位更高层的确认/模态对话框（如 FeedbackHost alertdialog）及浏览器组合快捷键
+      if (e.target instanceof Element && e.target.closest('[role="alertdialog"], [role="dialog"]')) return
+      if (e.metaKey || e.ctrlKey || e.altKey || /^F\d+$/.test(e.key)) return
       e.stopPropagation()
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'Tab') { trapTabKeydown(e, d); return }
+      e.preventDefault()
       // 漏出窗的键照旧全吞（防穿透 App 全局热键），唯 Esc 例外——点过遮罩
       // 焦点洗回 body 后关窗通道不能死，路由去 requestClose（busy 闸照管）
       if (e.key === 'Escape') this.requestClose()
@@ -343,6 +349,7 @@ export default {
     this.load()
   },
   beforeUnmount() {
+    this._unmounted = true
     this._aborter?.abort()
     window.removeEventListener('keydown', this._onWinKeyCapture, true)
     this._prevFocus?.focus?.({ preventScroll: true })
@@ -415,6 +422,16 @@ export default {
     // 手动形态。空串无意义不提交；与上次实际提交同口径且非失败态 →
     // 静默跳过不重复扇出上游（失败态放行是重试通道）；在飞期间换词再
     // 提交允许——load 里 _aborter 重铸会掐断前一发
+    onSearchEnter(e) {
+      if (e.isComposing || e.keyCode === 229) return
+      e.preventDefault()
+      this.runSearch()
+    },
+    onDirectEnter(e) {
+      if (e.isComposing || e.keyCode === 229) return
+      e.preventDefault()
+      this.bindDirect()
+    },
     runSearch() {
       const kw = this.query.trim()
       if (!kw || this.busy) return
@@ -553,9 +570,10 @@ export default {
       const signal = this._aborter?.signal
       try {
         const res = await musicApi.resolveUnlockMedia(s, signal)
+        this.resolving = false
         // 解析落地时窗已拆（unmount abort 在 resolve 回包间隙）——
         // 产物不落 POST，与 load() 的 post-await aborted 判同口径
-        if (signal?.aborted) return
+        if (signal?.aborted || this._unmounted) return
         // 契约漂移 fail-fast：200 回包缺成功真值 mediaId 时照常 POST
         // 只换回 400 通用 toast——按解析失败内联留窗，不发空 mediaId
         if (!res?.mediaId) {
@@ -590,10 +608,12 @@ export default {
       this.pickError = ''
       try {
         await musicApi.pickManualUnlock({ id: this.song0.id, ...feed })
+        if (this._unmounted) return
         toast(`已绑定 ${this.sourceBadge(feed.source)} 媒体源`, 'success')
         this.$emit('applied', this.song0.id)
         this.$emit('close')
       } catch (e) {
+        if (this._unmounted) return
         const status = e?.response?.status ?? e?.bizCode
         if (status === 404) {
           this.pickError = '该媒体源已失效或不可播'
@@ -615,10 +635,12 @@ export default {
       this.pickError = ''
       try {
         await musicApi.clearManualUnlock(this.song0.id)
+        if (this._unmounted) return
         toast(this.isExtTrack ? '已解除手动绑定' : '已恢复自动匹配', 'success')
         this.$emit('applied', this.song0.id)
         this.$emit('close')
       } catch (e) {
+        if (this._unmounted) return
         toast(apiErrorMessage(e), 'error')
       } finally {
         this.busy = false
@@ -641,6 +663,7 @@ export default {
     onDialogKeydown(e) {
       // 窗内键一律截停——不再放给 App 全局热键（本窗不在其四窗冻结链）
       e.stopPropagation()
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
         this.requestClose()

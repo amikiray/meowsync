@@ -95,11 +95,13 @@ function enqueueMirrorOp(localId, run) {
   const key = String(localId)
   const prev = mirrorTailById.get(key) || Promise.resolve()
   const queued = prev.then(run, run)
-  const tail = queued.then(() => {
-    if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
-  }, () => {
-    if (mirrorTailById.get(key) === tail) mirrorTailById.delete(key)
-  })
+  const clearWhenIdle = () => {
+    if (mirrorTailById.get(key) === tail) {
+      mirrorTailById.delete(key)
+      mirrorCancelGenById.delete(key)
+    }
+  }
+  const tail = queued.then(clearWhenIdle, clearWhenIdle)
   mirrorTailById.set(key, tail)
   return queued
 }

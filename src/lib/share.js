@@ -100,7 +100,7 @@ export function playlistShareUrl(playlist) {
 
 // ?mix= 链空载荷判定：ids 全部不可解析时 URL 以 ~ 收尾——分享侧据此拦截提示
 export function isEmptyMixShareUrl(url) {
-  return /[?&]mix=/.test(url) && url.endsWith('~')
+  return typeof url === 'string' && /[?&]mix=/.test(url) && url.endsWith('~')
 }
 
 /**

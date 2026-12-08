@@ -209,6 +209,7 @@ const queueEmptyText = computed(() => {
 function hasQueueChanged(currentQueue, nextQueue) {
   if (!currentQueue || !nextQueue) return currentQueue !== nextQueue
   return currentQueue.id !== nextQueue.id
+    || currentQueue.name !== nextQueue.name
     || currentQueue.updatedAt !== nextQueue.updatedAt
     || currentQueue.coverImgUrl !== nextQueue.coverImgUrl
     || currentQueue.neteasePlaylistId !== nextQueue.neteasePlaylistId
@@ -427,7 +428,9 @@ async function runQueueAction(queueId, label, call, { refreshTasks = false } = {
   busyQueueIds.add(queueId)
   try {
     await call(queueId)
+    if (disposed) return
     await loadQueues()
+    if (disposed) return
     if (refreshTasks && String(selectedQueue.value?.id) === String(queueId)) {
       await loadTasks(queueId)
     }
@@ -461,6 +464,7 @@ async function retryTask(taskId) {
 
   try {
     await downloadsApi.retryTask(taskId)
+    if (disposed) return
     if (selectedQueue.value) {
       await Promise.all([
         loadQueues(),
@@ -524,6 +528,7 @@ async function deleteTask(taskId) {
   try {
     await downloadsApi.deleteTask(taskId)
     toast('已删除下载任务', 'success')
+    if (disposed) return
     await loadStandaloneTasks(selectedQueue.value?.playlistId)
   } catch (error) {
     console.error('删除任务失败:', error)
@@ -558,15 +563,17 @@ async function deleteQueue(queueId) {
         && String(doomed.neteasePlaylistId) === String(props.preselectPlaylistId)) {
       preselectConsumed.add(`${String(props.preselectPlaylistId)}::${props.preselectSeq}`)
     }
-    await loadQueues()
-    // 级联连坐删同歌单兄弟队列——选中项落在同一歌单上即清，别等两轮缺席判定
-    if (String(selectedQueue.value?.id) === String(queueId)
-        || (doomed?.playlistId != null
-            && String(selectedQueue.value?.playlistId) === String(doomed.playlistId))) {
-      selectionMissCount = 0 // 手动清选中同样要归零——loadQueues 内缺席计数会留下惰性 =1
-      selectedQueue.value = null
-      tasks.value = []
-      hasLoadedTasks.value = false
+    if (!disposed) {
+      await loadQueues()
+      // 级联连坐删同歌单兄弟队列——选中项落在同一歌单上即清，别等两轮缺席判定
+      if (!disposed && (String(selectedQueue.value?.id) === String(queueId)
+          || (doomed?.playlistId != null
+              && String(selectedQueue.value?.playlistId) === String(doomed.playlistId)))) {
+        selectionMissCount = 0 // 手动清选中同样要归零——loadQueues 内缺席计数会留下惰性 =1
+        selectedQueue.value = null
+        tasks.value = []
+        hasLoadedTasks.value = false
+      }
     }
     toast(doomed?.name ? `已删除「${doomed.name}」及其下载资源` : '已删除歌单及其下载资源', 'success')
   } catch (error) {

@@ -16,7 +16,7 @@ import { relatedFetch } from '../lib/related.js'
 // MIRROR_PLAYLIST_ID_RE/isLikelyChineseLyric 未走 lib 转口（lib/url.js 转口表无它们）——直引共享层
 import { MIRROR_PLAYLIST_ID_RE, isLikelyChineseLyric } from '../shared/predicates.js'
 import { plainLyricLines } from '../shared/lrc.js'
-import { LYRIC_ALIGN_MAX_LINES, LYRIC_ALIGN_MAX_LINE_CHARS } from '../shared/contracts.js'
+import { LYRIC_ALIGN_MAX_LINES, LYRIC_ALIGN_MAX_LINE_CHARS } from '../shared/limits.js'
 import { SAVED_QUEUE_TRACK_CAP } from './usePlaylistLibrary.js'
 
 // html5 池是全局常驻的 <audio> 元素组——预垫节点未置 src 不占媒体缓冲区，
@@ -161,6 +161,8 @@ export function usePlayer({
     let lastSavedWholeSecond = -1
 
     let howl = null
+    let howlCreatedWithoutActivation = false
+    let disposed = false
     let lyricTimer = null
     // 词同步计时器唯一清表口（暂停/切歌/无戳词/卸载共用）——暂停期间
     // 100ms 空转 tick 是无谓唤醒，清表+onplay 重建（startLyricSync 处）
@@ -1035,6 +1037,7 @@ export function usePlayer({
               return
             }
             clearHowlWatchdog()
+            howlCreatedWithoutActivation = false
 
             console.log('✅ 歌曲加载完成')
             duration.value = newHowl.duration()
@@ -1121,11 +1124,12 @@ export function usePlayer({
               console.log('🔁 本地已下载档加载失败，回落在线流:', song.name)
               clearHowlWatchdog()
               if (howl === newHowl) howl = null
+              const resumeAt = currentTime.value > 0 ? currentTime.value : options.seekTime
               // _localTried 捎带失败档的寻址歌单：playDownloadedCopy 凭它避开
               // 再钉同一份坏档（真值语义不变——探测门照常跳过）
               // void 标弃返 promise（同 :771 口径）：新代 playSong 同步前缀
               // 抛错不挂 void 会成 unhandled rejection
-              void playSong(song, { ...options, _localTried: localPlId, preserveContext: true })
+              void playSong(song, { ...options, _localTried: localPlId, preserveContext: true, seekTime: resumeAt })
               return
             }
             // 流地址失效自愈：vault token 随服务重启蒸发（404）/上游签名
@@ -1136,9 +1140,10 @@ export function usePlayer({
               console.log('🔁 流地址可能已失效，重解重试:', song.name)
               if (howl === newHowl) howl = null
               clearHowlWatchdog()
+              const resumeAt = currentTime.value > 0 ? currentTime.value : options.seekTime
               // void 标弃返 promise（同 :771 口径）：新代 playSong 同步前缀
               // 抛错不挂 void 会成 unhandled rejection
-              void playSong(song, { ...options, preserveContext: true, _streamRetried: true })
+              void playSong(song, { ...options, preserveContext: true, _streamRetried: true, seekTime: resumeAt })
               return
             }
             // 在线链全灭（SABR 闸控/签名耗尽/qq 端点内自有+手动+外源三腿
@@ -1148,7 +1153,7 @@ export function usePlayer({
             // ownSource 判据含裸前缀 id——bv_/qq_ 老行在线重建败亡后同有资格
             // 进下载兜底（服务端按 id 前缀自解 provider 参数）
             if (ownSource && !options._localFile) {
-              const plId = playingPlaylistId.value || selectedPlaylist.value?.id
+              const plId = playingPlaylistId.value || selectedPlaylist.value?.id || findDownloadAddrPlaylist(song)?.id
               if (plId) {
                 // 转入下载兜底前必须解除看门狗+置空 howl——下载轮询最长 ~3min，
                 // 看门狗到时会把兜底误判成加载超时（abort 歌词请求/报超时文案）
@@ -1170,7 +1175,6 @@ export function usePlayer({
             isPlaying.value = false
             songSwitching.value = false
             playbackError.value = failText
-            if (currentAbortController === myController) currentAbortController = null
             if (howl === newHowl) howl = null
             savePlayerStateToStorage()
           },
@@ -1189,12 +1193,12 @@ export function usePlayer({
             songSwitching.value = false
             isPlaying.value = false
             playbackError.value = '播放被阻止，点击播放键重试'
-            if (currentAbortController === myController) currentAbortController = null
             savePlayerStateToStorage()
           }
         })
 
         howl = newHowl
+        howlCreatedWithoutActivation = !!(navigator.userActivation && !navigator.userActivation.hasBeenActive)
         newHowl.volume(volume.value / 100)
 
         // CDN 黑洞/握手挂死时 onload/onloaderror 均不触发，songSwitching 会永久
@@ -1219,7 +1223,7 @@ export function usePlayer({
             // 用户点播放键走 playSong 重建（手势内 node.load() 才真正发起）
             newHowl.unload()
             if (howl === newHowl) howl = null
-            if (currentAbortController === myController) currentAbortController = null
+            howlCreatedWithoutActivation = false
             return
           }
           // 真挂死：中止尾随的歌词请求（写共享态有 currentPlayingId 守卫，只为省请求）
@@ -1239,8 +1243,8 @@ export function usePlayer({
 
         if (abortSignal.aborted) return
 
-        // 仅清除仍属于本次请求的 controller 引用
-        if (currentAbortController === myController) currentAbortController = null
+        // 保留 currentAbortController 直至下一首 playSong 或卸载接替，
+        // 以便后台 postProcessLyrics / rematchUnbound 等异步任务在切歌时能被真正中止
         savePlayerStateToStorage()
 
       } catch (error) {
@@ -1336,6 +1340,7 @@ export function usePlayer({
       // undefined，而 .catch 兜不住「函数不存在」的同步 TypeError
       let manual = null
       try { manual = await musicApi.getManualLyric?.(song.id, signal) ?? null } catch { /* 归 null 放行 */ }
+      if (stale()) return
       if (manual?.lrc || manual?.plain) {
         try {
           // hit 与 /lyric/external 级联回形同构（{lrc,plain,source,extId,
@@ -1513,9 +1518,11 @@ export function usePlayer({
 
         console.log('✅ 歌词加载完成，共', lyrics.value.length, '行')
 
-        // 开始歌词同步
+        // 开始歌词同步（重载为空词时停表，避免旧计时器继续推进索引）
         if (lyrics.value.length > 0) {
           startLyricSync()
+        } else {
+          stopLyricSync()
         }
 
         // AI 后处理挂后台不阻塞显示：外部曲核验歌词归属 + 无官方译文的
@@ -1618,6 +1625,32 @@ export function usePlayer({
     const aiLyricTranslations = new Map() // `${lyricId}|${model}` -> tlyric 字符串
     let lyricProcSeq = 0 // 每次歌词落盘 +1；postProcess 捕获，ownsLyric 比对
 
+    // 绑定写回同库同步：playingSongs/currentSong 与 userPlaylists.tracks 常是
+    // 拷贝或不同引用，单改 song 再 savePlaylistsToStorage() 会落旧副本；按 id
+    // 同步写回歌单库内同曲引用后再持久化
+    const syncMatchToLibrary = (song, matched, opts) => {
+      if (matched && typeof matched === 'object') {
+        applyMatchResult(song, matched, opts)
+      } else {
+        song.neteaseId = matched ?? null
+      }
+      const tid = String(song.id)
+      for (const pl of userPlaylists.value || []) {
+        for (const list of [pl?.tracks, pl?.addedTracks]) {
+          if (!Array.isArray(list)) continue
+          for (const t of list) {
+            if (!t || t === song || String(t.id) !== tid) continue
+            if (matched && typeof matched === 'object') {
+              applyMatchResult(t, matched, opts)
+            } else {
+              t.neteaseId = matched ?? null
+            }
+          }
+        }
+      }
+      savePlaylistsToStorage()
+    }
+
     // verify 判否后的自动换绑：判否等于「当前词源错配」的强信号，把该
     // neteaseId 否进 excludeIds 让服务端 /match/retry 换绑重跑。每曲每
     // 会话限一次（Map 键 trackId——有键即算 tried）——新词源若仍被判否，
@@ -1708,8 +1741,7 @@ export function usePlayer({
         // 要等下一次任意歌单写才经 slimTrack 落盘——用户直接关页则下
         // 会话重走判否→藏词→rematch 循环。服务端 song_match 行已被
         // /match/retry 覆写兜底，两端同写才算闭环
-        applyMatchResult(song, matched, { matchedBy: matched.matchedBy, matchScore: matched.score })
-        savePlaylistsToStorage()
+        syncMatchToLibrary(song, matched, { matchedBy: matched.matchedBy, matchScore: matched.score })
         // RTT 期间歌可能已切走（signal 随切歌 abort 通常已把请求打断；
         // 陈旧序未 abort 时靠这层再兜）：写回/落盘照做（那是曲的持久
         // 属性），只给仍正播的曲补 toast+热重载，别替没人看的歌刷词
@@ -1780,8 +1812,7 @@ export function usePlayer({
         // 持久属性修正（与 rematchLyricSource 同口径：曲对象是歌单里的
         // 共享引用，写它不打扰当前播放），不因 stale 弃写——已到手的匹配
         // 白丢会让 rematchUnboundTried 已记账的本曲拖到下次会话才愈
-        applyMatchResult(song, matched, { matchedBy: matched.matchedBy, matchScore: matched.score })
-        savePlaylistsToStorage()
+        syncMatchToLibrary(song, matched, { matchedBy: matched.matchedBy, matchScore: matched.score })
         // stale（切走/信号作废）只闸歌词重载与提示——别替没人看的歌刷词
         if (signal?.aborted || currentPlayingId !== song.id) return
         toast('词源已自动重匹配', 'success') // 与判否换绑同文案——人还在看才发
@@ -1855,8 +1886,7 @@ export function usePlayer({
       // 写回段与读段分 try：applyMatchResult/落盘的缺陷不许静默吞成
       // 「请求失败」——后台自愈不打扰用户照旧，但留 warn 可查
       try {
-        applyMatchResult(song, match, { matchedBy: match.matchedBy, matchScore: match.score })
-        savePlaylistsToStorage() // 显式调用制——只变异不落盘会丢「关页前刚水合的绑定」
+        syncMatchToLibrary(song, match, { matchedBy: match.matchedBy, matchScore: match.score })
       } catch (e) {
         console.warn('绑定态水合写回失败:', e?.message || e)
       }
@@ -1884,12 +1914,11 @@ export function usePlayer({
       // neteaseId：异引用对象的错配元信息残留要连根修，与菜单侧口径齐；
       // matched 缺席（解绑或旧调用方不捎第 4 参）维持裸写原口径
       if (matched && typeof matched === 'object') {
-        applyMatchResult(currentSong.value, matched,
+        syncMatchToLibrary(currentSong.value, matched,
           { matchedBy: matched.matchedBy, matchScore: matched.score })
       } else {
-        currentSong.value.neteaseId = neteaseId ?? null
+        syncMatchToLibrary(currentSong.value, neteaseId ?? null)
       }
-      savePlaylistsToStorage()
       void loadLyrics(currentSong.value)
     }
     lyricRematchHandler = onLyricRematch
@@ -1996,6 +2025,7 @@ export function usePlayer({
           // 判否是词源错配信号——外源曲把当前 neteaseId 否进 excludeIds
           // 重跑服务端匹配链，命中即换绑+热重载（每曲每会话限一次，见
           // rematchLyricSource）。词已藏才发：不在判否原地等匹配 RTT
+          if (signal?.aborted) return
           await rematchLyricSource(song, lyricId, signal)
           return // 词源错了就不必再翻译错词
         }
@@ -2266,9 +2296,9 @@ export function usePlayer({
     // 任务在服务端跑：切歌/换代不打断在途下载——只挡结果 toast 与终态
     // 写回（stale 判 currentPlayingId）；busy 闸按曲锚定（downloadingSongId），
     // 换回在途曲仍显下载中、同曲连点不重复提交
-    const downloadingSongId = ref(null)
-    const songDownloading = computed(() => downloadingSongId.value != null
-      && String(downloadingSongId.value) === String(currentSong.value?.id))
+    const downloadingSongIds = ref(new Set())
+    const songDownloading = computed(() => currentSong.value != null
+      && downloadingSongIds.value.has(String(currentSong.value.id)))
     const downloadCurrentSong = async () => {
       const song = currentSong.value
       // file_ 上传曲资产本就在服务端（键面也不亮）；busy 闸挡同曲连点
@@ -2297,8 +2327,11 @@ export function usePlayer({
         return
       }
       // 结果 toast/终态写回的归属闸：任务本体不受切歌影响（服务端继续跑）
-      const stale = () => currentPlayingId !== song.id
-      downloadingSongId.value = song.id
+      const stale = () => disposed || currentPlayingId !== song.id
+      const songKey = String(song.id)
+      const nextSet = new Set(downloadingSongIds.value)
+      nextSet.add(songKey)
+      downloadingSongIds.value = nextSet
       try {
         // 本地单先补镜像（幂等：内容签名未变服务端短路返回）——顶替寻址的
         // 兜底单同样要先把曲目表镜像上去，服务端才认得出该曲成员。寻址对象
@@ -2307,6 +2340,7 @@ export function usePlayer({
         if (isLocalPlaylistId(playlistId) && pl) {
           await downloadsApi.mirrorLocalPlaylist(pl).catch(() => null)
         }
+        if (disposed) return
         let submitted = null
         try {
           submitted = await downloadsApi.downloadSongToServer(playlistId, song.id, {
@@ -2333,6 +2367,7 @@ export function usePlayer({
           // 409 = 该曲任务已在跑——瞬时态不是失败：既有任务继续下，进轮询等终态
           if (e?.response?.status !== 409) throw e
         }
+        if (disposed) return
         if (submitted?.data?.status === 'completed') {
           if (!stale()) toast('下载成功', 'success')
           return
@@ -2342,12 +2377,14 @@ export function usePlayer({
         // 失联才弃、封顶 3min——超时任务在服务端照跑，只少一枚成功 toast
         const deadline = Date.now() + 3 * 60 * 1000
         let pollErrors = 0
-        while (Date.now() < deadline) {
+        while (!disposed && Date.now() < deadline) {
           await new Promise(r => setTimeout(r, 1500))
+          if (disposed) return
           let st = null
           try {
             st = (await downloadsApi.getSongDownloadStatus(playlistId, song.id))?.data
           } catch { /* 探测抛错与下方 data 缺省同归失联计数 */ }
+          if (disposed) return
           // data 缺省的 200 回包（网关掐 body/代理截断）与抛错同计——
           // 探测内容不可读即失联，攒满阈值收束而非空轮撑到 deadline
           if (st == null) { if (++pollErrors >= 3) break; continue }
@@ -2370,8 +2407,8 @@ export function usePlayer({
       } catch (e) {
         if (!stale()) toast(`下载失败：${apiErrorMessage(e) || '网络错误'}`, 'error')
       } finally {
-        // 闸按曲锚定：期间别曲下载把标记换走了不能误解别人的锁
-        if (String(downloadingSongId.value) === String(song.id)) downloadingSongId.value = null
+        const cleaned = new Set(downloadingSongIds.value)
+        if (cleaned.delete(songKey)) downloadingSongIds.value = cleaned
       }
     }
 
@@ -2419,7 +2456,21 @@ export function usePlayer({
       // 走 Howler 内部 _queue 排队，onload 的 autoplay 分支又补一次 play——
       // 两条 _inactiveSound 各起一个轨道叠加成双音轨。加载中本就无声可听，
       // 播放键按了也无可闻反馈——吞掉这次点击是唯一不叠轨的口径
-      if (howl.state?.() === 'loading') return
+      if (howl.state?.() === 'loading') {
+        // 移动端无用户手势冷启建的 Howl 可能被浏览器挂起在 'loading'；
+        // 用户点播放键即提供手势，回收旧实例并在手势内重建，避免干等 20s/90s 看门狗
+        if (howlCreatedWithoutActivation && currentSong.value) {
+          howl.unload()
+          howl = null
+          howlCreatedWithoutActivation = false
+          void playSong(currentSong.value, {
+            preserveContext: true,
+            autoplay: true,
+            seekTime: pendingSeekTime ?? currentTime.value
+          })
+        }
+        return
+      }
 
       if (isPlaying.value) {
         howl.pause()
@@ -2708,6 +2759,8 @@ export function usePlayer({
     }
     // 组件卸载：清理定时器/rAF/音频，避免泄漏与卸载后重连
     onBeforeUnmount(() => {
+      disposed = true
+      unsubRemotePlayerState?.()
       if (currentAbortController) {
         currentAbortController.abort()
         currentAbortController = null
@@ -2740,7 +2793,7 @@ export function usePlayer({
     // 远端队列/进度覆盖（值只落存档，正在播的不强切）；空闲时回读 UI
     // 偏好（音量/循环/随机/自动播放等），续播位留给下次 playSong/重启
     // 恢复自然消费——不主动重建播放
-    onRemoteApply(LS_KEYS.PLAYER_STATE, () => {
+    const unsubRemotePlayerState = onRemoteApply(LS_KEYS.PLAYER_STATE, () => {
       if (howl && isPlaying.value) return
       const applied = loadPlayerStateFromStorage()
       // UI 态恢复触发 prefs watcher 冲刷 savePlayerStateToStorage：挂起窗

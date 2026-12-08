@@ -17,7 +17,7 @@
       class="fullscreen-player__canvas"
       aria-hidden="true"
       :lyrics="lyrics"
-      :current-time="currentTime"
+      :current-time="activeCurrentTime"
       :duration="duration"
       :is-playing="isPlaying"
       :lyric-mode="lyricMode"
@@ -53,20 +53,21 @@
       <div class="fullscreen-player__bottom">
         <div class="fullscreen-player__controls">
           <div class="fullscreen-player__buttons">
-            <button @click="$emit('previous-song')" class="fullscreen-player__control-button" title="上一首" aria-label="上一首"><PixelIcon name="prev" :size="22" /></button>
+            <button @click="$emit('previous-song')" :disabled="!currentSong" class="fullscreen-player__control-button" title="上一首" aria-label="上一首"><PixelIcon name="prev" :size="22" /></button>
             <button
               @click="$emit('toggle-play')"
+              :disabled="!currentSong"
               class="fullscreen-player__control-button fullscreen-player__control-button--primary"
               :class="{ 'opacity-50 cursor-progress': songSwitching }"
               :title="songSwitching ? '切换歌曲中' : (isPlaying ? '暂停' : '播放')"
               :aria-label="songSwitching ? '切换歌曲中' : (isPlaying ? '暂停' : '播放')"
             ><PixelIcon :name="isPlaying ? 'pause' : 'play'" :size="isPlaying ? 28 : 32" /></button>
-            <button @click="$emit('next-song')" class="fullscreen-player__control-button" title="下一首" aria-label="下一首"><PixelIcon name="next" :size="22" /></button>
+            <button @click="$emit('next-song')" :disabled="!currentSong" class="fullscreen-player__control-button" title="下一首" aria-label="下一首"><PixelIcon name="next" :size="22" /></button>
           </div>
 
           <div class="fullscreen-player__info-row">
             <div class="fullscreen-player__meta">
-              <span>{{ formatTime(currentTime) }}</span>
+              <span>{{ formatTime(activeCurrentTime) }}</span>
               <span class="fullscreen-player__meta-separator">/</span>
               <span>{{ formatTime(duration) }}</span>
             </div>
@@ -90,7 +91,7 @@
         <img
           v-if="stageCoverSrc"
           :src="httpsCover(stageCoverSrc)"
-          :alt="currentSong.name"
+          :alt="currentSong?.name || ''"
           class="fullscreen-player__cover"
           :class="{ 'playing-animation': isPlaying }"
         />
@@ -109,7 +110,7 @@
         role="slider"
         aria-label="播放进度"
         :aria-valuenow="Math.round(seekProgress)"
-        :aria-valuetext="`${formatTime(currentTime)} / ${formatTime(duration)}`"
+        :aria-valuetext="`${formatTime(activeCurrentTime)} / ${formatTime(duration)}`"
         aria-valuemin="0"
         aria-valuemax="100"
         tabindex="0"
@@ -123,7 +124,7 @@
         @pointermove="onProgressPointerMove"
         @pointerup="onProgressPointerUp"
         @pointercancel="onProgressPointerCancel"
-        @lostpointercapture="onProgressPointerUp"
+        @lostpointercapture="onProgressLostCapture"
       >
         <div class="player-progress-bar fullscreen-player__progress">
           <div class="player-progress-fill" :style="{ '--p': seekProgress }"></div>
@@ -134,7 +135,7 @@
 </template>
 
 <script>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import TextAliveLyricCanvas from './TextAliveLyricCanvas.vue'
 import PixelIcon from './PixelIcon.vue'
 import { formatTime } from '../lib/format'
@@ -161,7 +162,7 @@ export default {
     },
     currentTime: {
       type: Number,
-      default: 0
+      default: null
     },
     duration: {
       type: Number,
@@ -189,7 +190,10 @@ export default {
   emits: ['close', 'toggle-play', 'previous-song', 'next-song', 'seek-to', 'update-volume', 'update:lyric-mode'],
   setup(props, { emit }) {
 
-    // 进度条拖拽状态：按下期间 UI 播放在这里走，不跟随 props.currentTime 抢
+    const injectedCurrentTime = inject('playerCurrentTime', null)
+    const activeCurrentTime = computed(() => props.currentTime ?? injectedCurrentTime?.value ?? 0)
+
+    // 进度条拖拽状态：按下期间 UI 播放在这里走，不跟随 activeCurrentTime 抢
     // （与 BottomPlayer 同口径——滑杆组件间行为对齐，seek 契约=归一化比例）
     const dragActive = ref(false)
     const dragProgress = ref(0)
@@ -200,12 +204,13 @@ export default {
       if (dragActive.value) return dragProgress.value * 100
       // seek 漂移/duration 修正会让 currentTime 短暂越过 duration——钳制
       return props.duration > 0
-        ? Math.max(0, Math.min(100, (props.currentTime / props.duration) * 100))
+        ? Math.max(0, Math.min(100, (activeCurrentTime.value / props.duration) * 100))
         : 0
     })
 
     const positionFromEvent = (e, bar) => {
       const rect = bar.getBoundingClientRect()
+      if (!rect.width) return dragProgress.value
       const x = e.clientX - rect.left
       return Math.min(1, Math.max(0, x / rect.width))
     }
@@ -216,7 +221,7 @@ export default {
     }
 
     const nudgeSeek = (sec) => {
-      const target = Math.max(0, Math.min(props.duration || 0, props.currentTime + sec))
+      const target = Math.max(0, Math.min(props.duration || 0, activeCurrentTime.value + sec))
       emit('seek-to', props.duration ? target / props.duration : 0)
     }
 
@@ -240,6 +245,13 @@ export default {
       dragPointerId.value = null
       // 发 up 点实况而非末次 move 值——coalesced events 下甩动松手不滞后
       emit('seek-to', positionFromEvent(e, e.currentTarget))
+    }
+
+    const onProgressLostCapture = (e) => {
+      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
+      dragActive.value = false
+      dragPointerId.value = null
+      emit('seek-to', dragProgress.value)
     }
 
     /* 浏览器接管手势（pan-y 竖滑起步）时只收拖拽态不 emit——
@@ -281,6 +293,7 @@ export default {
 
     const handleKeydown = (event) => {
       wake()
+      if (event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape') {
         // 确认弹层（pixelConfirm）叠在沉浸层上时 Esc 归确认框——App 全局链
         // 按「取消」结算；本层不抢关，否则一键双关把两层一起收掉。
@@ -288,6 +301,7 @@ export default {
         // isConfirmOpen 兜底——overlay 内结算后 state 虽空，feedback 的
         // 「本拍刚结算」戳仍报开，两路叠住同一发按键
         if (event.defaultPrevented || isConfirmOpen()) return
+        event.preventDefault()
         emit('close')
         return
       }
@@ -318,7 +332,9 @@ export default {
     })
 
     onUnmounted(() => {
-      document.body.style.overflow = prevBodyOverflow
+      if (document.body.style.overflow === 'hidden') {
+        document.body.style.overflow = prevBodyOverflow
+      }
       window.removeEventListener('keydown', handleKeydown)
       clearTimeout(chromeHideTimer)
       // 归还前先确认触发元素仍在树里——宿主可能同拍卸载（如路由切走）
@@ -327,6 +343,7 @@ export default {
 
     return {
       rootEl,
+      activeCurrentTime,
       seekProgress,
       formatTime,
       httpsCover,
@@ -336,6 +353,7 @@ export default {
       onProgressPointerDown,
       onProgressPointerMove,
       onProgressPointerUp,
+      onProgressLostCapture,
       onProgressPointerCancel,
       chromeHidden,
       wake,

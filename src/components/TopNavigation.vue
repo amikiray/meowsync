@@ -563,6 +563,7 @@ export default {
 
     // combobox 键盘交互：↓↑ 在建议间移动，Enter 选中或搜索，Esc 关下拉
     const onKeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (suggestOpen.value && suggestions.value.length) {
         // aria-activedescendant 语义要求激活项可见——下拉限高内滚后须跟随滚动
         const scrollActiveIntoView = () => {

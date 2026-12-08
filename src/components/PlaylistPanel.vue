@@ -139,98 +139,94 @@
             <PixelIcon name="kebab" :size="15" />
           </button>
         </div>
-
-        <!-- 下拉菜单 - 使用 Teleport 确保显示在外部 -->
-        <Teleport to="body">
-          <div
-            v-if="openMenuId === playlist.id"
-            class="pg-menu playlist-menu"
-            role="menu"
-            :style="getMenuPosition(playlist.id)"
-            @keydown="cycleMenuItems"
-          >
-            <!-- 触屏入口：封面悬停 ▶ 在 hover:none 下已不常显（整面可点=
-                 一点就清队列播放，与点名「打开」同面双义）——播放入口收进 ⋯
-                 菜单首项；桌面 hover/focus 封面上直放不变 -->
-            <button
-              type="button"
-              @click.stop="$emit('play-playlist', playlist); closeMenu()"
-              class="pg-menu-item"
-              role="menuitem"
-            ><PixelIcon name="play" :size="13" /> 播放歌单</button>
-            <button
-              v-if="isEditableLocalPlaylistId(playlist.id)"
-              type="button"
-              class="pg-menu-item"
-              role="menuitem"
-              @click.stop="onEditPlaylist(playlist)"
-            >编辑歌单</button>
-            <button
-              v-if="!isShareShell(playlist)"
-              type="button"
-              @click.stop="downloadPlaylist(playlist)"
-              class="pg-menu-item"
-              role="menuitem"
-            >
-              下载歌单
-            </button>
-            <button
-              v-if="!isShareShell(playlist)"
-              type="button"
-              @click.stop="downloadPlaylist(playlist, { video: true })"
-              class="pg-menu-item"
-              role="menuitem"
-            >
-              下载歌单（含视频）
-            </button>
-            <button
-              v-if="!isShareShell(playlist)"
-              type="button"
-              @click.stop="viewDownloadProgress(playlist)"
-              :disabled="downloadingIds.has(String(playlist.id))"
-              :title="downloadingIds.has(String(playlist.id)) ? '队列创建中，稍候' : ''"
-              class="pg-menu-item"
-              role="menuitem"
-            >
-              下载进度
-            </button>
-            <button
-              v-if="isNeteasePlaylist(playlist)"
-              type="button"
-              @click.stop="openInNetease(playlist)"
-              class="pg-menu-item"
-              role="menuitem"
-            >
-              打开网易云
-            </button>
-            <!-- 「复制分享链接」已删——行内分享键（shareOrCopy：系统分享+
-                 复制降级）同能覆盖，菜单里两份入口是噪音 -->
-            <button
-              v-if="!isShareShell(playlist)"
-              type="button"
-              @click.stop="deletePlaylistDownloads(playlist)"
-              class="pg-menu-item"
-              role="menuitem"
-            >
-              删除已下载歌曲
-            </button>
-            <button
-              type="button"
-              @click.stop="removePlaylist(playlist.id)"
-              class="pg-menu-item pg-menu-item--danger"
-              role="menuitem"
-            >
-              删除歌单
-            </button>
-          </div>
-        </Teleport>
       </div>
     </div>
+
+    <!-- 单例下拉菜单 - 提到 v-for 外避免每个歌单创建一个 Teleport 锚点 -->
+    <Teleport to="body">
+      <div
+        v-if="openPlaylist"
+        class="pg-menu playlist-menu"
+        role="menu"
+        :style="getMenuPosition(openPlaylist.id)"
+        @keydown="cycleMenuItems"
+      >
+        <button
+          type="button"
+          @click.stop="$emit('play-playlist', openPlaylist); closeMenu()"
+          class="pg-menu-item"
+          role="menuitem"
+        ><PixelIcon name="play" :size="13" /> 播放歌单</button>
+        <button
+          v-if="isEditableLocalPlaylistId(openPlaylist.id)"
+          type="button"
+          class="pg-menu-item"
+          role="menuitem"
+          @click.stop="onEditPlaylist(openPlaylist)"
+        >编辑歌单</button>
+        <button
+          v-if="!isShareShell(openPlaylist)"
+          type="button"
+          @click.stop="downloadPlaylist(openPlaylist)"
+          class="pg-menu-item"
+          role="menuitem"
+        >
+          下载歌单
+        </button>
+        <button
+          v-if="!isShareShell(openPlaylist)"
+          type="button"
+          @click.stop="downloadPlaylist(openPlaylist, { video: true })"
+          class="pg-menu-item"
+          role="menuitem"
+        >
+          下载歌单（含视频）
+        </button>
+        <button
+          v-if="!isShareShell(openPlaylist)"
+          type="button"
+          @click.stop="viewDownloadProgress(openPlaylist)"
+          :disabled="downloadingIds.has(String(openPlaylist.id))"
+          :title="downloadingIds.has(String(openPlaylist.id)) ? '队列创建中，稍候' : ''"
+          class="pg-menu-item"
+          role="menuitem"
+        >
+          下载进度
+        </button>
+        <button
+          v-if="isNeteasePlaylist(openPlaylist)"
+          type="button"
+          @click.stop="openInNetease(openPlaylist)"
+          class="pg-menu-item"
+          role="menuitem"
+        >
+          打开网易云
+        </button>
+        <button
+          v-if="!isShareShell(openPlaylist)"
+          type="button"
+          :disabled="deletingDownloadIds.has(String(openPlaylist.id))"
+          @click.stop="deletePlaylistDownloads(openPlaylist)"
+          class="pg-menu-item"
+          role="menuitem"
+        >
+          删除已下载歌曲
+        </button>
+        <button
+          type="button"
+          @click.stop="removePlaylist(openPlaylist.id)"
+          class="pg-menu-item pg-menu-item--danger"
+          role="menuitem"
+        >
+          删除歌单
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script>
-import { ref, reactive, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { computed, ref, reactive, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { downloadsApi } from '../api/downloads'
 import { apiErrorMessage } from '../api/http'
 import { shareOrCopy, playlistShareUrl, mixShareIds, isEmptyMixShareUrl } from '../lib/share'
@@ -274,6 +270,7 @@ export default {
   emits: ['select-playlist', 'play-playlist', 'remove-playlist', 'playlist-downloads-deleted', 'open-create-playlist', 'edit-playlist', 'view-download-progress', 'nav-view'],
   setup(props, { emit }) {
     const openMenuId = ref(null)
+    const openPlaylist = computed(() => openMenuId.value == null ? null : (props.userPlaylists.find(p => p.id === openMenuId.value) || null))
     const menuPositions = ref({})
     // 最近开菜单的 ⋯键本体——Esc 解散菜单时焦点归还它，不落 body
     let menuTriggerEl = null
@@ -380,7 +377,7 @@ export default {
 
     const openInNetease = (playlist) => {
       const url = `https://music.163.com/#/playlist?id=${playlist.id}`
-      window.open(url, '_blank', 'noopener')
+      window.open(url, '_blank', 'noopener,noreferrer')
       closeMenu()
     }
 
@@ -532,13 +529,20 @@ export default {
       closeMenu(playlist.id)
     }
 
+    const deletingDownloadIds = reactive(new Set())
     const deletePlaylistDownloads = async (playlist) => {
+      const pid = String(playlist.id)
+      if (deletingDownloadIds.has(pid)) {
+        closeMenu(playlist.id)
+        return
+      }
       // confirm 取消分支与 removePlaylist 行为一致：也关菜单
       if (!await pixelConfirm(`确定要删除歌单 "${playlist.name}" 的已下载歌曲吗？`, { confirmText: '删除', danger: true })) {
         closeMenu(playlist.id)
         return
       }
-
+      closeMenu(playlist.id)
+      deletingDownloadIds.add(pid)
       try {
         // 本地单先尝试镜像再删：镜像只是让行存在的手段——删除按歌单行清任务+文件，
         // 与曲目集无关。镜像任何失败（400 全 bv_/网络抖动）都继续删——旧镜像行
@@ -569,6 +573,7 @@ export default {
         const message = apiErrorMessage(error)
         toast('删除失败: ' + message, 'error')
       } finally {
+        deletingDownloadIds.delete(pid)
         closeMenu(playlist.id)
       }
     }
@@ -579,13 +584,15 @@ export default {
      // 豁免菜单本体与触发键 .pl-action：同一行的 ⋯ 先 pointerdown 关再
      // click 重开会变"关不掉"；分享键自身 closeMenu 兜底不影响
      const handleClickOutside = (event) => {
-       if (!event.target.closest('.playlist-menu, .pl-action')) {
+       if (!(event.target instanceof Element) || !event.target.closest('.playlist-menu, .pl-action')) {
          closeMenu()
        }
      }
 
     return {
        openMenuId,
+       openPlaylist,
+       deletingDownloadIds,
        toggleMenu,
        closeMenu,
        downloadingIds,

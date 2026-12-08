@@ -42,8 +42,10 @@ export function isVipUnplayable(song, caps) {
 
 /** 艺人名兜底：ar||artists 数组 → "a, b"，空则 未知艺术家 */
 export function songArtists(song) {
-  const list = song?.ar || song?.artists || []
-  return list.map(a => a?.name).filter(Boolean).join(', ') || '未知艺术家'
+  const raw = Array.isArray(song?.ar) && song.ar.length
+    ? song.ar
+    : (Array.isArray(song?.artists) ? song.artists : [])
+  return raw.map(a => (typeof a === 'string' ? a : a?.name)).filter(Boolean).join(', ') || '未知艺术家'
 }
 
 // 封面统一兜底：provider 曲封面在 al.picUrl；网易云曲另有顶层 picUrl /
@@ -103,23 +105,28 @@ export function proxiedCoverUrl(url) {
   // 幂等：已代理形逐字节原样——宿主闸后只认相对形与本服务前缀绝对形
   if (isProxiedImgParsed(probe, s, base)) return s
   if (base && s.startsWith(base + '/')) return s                     // 本服务工件（file_ 封面等）
-  // 同源相对 URL 直通；'/\h' 不放此支——反斜杠会被升格 //h 外联，落畸形口径
-  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) return s
+  // 相对 URL（同源 '/...' 或裸相对 'covers/x.jpg'）：用 WHATWG probe 的宿主
+  // 等价判定而非手写前缀——'/\\t/evil.com' 在浏览器会被剥除 \\t 后升格成外联，
+  // 含反斜杠或控制空白的串一律 fail-closed 归 ''
+  if (probe.host === IMG_REF_BASE.host && probe.protocol === IMG_REF_BASE.protocol) {
+    return /[\t\r\n\\]/.test(s) ? '' : s
+  }
   // '//host/x' 协议相对引用恒指外联宿主——不再升格白名单，与异 scheme 同拒
   if (s.startsWith('//')) return ''
   let parsed
   try {
     parsed = new URL(s)
   } catch {
-    // 裸相对串（'covers/x.jpg'）透传——probe 已证浏览器只按本页基址解析同源；
-    // 含 \ 的引用会被 WHATWG 升格成 //host 外联，同归空串
-    return s.includes('\\') ? '' : s
+    return ''
   }
-  // Non-http(s)：只放 data:/blob:（CSP img-src 已放 data: 的既有语义保持）；
-  // javascript:/vbscript:/file: 等异 scheme 一律归 ''——img 渲染上下文里
-  // 它们不是合法封面来源，透传只留注入/探测面
+  // Non-http(s)：仅放安全位图 data: 与 blob:（阻断 data:image/svg+xml、data:text/html
+  // 及 javascript:/vbscript:/file: 等非封面来源）
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return (parsed.protocol === 'data:' || parsed.protocol === 'blob:') ? s : ''
+    if (parsed.protocol === 'blob:') return s
+    if (parsed.protocol === 'data:') {
+      return /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,/i.test(s) ? s : ''
+    }
+    return ''
   }
   // 非标端口全拒——口径刻意比服务端 net-guard 严：normalizeOutboundUrl 放行
   // 跨 scheme 标准端口（https://h:80、http://h:443 仍属 {80,443} 上界），客户端
@@ -419,13 +426,14 @@ export function songSourceUrl(song) {
   const bvM = BV_TRACK_ID_RE.exec(id)
   const bvid = song.bilibili?.bvid || bvM?.[1]
   if (bvid) {
-    const page = +song.bilibili?.page || +bvM?.[2] || 0
-    return `https://www.bilibili.com/video/${bvid}${page > 1 ? `?p=${page}` : ''}`
+    const rawPage = Number(song.bilibili?.page || bvM?.[2] || 0)
+    const page = Number.isInteger(rawPage) && rawPage > 1 ? rawPage : 0
+    return `https://www.bilibili.com/video/${encodeURIComponent(bvid)}${page > 1 ? `?p=${page}` : ''}`
   }
   const vid = song.youtube?.videoId || YT_TRACK_ID_RE.exec(id)?.[1]
-  if (vid) return `https://www.youtube.com/watch?v=${vid}`
+  if (vid) return `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}`
   const mid = song.qq?.mid || QQ_SONG_ID_RE.exec(id)?.[1]
-  if (mid) return `https://y.qq.com/n/ryqq/songDetail/${mid}`
+  if (mid) return `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(mid)}`
   if (NETEASE_ID_RE.test(id)) return `https://music.163.com/song?id=${id}`
   return null
 }

@@ -184,21 +184,25 @@ function connect() {
     reconnectTimer = null
   }
   if (ws) {
+    ws.onopen = null
+    ws.onmessage = null
     ws.onclose = null
     ws.onerror = null
     try { ws.close() } catch { /* 已关 */ }
     ws = null
   }
-  ws = new WebSocket(props.wsUrl, props.wsProtocols)
+  const sock = ws = new WebSocket(props.wsUrl, props.wsProtocols)
 
-  ws.onopen = () => {
+  sock.onopen = () => {
+    if (ws !== sock) return
     retries = 0
     connected.value = true
     hostDisconnected.value = false
     gaveUp.value = false // 防御性复位：未来若出现重连路径可自动恢复
   }
 
-  ws.onmessage = (e) => {
+  sock.onmessage = (e) => {
+    if (ws !== sock) return
     try {
       const msg = JSON.parse(e.data)
       if (msg.type === MSG_TYPES.STATE_UPDATE) {
@@ -222,7 +226,8 @@ function connect() {
     } catch {}
   }
 
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (ws !== sock) return
     connected.value = false
     ws = null
     resetDragState() // 同上：滑块随 connected=false 被摘除，不能留下悬挂标志
@@ -236,9 +241,7 @@ function connect() {
     reconnectTimer = setTimeout(connect, 3000)
   }
 
-  // 用闭包局部 sock 而非共享 ws——与未来多 socket 场景对齐 App.vue 的纪律
-  const sock = ws
-  ws.onerror = () => {
+  sock.onerror = () => {
     sock.close()
   }
 }

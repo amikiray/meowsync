@@ -59,10 +59,14 @@ export function trapTabKeydown(e, container = e.currentTarget) {
  */
 export function cycleMenuItems(e, itemSel = '.pg-menu-item:not([disabled])') {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return false
+  const ae = document.activeElement
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) {
+    return false
+  }
   const items = [...e.currentTarget.querySelectorAll(itemSel)]
   if (!items.length) return false
   e.preventDefault()
-  const i = items.indexOf(document.activeElement)
+  const i = items.indexOf(ae)
   const dir = e.key === 'ArrowDown' ? 1 : -1
   const next = i === -1
     ? (dir === 1 ? 0 : items.length - 1)

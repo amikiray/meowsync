@@ -170,7 +170,11 @@ export function useVirtualList({
   const reset = () => {
     // 注意多根语义：所有候选根一并归零（含整页滚候选）——多根消费方
     // 若只要「当前真滚动器」回卷，应自行挑根而非直接用本函数
-    for (const el of (scrollRoots?.() || []).filter(Boolean)) el.scrollTop = 0
+    const els = (scrollRoots?.() || []).filter(Boolean)
+    for (const el of els) el.scrollTop = 0
+    if (!els.length || !pickScroller()) {
+      try { window.scrollTo?.(0, 0) } catch { /* jsdom 无实现 */ }
+    }
     startIndex.value = 0
     update()
   }
@@ -178,21 +182,26 @@ export function useVirtualList({
   // 滚动器/尺寸/可见性变化的统一归口：候选元素集合变化（迟挂 ref 落地/
   // v-if 分支切换）由 watchEffect 依赖跟踪自动重绑；ResizeObserver 接
   // breakpoint 翻转与 v-show 显隐（display:none→block 会触发 RO）。
-  // 首帧窗算走 microtask——update() 同步跑会把 total/pinIndex 读进
-  // watchEffect 依赖，源每动一次就重绑一轮监听
+  // 同时挂 window scroll（viewport 退化分支必须有事件源）；首帧窗算走
+  // microtask 并带 active 取消闸，避免卸载后回写
   watchEffect((onCleanup) => {
+    let active = true
+    const onEvent = () => { if (active) update() }
     const els = (scrollRoots?.() || []).filter(Boolean)
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onEvent) : null
     for (const el of els) {
-      el.addEventListener('scroll', update, { passive: true })
+      el.addEventListener('scroll', onEvent, { passive: true })
       ro?.observe(el)
     }
-    window.addEventListener('resize', update)
-    queueMicrotask(update)
+    window.addEventListener('scroll', onEvent, { passive: true })
+    window.addEventListener('resize', onEvent)
+    queueMicrotask(onEvent)
     onCleanup(() => {
-      for (const el of els) el.removeEventListener('scroll', update)
+      active = false
+      for (const el of els) el.removeEventListener('scroll', onEvent)
       ro?.disconnect()
-      window.removeEventListener('resize', update)
+      window.removeEventListener('scroll', onEvent)
+      window.removeEventListener('resize', onEvent)
     })
   })
 

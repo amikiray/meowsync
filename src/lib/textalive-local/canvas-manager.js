@@ -81,6 +81,7 @@ export class CanvasManager {
 
   setLyrics(lyrics) {
     this._lyrics = Array.isArray(lyrics) ? lyrics : []
+    this._maxEndTime = this._lyrics.reduce((m, l) => Math.max(m, l.endTime || 0), 0)
     this.resetLayout()
     this._drawBg()
     this._drawLyrics()
@@ -166,11 +167,14 @@ export class CanvasManager {
   resize() {
     if (!this._ctx) return
     const rect = this._container.getBoundingClientRect()
-    this._stw = Math.max(Math.floor(rect.width || window.innerWidth), 1)
-    this._sth = Math.max(Math.floor(rect.height || window.innerHeight), 1)
-    // devicePixelRatio：backing store 按 DPR 放大并用 setTransform 恢复逻辑像素，
-    // 否则高分屏/手机上文字全模糊（上限 2 控制显存占用）
+    const nextW = Math.max(Math.floor(rect.width || window.innerWidth), 1)
+    const nextH = Math.max(Math.floor(rect.height || window.innerHeight), 1)
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    // 逻辑尺寸与 DPR 未变时跳过 backing store 重建，避免 ResizeObserver 抖动触发整帧闪烁
+    if (nextW === this._stw && nextH === this._sth && dpr === this._dpr) return
+    this._stw = nextW
+    this._sth = nextH
+    this._dpr = dpr
     this._can.width = Math.floor(this._stw * dpr)
     this._can.height = Math.floor(this._sth * dpr)
     this._ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -182,16 +186,23 @@ export class CanvasManager {
     if (!this._ctx) return
     window.removeEventListener('resize', this._handleResize)
     this._resizeObserver?.disconnect()
+    this._resizeObserver = null
+    this._can.width = 0
+    this._can.height = 0
     this._can.remove()
+    this._ctx = null
+    this._lyrics = []
+    this._lineState?.clear?.()
   }
 
   _drawBg() {
     if (!this._ctx) return
     const space = this._space
-    const ox = this._px % space
-    const oy = this._py % space
-    const nx = this._stw / space + 1
-    const ny = this._sth / space + 1
+    // 正余数归一到 [0, space)，并从 -1 起绘，避免正偏移漏画左/上边缘十字线
+    const ox = ((this._px % space) + space) % space
+    const oy = ((this._py % space) + space) % space
+    const nx = Math.ceil(this._stw / space) + 1
+    const ny = Math.ceil(this._sth / space) + 1
     const ctx = this._ctx
 
     ctx.clearRect(0, 0, this._stw, this._sth)
@@ -199,8 +210,8 @@ export class CanvasManager {
     ctx.lineWidth = 1
     ctx.beginPath()
 
-    for (let y = 0; y <= ny; y += 1) {
-      for (let x = 0; x <= nx; x += 1) {
+    for (let y = -1; y <= ny; y += 1) {
+      for (let x = -1; x <= nx; x += 1) {
         const tx = x * space + ox
         const ty = y * space + oy
         ctx.moveTo(tx - 8, ty)
@@ -219,9 +230,10 @@ export class CanvasManager {
       this._activeLyricIndex = -1
       return -1
     }
-    // 全部行未开始/已过期时短路：activeIndex===-1 时否则每帧从头扫整表
+    // 使用全部行最大 endTime（而非末行 endTime），避免倒数第二行长于最后一行时提前整屏截断
+    const maxEnd = this._maxEndTime ?? lyrics[lyrics.length - 1].endTime
     if (position < lyrics[0].startTime ||
-        position > lyrics[lyrics.length - 1].endTime + LYRIC_PERSIST_MS) {
+        position > maxEnd + LYRIC_PERSIST_MS) {
       this._activeLyricIndex = -1
       return -1
     }
@@ -345,9 +357,8 @@ export class CanvasManager {
       return candidates
     }
 
-    // 视口安全区：歌词落位只允许在屏幕内缩 VIEW_MARGIN_CELLS 的范围内，
-    // 否则长句尾部会被排进永远看不见的位置
-    const viewPad = space * VIEW_MARGIN_CELLS
+    // 窄屏安全钳制：确保 viewPad 永不超过宽/高的 25%，避免 inView 恒假引发 40 环螺旋扫描风暴
+    const viewPad = Math.min(space * VIEW_MARGIN_CELLS, this._stw * 0.25, this._sth * 0.25)
     const inView = (pos) => {
       const sx = this._px + pos.x * space + space / 2
       const sy = this._py + pos.y * space + space / 2
@@ -410,7 +421,8 @@ export class CanvasManager {
         // 落位闸放宽到 persist 期：seek 落进句中/淡出窗的块也能补放，
         // 否则残句永久缺块（revealProgress 已满，放置即完整呈现）
         if (position <= lyric.endTime + LYRIC_PERSIST_MS) {
-          if (!lyric.isDraw && position >= (lyric._placeRetryAt || 0)) {
+          const wallNow = performance.now()
+          if (!lyric.isDraw && wallNow >= (lyric._placeRetryAt || 0)) {
             const state = lineStateOf(lyric)
 
             // 链尾失效检测：尾块被回退 seek 重置（tailIndex >= i）或已出存续窗时，
@@ -522,9 +534,9 @@ export class CanvasManager {
               }
             }
 
-            // 落位失败节流：屏幕饱和时不至于每帧跑完整候选+螺旋
+            // 落位失败节流走单调墙钟，避免回退 seek 时滞留直到播过原时间点
             if (!lyric.isDraw) {
-              lyric._placeRetryAt = position + PLACE_RETRY_INTERVAL_MS
+              lyric._placeRetryAt = wallNow + PLACE_RETRY_INTERVAL_MS
             }
           }
         }

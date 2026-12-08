@@ -4,7 +4,7 @@
 // （upload.onprogress 是浏览器里唯一的上行进度事件源）。
 // 返回 { promise, abort }——大文件（audio 512MB / video 2GB）上传中必须给
 // 逃生通道；abort 走 xhr.onabort → promise reject('已取消')
-import { API_BASE_URL, downloadTokenHeaders } from './http.js'
+import { API_BASE_URL, downloadTokenHeaders, checkAuthGateResponse } from './http.js'
 import { UPLOADS_PLAYLIST_ID, fileArtifactUrl } from '../lib/song.js'
 
 export { UPLOADS_PLAYLIST_ID, fileArtifactUrl }
@@ -39,8 +39,13 @@ export function uploadFile({ kind, file, filename, songId, onProgress }) {
       armStall()
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
     }
+    xhr.upload.onload = () => {
+      clearTimeout(stallTimer)
+      stallTimer = setTimeout(() => { timedOut = true; xhr.abort() }, 300000)
+    }
     xhr.onload = () => {
       disarmStall()
+      checkAuthGateResponse(xhr.status, xhr.getResponseHeader?.('x-ms-auth'), '/uploads')
       let body = null
       try { body = JSON.parse(xhr.responseText) } catch { /* 非 JSON 错误页 */ }
       if (xhr.status >= 200 && xhr.status < 300 && body?.code === 200) {
@@ -76,6 +81,7 @@ export async function deleteUploadedSong(songId) {
   }
   // 与 uploadFile 同口径校验——401/404/409/429 不能报「已删除」（破坏性操作
   // 谎报结果 = 用户以为资产清了实际还在盘上）
+  checkAuthGateResponse(r.status, r.headers?.get?.('x-ms-auth'), '/uploads')
   let body = null
   try { body = await r.json() } catch { /* 非 JSON 错误页 */ }
   if (!r.ok || body?.code !== 200) {

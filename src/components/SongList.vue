@@ -363,6 +363,7 @@
             type="button"
             class="pg-menu-item"
             role="menuitem"
+            :disabled="Boolean(serverDownloadingStates[showDownloadMenu])"
             @click="toggleServerDownload(menuSong)"
           >
             <template v-if="serverDownloadingStates[showDownloadMenu]"><span class="pixel-loading" aria-hidden="true"></span> 处理中...</template>
@@ -376,6 +377,7 @@
             type="button"
             class="pg-menu-item"
             role="menuitem"
+            :disabled="Boolean(serverDownloadingStates[showDownloadMenu])"
             @click="downloadServerVideo(menuSong)"
           >
             <template v-if="serverDownloadingStates[showDownloadMenu]"><span class="pixel-loading" aria-hidden="true"></span> 处理中...</template>
@@ -402,6 +404,7 @@
             type="button"
             class="pg-menu-item pg-menu-item--danger"
             role="menuitem"
+            :disabled="Boolean(serverDownloadingStates[showDownloadMenu])"
             @click="toggleServerDownload(menuSong)"
           >
             <template v-if="serverDownloadingStates[showDownloadMenu]"><span class="pixel-loading" aria-hidden="true"></span> 处理中...</template>
@@ -991,31 +994,45 @@ export default {
     // 离场滚动记忆：点歌进 watch 即整卸——回来还在原行附近，不塌回顶部。
     // 键绑歌单身份（换内容不还原）；spacer 让全量 scrollHeight 首帧就
     // 真实存在——不再需要 ensureRendered 先物化前缀窗，直接还位
-    const scrollMemKey = () => `songs:${props.selectedPlaylist?.id ?? ''}`
+    const scrollMemKey = (id = props.selectedPlaylist?.id) => `songs:${id ?? ''}`
     let cancelScrollRestore = null
-    onMounted(() => {
-      const m = readScrollMem(scrollMemKey())
+    let stopPendingRowsWatch = null
+    let unmounted = false
+    const scheduleScrollRestore = (id) => {
+      cancelScrollRestore?.()
+      cancelScrollRestore = null
+      stopPendingRowsWatch?.()
+      stopPendingRowsWatch = null
+      const m = readScrollMem(scrollMemKey(id))
       if (!m) return
-      // 挂载期 loading/空态下 rowsEl 尚未渲出（v-else 分支）——只试一次会
-      // 把还位永久丢弃；挂一次性 watcher 等滚动器首渲后再还位。
-      // isConnected 挡 nextTick 间隙里整卸后对游离节点空转。
-      // （不能 watch+immediate 里自闭 stop：immediate 回调同步跑在 watch()
-      // 返回之前，句柄还在 TDZ——已渲路径只能手动分流）
       const restore = (el) => nextTick(() => {
-        if (el.isConnected) cancelScrollRestore = restoreScrollTop(el, m.top)
+        if (!unmounted && el.isConnected && String(props.selectedPlaylist?.id ?? '') === String(id ?? '')) {
+          cancelScrollRestore = restoreScrollTop(el, m.top)
+        }
       })
       if (rowsEl.value) {
         restore(rowsEl.value)
       } else {
-        const stop = watch(rowsEl, (el) => {
+        stopPendingRowsWatch = watch(rowsEl, (el) => {
           if (!el) return
-          stop()
+          stopPendingRowsWatch?.()
+          stopPendingRowsWatch = null
           restore(el)
         })
       }
+    }
+    onMounted(() => scheduleScrollRestore(props.selectedPlaylist?.id))
+    watch(() => props.selectedPlaylist?.id, (nextId, prevId) => {
+      if (prevId != null && rowsEl.value) {
+        writeScrollMem(scrollMemKey(prevId), { top: rowsEl.value.scrollTop })
+      }
+      scheduleScrollRestore(nextId)
     })
     onBeforeUnmount(() => {
+      unmounted = true
       cancelScrollRestore?.() // 等待窗内卸载即停轮询
+      stopPendingRowsWatch?.()
+      stopPendingRowsWatch = null
       writeScrollMem(scrollMemKey(), { top: rowsEl.value?.scrollTop ?? 0 })
     })
 
@@ -1212,8 +1229,8 @@ export default {
           // retryMatch 回包已把同层诊断字段并进 matched 返回（matchedBy/
           // score，见 music.js）——extras 直接喂修复器落 provider 块
           applyMatchResult(song, matched, { matchedBy: matched.matchedBy, matchScore: matched.score })
-          emit('song-meta-updated', song)
-          toast(`词源已重匹配为《${matched.name || matched.id}》`, 'success')
+          if (!unmounted) emit('song-meta-updated', song)
+          if (!unmounted) toast(`词源已重匹配为《${matched.name || matched.id}》`, 'success')
           // 菜单侧对象与正播对象不一定是同一引用（搜索/快照来源不同）——
           // 通知捎上新词源 id 与 matched 本体，播放器侧对正播对象整组
           // applyMatchResult 幂等重建（name/al 随 matched 走，只补
@@ -1225,15 +1242,15 @@ export default {
           // 派生字段回 provider 态——「这不是」是强信号，留错绑不如没绑
           const hadBinding = prevId != null
           applyMatchResult(song, null)
-          emit('song-meta-updated', song)
-          toast(hadBinding ? '已解除错配，暂无更准的词源' : '没找到更准的匹配', 'info')
+          if (!unmounted) emit('song-meta-updated', song)
+          if (!unmounted) toast(hadBinding ? '已解除错配，暂无更准的词源' : '没找到更准的匹配', 'info')
           // 解绑信号：正播曲清绑+热重载词；prevId 进否决簿——否则外源
           // 兜底触发的自动首配会把刚否决的确定性高分原样送回，反噬纠正。
           // 第 4 参 null=无新词源可重建，播放器侧走清绑路径
           notifyLyricRematch(song.id, null, prevId, null)
         }
       } catch (e) {
-        toast(`重新匹配失败：${apiErrorMessage(e)}`, 'error')
+        if (!unmounted) toast(`重新匹配失败：${apiErrorMessage(e)}`, 'error')
       } finally {
         rematchInflight.delete(song.id)
       }

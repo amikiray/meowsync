@@ -7,6 +7,9 @@ import { toast } from '../lib/feedback.js'
 import { notifyRemoteSeek } from './usePlayer.js'
 // WS 消息类型与服务端 remote.js 同源
 import { MSG_TYPES, REMOTE_LIMITS } from '../shared/protocol.js'
+import { TOKEN_SAFE_RE } from '../shared/limits.js'
+
+const utf8Encoder = new TextEncoder()
 
 // 远程控制 host 端：state_update 每 2s 广播 + 指令即时响应 + 断线重连。
 // deps 由宿主注入（refs 直接传；howl 是可被置 null 重建的裸 let，用 getter 传活引用）
@@ -29,7 +32,7 @@ export function useRemoteControl(deps) {
   const remoteToken = import.meta.env.VITE_REMOTE_TOKEN || ''
   // token 优先走 Sec-WebSocket-Protocol 子协议——?token= 会落进反代 access log
   // 与浏览器历史。协议值须为 RFC7230 token 字符集，含其他字符时回退 URL 参数
-  const tokenSafeForProto = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(remoteToken)
+  const tokenSafeForProto = TOKEN_SAFE_RE.test(remoteToken)
   const remoteWsProtocols = remoteToken && tokenSafeForProto ? [`remote.${remoteToken}`] : undefined
   const remoteTokenParam = remoteToken && !tokenSafeForProto
     ? `&token=${encodeURIComponent(remoteToken)}` : ''
@@ -93,7 +96,7 @@ export function useRemoteControl(deps) {
     // 截尾展示胜过整帧超限被服务端丢；砍空仍超是 currentSong 单体超限，
     // 丢帧等下一拍（2s 心跳/下一次变更推送自然补）。按字节量封顶——
     // string.length 把中文按 1 计，UTF-8 线上实际 3B
-    const frameBytes = () => new TextEncoder().encode(frame).length
+    const frameBytes = () => utf8Encoder.encode(frame).length
     while (queue.length && frameBytes() > REMOTE_LIMITS.MAX_STATE_PAYLOAD_BYTES) {
       // floor 取半才砍得空：ceil 在 length=1 是不动点（ceil(1/2)=1），
       // 单体超限帧会原地死循环；砍空仍超由下面 if 兜住丢帧
@@ -192,6 +195,8 @@ export function useRemoteControl(deps) {
       remoteStateTimer = null
     }
     if (remoteWs) {
+      remoteWs.onopen = null
+      remoteWs.onmessage = null
       remoteWs.onclose = null
       remoteWs.onerror = null
       try { remoteWs.close() } catch { /* 已关 */ }
@@ -206,16 +211,21 @@ export function useRemoteControl(deps) {
     // 观望连接见到 host 位空缺时置位——onclose 据此直接回接管，不走失败计数
     let promoteToHost = false
     ws.onopen = () => {
+      if (remoteWs !== ws) return
       remoteRetries = 0
       console.log(`[remote] WS connected as ${asRole}`)
       // 只有真 host 角色才推状态；降级观望期只收不发
-      if (asRole === 'host') remoteStateTimer = setInterval(sendRemoteState, 2000)
+      if (asRole === 'host') {
+        if (remoteStateTimer) clearInterval(remoteStateTimer)
+        remoteStateTimer = setInterval(sendRemoteState, 2000)
+      }
       if (asRole === 'host' && remoteDemoted) {
         remoteDemoted = false
         toast('远程控制已恢复主机模式', 'info')
       }
     }
     ws.onmessage = (e) => {
+      if (remoteWs !== ws) return
       let msg
       try {
         msg = JSON.parse(e.data)
@@ -268,7 +278,8 @@ export function useRemoteControl(deps) {
         toast('远程控制连接多次失败，已停止重连（刷新页面可重试）', 'error', 5000)
         return
       }
-      remoteReconnectTimer = setTimeout(() => connectRemoteHost(remoteWsRole), 3000)
+      const backoffMs = Math.min(30000, 3000 * (2 ** (remoteRetries - 1))) + Math.floor(Math.random() * 500)
+      remoteReconnectTimer = setTimeout(() => connectRemoteHost(remoteWsRole), backoffMs)
     }
     ws.onerror = () => ws.close()
   }
@@ -283,6 +294,14 @@ export function useRemoteControl(deps) {
     if (remoteMode.value === 'host') sendRemoteState()
   })
 
+  // 网络恢复时自愈重连：断网期间用尽重连次数后，恢复在线即可重新连回
+  const onOnline = () => {
+    if (remoteMode.value !== 'host' || remoteWs || remoteReconnectTimer) return
+    remoteRetries = 0
+    connectRemoteHost(remoteWsRole)
+  }
+  if (typeof window !== 'undefined') window.addEventListener('online', onOnline)
+
   // 全量断开口：清挂单（重连定时器+心跳 interval）+ 摘回调后关 socket——
   // 不摘 onclose 的话主动 close 会走 isCurrent 分支触发重连/降级链。
   // 会话过期弹门（App 的 authRequired watcher）与组件卸载共用这一份
@@ -293,6 +312,7 @@ export function useRemoteControl(deps) {
     remoteStateTimer && clearInterval(remoteStateTimer)
     remoteStateTimer = null
     if (remoteWs) {
+      remoteWs.onopen = null
       remoteWs.onclose = null
       remoteWs.onerror = null
       remoteWs.onmessage = null
@@ -301,7 +321,10 @@ export function useRemoteControl(deps) {
     }
   }
 
-  onBeforeUnmount(disconnectRemoteHost)
+  onBeforeUnmount(() => {
+    if (typeof window !== 'undefined') window.removeEventListener('online', onOnline)
+    disconnectRemoteHost()
+  })
 
   return { remoteMode, remoteControllerWsUrl, remoteWsProtocols, connectRemoteHost, disconnectRemoteHost }
 }
