@@ -113,9 +113,9 @@ describe('BottomPlayer.vue 源钉板：全宽墨条', () => {
 })
 
 describe('逐视图限宽挂点（100cqw → .app-main 容器）', () => {
-  it('SongList.vue .song-list-main 横向 --view-max 帽公式', () => {
+  it('SongList.vue .song-list-main 横向与顶栏搜索框/首页同走 --feed-max 帽公式（左右对称）', () => {
     const main = vueSrc('SongList.vue').match(/\.song-list-main\s*\{[^}]*\}/)?.[0] || ''
-    expect(main).toContain('padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--view-max, 1120px)) / 2))')
+    expect(main).toContain('padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2))')
   })
 
   it('PlaylistGrid.vue .playlist-grid-wrap 横向 --view-max 帽公式', () => {

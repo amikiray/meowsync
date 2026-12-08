@@ -179,11 +179,11 @@
           :role="reorderMode ? undefined : 'button'"
           :aria-label="reorderMode ? undefined : `播放 ${song.name}`"
         >
-          <!-- 行首序号：常态等宽数字，悬停/当前曲换 ▶；排序模式换 grip 把手+位次 -->
+          <!-- 行首序号：常态两位等宽数字（01/02…），悬停/当前曲换 ▶；排序模式换 grip 把手+位次 -->
           <span class="song-row-index">
             <PixelIcon v-if="reorderMode" name="grip" :size="13" class="song-row-grip" />
             <span class="song-row-index-num">{{ rowNumber(index) }}</span>
-            <span v-if="!reorderMode" class="song-row-index-play"><PixelIcon name="play" :size="16" /></span>
+            <span v-if="!reorderMode" class="song-row-index-play"><PixelIcon name="play" :size="14" /></span>
           </span>
           <div
             class="song-cover-wrap"
@@ -220,8 +220,8 @@
               {{ song.ar?.map(artist => artist.name).join(', ') || song.artists?.map(a => a.name).join(', ') }}
             </p>
           </div>
-          <!-- YTM 曲目行第四列：专辑名（窄屏让位） -->
-          <div class="song-album">{{ song.al?.name || song.album?.name || '—' }}</div>
+          <!-- YTM 曲目行第四列：专辑名（缺省留空，不挂突兀破折号；窄屏让位） -->
+          <div class="song-album">{{ song.al?.name || song.album?.name || '' }}</div>
           <div class="song-duration">{{ formatDuration(song.dt || song.duration) }}</div>
         </div>
 
@@ -430,13 +430,17 @@
 
 <style scoped>
 .song-list-main {
-  /* 竖向 --page-pad-x、横向 --view-max 内容帽公式（cqw 解析到 .app-main 容器）：
-     360px 视口 40px 边距吃掉 11% 屏宽——行信息列优先 */
-  padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--view-max, 1120px)) / 2));
+  /* 竖向 --page-pad-x、横向与 HomeFeed/顶栏搜索框同走 --feed-max 内容帽公式
+     （cqw 解析到 .app-main 容器），桌面端左右间距与上方搜索框起点严密对齐且左右对称 */
+  padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2));
 }
 
 .song-rows {
   scrollbar-gutter: stable;
+  /* 左右负出血 10px + 行内左右 pad 10px：常态序号左缘与时长右缘严密对齐上方封面/搜索框轴，
+     悬停与当前曲反白条向外舒展 10px 不挤字 */
+  margin-inline: -10px;
+  padding-top: 8px;
   /* 列 flex：页脚短内容钉底缘；> * shrink:0 守虚拟垫片高度契约——
      空内容 spacer 的 auto 最小高是 0，不锁会被 flex 压扁滚塌 scrollHeight */
   display: flex;
@@ -589,13 +593,17 @@
 .song-row--vip .song-row-index { color: var(--ink-64); }
 
 .song-row-main {
-  display: flex;
+  display: grid;
+  grid-template-columns: 28px 44px minmax(0, 1.8fr) minmax(0, 1fr) 48px;
   align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
+  column-gap: 14px;
+  padding: 8px 10px;
   cursor: pointer;
   transition: background .12s;
 }
+
+:root[data-theme="glitch-restoration"] .song-row-main { border-radius: 6px; }
+:root[data-theme="glitch-restoration"] .song-cover { border-radius: 4px; }
 
 .song-row:not(.song-row--playing):hover .song-row-main {
   background: var(--ink-06);
@@ -609,15 +617,16 @@
   outline-color: var(--paper);
 }
 
-/* 行首序号：常态等宽数字，悬停/当前曲换 ▶ */
+/* 行首序号：等宽表格式数字左齐封面/搜索框轴线，悬停/当前曲原位切 ▶ */
 .song-row-index {
-  width: 26px;
-  flex-shrink: 0;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: .02em;
   color: var(--ink-64);
 }
 
@@ -635,7 +644,8 @@
 .song-row:hover .song-row-index-play,
 .song-row:focus-within .song-row-index-play,
 .song-row--playing .song-row-index-play {
-  display: inline;
+  display: inline-flex;
+  align-items: center;
 }
 
 .song-row--playing .song-row-index-play {
@@ -647,7 +657,6 @@
   width: 44px;
   height: 44px;
   flex-shrink: 0;
-  margin-inline: 6px;
 }
 
 .song-cover {
@@ -656,7 +665,7 @@
   object-fit: cover;
   border: var(--hairline);
   display: block;
-  image-rendering: pixelated;
+  background: var(--ink-06);
 }
 
 .song-cover--fallback {
@@ -672,7 +681,6 @@
 }
 
 .song-info {
-  flex: 1;
   min-width: 0;
 }
 
@@ -681,7 +689,8 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 12px;
+  font-size: var(--fs-row, 13px);
+  line-height: 1.35;
   font-weight: 500;
   color: var(--ink);
 }
@@ -696,7 +705,7 @@
 /* 行内小牌（VIP / 已下载勾）：pg-chip 的紧凑变体 */
 .song-tag {
   height: 20px;
-  padding: 0 8px;
+  padding: 0 7px;
   font-size: 10px;
   flex-shrink: 0;
 }
@@ -707,7 +716,8 @@
 }
 
 .song-artist {
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.35;
   color: var(--ink-64);
   white-space: nowrap;
   overflow: hidden;
@@ -715,12 +725,10 @@
   margin-top: 2px;
 }
 
-/* YTM 曲目行第四列：专辑名——与信息列均分剩余，≤640 compact 档让位
-   （641+ 列表列宽 ≥577px，专辑列塞得下） */
+/* 曲目行第四列：专辑名（与信息列 1.8:1 分栏，≤640 compact 档让位） */
 .song-album {
-  flex: 1;
   min-width: 0;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-64);
   white-space: nowrap;
   overflow: hidden;
@@ -728,14 +736,22 @@
 }
 .song-row--playing .song-album { color: var(--label-grey); }
 @media (max-width: 640.98px) {
+  .song-rows { margin-inline: -8px; }
+  .song-row-main {
+    grid-template-columns: 24px 44px minmax(0, 1fr) 44px;
+    column-gap: 10px;
+    padding: 8px;
+  }
+  .song-actions { right: 8px; }
   .song-album { display: none; }
 }
 
 .song-duration {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  text-align: right;
   color: var(--ink-64);
-  flex-shrink: 0;
   transition: opacity .12s;
 }
 
@@ -761,7 +777,7 @@
 .song-actions {
   position: absolute;
   top: 50%;
-  right: 12px;
+  right: 10px;
   transform: translateY(-50%);
   display: flex;
   gap: 2px; /* 同 .pl-actions 惯例——两个 24px 尾键贴死命中区会连成一片 */
@@ -810,7 +826,15 @@
 .reorder-bar-hint { flex: 1; }
 
 /* 整行即把手：主区 grab 光标；激活语义已被 onRowActivate 拦住 */
-.song-row--reorder .song-row-main { cursor: grab; }
+.song-row--reorder .song-row-main {
+  cursor: grab;
+  grid-template-columns: 48px 44px minmax(0, 1.8fr) minmax(0, 1fr) 56px;
+}
+@media (max-width: 640.98px) {
+  .song-row--reorder .song-row-main {
+    grid-template-columns: 48px 44px minmax(0, 1fr) 56px;
+  }
+}
 .song-row--dragging { opacity: .45; }
 /* drop 指示线：目标行底缘 accent 发丝——向下拖落在目标行下方（insert-at-index
    语义即目标位）；向上拖时落点在目标行上方，指示线换顶缘否则指错位 */
@@ -818,8 +842,8 @@
 .song-row--dragover-above .song-row-main { box-shadow: inset 0 2px 0 var(--accent-magenta-on-ink); }
 
 /* 排序态行首：grip 把手 + 位次数字并排，悬停不再切 ▶（播放已禁用）；
-   48px 容 13 图标 + 4 位等宽数字（千曲单 11px mono 约 27px）留 1px 余量 */
-.song-row--reorder .song-row-index { width: 48px; gap: 3px; }
+   48px 列宽容 13 图标 + 4 位等宽数字 */
+.song-row--reorder .song-row-index { gap: 4px; }
 .song-row--reorder .song-row-index-num,
 .song-row--reorder:hover .song-row-index-num,
 .song-row--reorder:focus-within .song-row-index-num { display: inline; }
@@ -1343,7 +1367,7 @@ export default {
     // 等高，进出排序 scrollTop 原位保持）
     const displayRows = computed(() => reorderMode.value ? props.songs : vRows.value)
     // 行号：排序态 index 即全局序；滑窗态补 startIndex 偏移
-    const rowNumber = (i) => (reorderMode.value ? i : vStartIndex.value + i) + 1
+    const rowNumber = (i) => String((reorderMode.value ? i : vStartIndex.value + i) + 1).padStart(2, '0')
 
     // 行键：远端单可合法含重复 trackId——裸 song.id 会撞 :key（duplicate-key
     // 告警）。同 id 第 n 次出现给 `id#n` 行键；键随渲染位走，同 id 的两份

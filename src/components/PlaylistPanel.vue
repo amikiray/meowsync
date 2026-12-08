@@ -621,31 +621,43 @@ export default {
   padding: 20px 0 0; /* 与主区首行同轴：全站 masthead→内容 = 20 */
 }
 
-/* 主导航：与歌单行同律的留白节奏 + 激活态 accent 缘标尺（pl-row--active 同族） */
+/* 主导航：与歌单行同律的留白节奏 + 居中指示条（pl-row--active 同族） */
 .side-nav {
   display: flex;
   flex-direction: column;
+  gap: 2px;
   margin: 0 12px;
 }
 .side-nav-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 7px 10px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--ink);
   background: none;
   border: 0;
   text-align: left;
   cursor: pointer;
-  transition: background .12s;
+  transition: background .15s ease, box-shadow .15s ease;
 }
 .side-nav-row:hover { background: var(--ink-06); }
-.side-nav-row--active {
+.side-nav-row--active,
+.side-nav-row--active:hover {
   background: var(--ink-10);
-  box-shadow: inset 2.4px 0 0 var(--accent-magenta-ink);
   font-weight: 600;
+}
+.side-nav-row--active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2.5px;
+  height: 14px;
+  background: var(--ink);
 }
 /* 导航区与歌单区之间唯一发丝线——层级靠分组不靠框 */
 .side-nav-sep { border-bottom: var(--hairline-soft); margin: 4px 0 8px; }
@@ -724,38 +736,69 @@ export default {
 }
 
 /* 歌单行：留白节奏（无分隔线），整行可点；
-   行块左右内收 12px——淡底/accent 尺的可视边缘与 panel-label 标题同轴起落 */
+   行块左右内收 12px + 行内左 10px → 封面左缘严落 22px，与上方导航图标、「我的歌单」同轴 */
 .pl-row {
   position: relative;
-  margin: 0 12px;
+  margin: 2px 12px;
 }
 
 .pl-row-main {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
-  /* 卡内节奏：封面左右各 +6 margin（左缘→封面 16 = 封面→歌名 16）；
-     右槽常态 16——.pl-actions 已改浮出式不再常驻占宽（触屏 hover:none 常显态见下条媒体块回填 64） */
-  padding: 9px 16px 9px 10px;
+  gap: 12px;
+  /* 右槽常态 14——.pl-actions 为浮出式不常驻占宽（触屏 hover:none 常显态见下条媒体块回填 64） */
+  padding: 8px 14px 8px 10px;
   cursor: pointer;
-  transition: background .12s;
+  transition: background .15s ease, box-shadow .15s ease;
 }
 
 .pl-row-main:hover { background: var(--ink-06); }
 
-/* 激活行：ink-10 淡底 + 内嵌 accent 左缘标尺——与队列当前行同族的轻量选中语言 */
-.pl-row--active .pl-row-main {
+/* 激活行：克制墨底 + 左侧居中短标尺（替代全高硬色竖条，在彩布与白纸上均不刺眼） */
+.pl-row--active .pl-row-main,
+.pl-row--active .pl-row-main:hover {
   background: var(--ink-10);
-  box-shadow: inset 2.4px 0 0 var(--accent-magenta-ink);
+}
+.pl-row--active .pl-row-main::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2.5px;
+  height: 20px;
+  background: var(--ink);
 }
 .pl-row--active .pl-name { color: var(--ink); font-weight: 600; }
+
+/* glitch-restoration 主题：圆角柔影浮卡 + 居中胶囊指示条 */
+:root[data-theme="glitch-restoration"] .side-nav-row,
+:root[data-theme="glitch-restoration"] .pl-row-main {
+  border-radius: 8px;
+}
+:root[data-theme="glitch-restoration"] .side-nav-row--active,
+:root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main {
+  background: rgba(255, 255, 255, .78);
+  box-shadow: 0 1px 3px rgba(78, 86, 98, .08), inset 0 0 0 1px rgba(78, 86, 98, .12);
+}
+:root[data-theme="glitch-restoration"] .side-nav-row--active:hover,
+:root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main:hover {
+  background: rgba(255, 255, 255, .92);
+}
+:root[data-theme="glitch-restoration"] .side-nav-row--active::before,
+:root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main::before {
+  left: 3px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent-magenta-ink);
+}
 
 .pl-cover-wrap {
   position: relative;
   width: 44px;
   height: 44px;
   flex-shrink: 0;
-  margin-inline: 6px;
 }
 
 /* 照片封面不 pixelated——与规格去锯齿方向一致（songrow/货架卡同律） */
@@ -781,7 +824,7 @@ export default {
 }
 
 .pl-name {
-  font-size: 12px;
+  font-size: var(--fs-row, 13px);
   font-weight: 500;
   color: var(--ink);
   /* 截断三件套不在 h3 上——h3 若留 overflow:hidden 会裁掉内嵌 .pl-name-btn
