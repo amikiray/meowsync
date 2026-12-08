@@ -85,8 +85,8 @@ describe('useSearchNav：QQ 搜索', () => {
   it('handleQQSongSearch：单曲+歌单双腿落地，total 真值点亮深挖', async () => {
     const { nav } = makeNav()
     await nav.handleQQSongSearch('周杰伦')
-    expect(musicApi.searchQQSongs).toHaveBeenCalledWith('周杰伦', { limit: 20, page: 1 })
-    expect(musicApi.searchQQPlaylists).toHaveBeenCalledWith('周杰伦', { limit: 20 })
+    expect(musicApi.searchQQSongs).toHaveBeenCalledWith('周杰伦', { limit: 20, page: 1, signal: expect.any(AbortSignal) })
+    expect(musicApi.searchQQPlaylists).toHaveBeenCalledWith('周杰伦', { limit: 20, signal: expect.any(AbortSignal) })
     expect(nav.searchSongTotal.value).toBe(600)
     expect(nav.searchSongResults.value[0].id).toBe('qq_001AAAaaa00001')
     expect(nav.searchResults.value).toEqual([CARD]) // provider:'qq' 卡进歌单结果区
@@ -112,13 +112,13 @@ describe('useSearchNav：QQ 搜索', () => {
       songs: [T('003CCCccc00003'), T('001AAAaaa00001')], total: 600,
     })
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchQQSongs).toHaveBeenLastCalledWith('周杰伦', { limit: 20, page: 2 })
+    expect(musicApi.searchQQSongs).toHaveBeenLastCalledWith('周杰伦', { limit: 20, page: 2, signal: expect.any(AbortSignal) })
     expect(nav.searchSongResults.value.map(s => s.id))
       .toEqual(['qq_001AAAaaa00001', 'qq_003CCCccc00003'])
 
     musicApi.searchQQSongs.mockResolvedValueOnce({ songs: [T('004DDDddd00004')], total: 600 })
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchQQSongs).toHaveBeenLastCalledWith('周杰伦', { limit: 20, page: 3 })
+    expect(musicApi.searchQQSongs).toHaveBeenLastCalledWith('周杰伦', { limit: 20, page: 3, signal: expect.any(AbortSignal) })
   })
 
   it('loadMoreSearchSongs：QQ 空页回包 → 深挖灭键（total 收口到已载数）', async () => {
@@ -138,7 +138,7 @@ describe('useSearchNav：QQ 搜索', () => {
     await nav.handlePlaylistSearch('x')
     expect(nav.searchSongTotal.value).toBe(61)
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchSongsPage).toHaveBeenLastCalledWith('x', { limit: 20, offset: 1 })
+    expect(musicApi.searchSongsPage).toHaveBeenLastCalledWith('x', { limit: 20, offset: 1, signal: expect.any(AbortSignal) })
     expect(musicApi.searchQQSongs).not.toHaveBeenCalled()
   })
 })

@@ -401,14 +401,14 @@ describe('useAddToPlaylist：源前缀簇', () => {
   it.each(['netease', '163', 'wy'])('%s:<关键词> → 剥前缀走默认网易云 searchSongs', async (pfx) => {
     const atp = makePicker()
     await pickSearch(atp, `${pfx}:周杰伦`)
-    expect(musicApi.searchSongs).toHaveBeenCalledWith('周杰伦', 30)
+    expect(musicApi.searchSongs).toHaveBeenCalledWith('周杰伦', 30, expect.any(AbortSignal))
   })
 
   it('netease:<b23 短链> → searchSongs（不被 b23.tv 域名判抢进 resolveBilibili）', async () => {
     const atp = makePicker()
     await pickSearch(atp, 'netease:b23.tv/abc123')
     expect(musicApi.resolveBilibili).not.toHaveBeenCalled()
-    expect(musicApi.searchSongs).toHaveBeenCalledWith('b23.tv/abc123', 30)
+    expect(musicApi.searchSongs).toHaveBeenCalledWith('b23.tv/abc123', 30, expect.any(AbortSignal))
   })
 
   it('netease:<空> → 静默吞不发上游', async () => {

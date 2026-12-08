@@ -2215,7 +2215,7 @@ test('lyricDispatcher：懒建缓存、值变重建销毁旧池、清除归 null
     process.env.LYRIC_PROXY = 'http://127.0.0.1:12094';
     const d2 = lyricProxy.lyricDispatcher();
     assert.ok(d2 instanceof ProxyAgent && d2 !== d1);          // 值变重建
-    assert.equal(d1.destroyed, true);                          // 旧池销毁
+    assert.ok(d1.closed || d1.destroyed);                      // 旧池优雅关闭/销毁
     delete process.env.LYRIC_PROXY;
     assert.equal(lyricProxy.lyricDispatcher(), null);          // 清除归 null
     // 畸形/scheme 非 http(s) 按未配置处理——URL 可内嵌凭据，值不落日志

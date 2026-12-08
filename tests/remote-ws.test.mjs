@@ -331,6 +331,36 @@ test('remote：state_update 广播帧上限 8KB——queue 砍尾不丢整帧', 
   await closeWs(host);
 });
 
+test('remote：P0-2 单体超 8KB currentSong + 1 元素 queue 不会触发 Math.ceil 死循环', async () => {
+  const host = await tryConnect('?role=host');
+  await waitFor(host.inbox, 1);
+  const ctrl = await tryConnect('');
+  await waitFor(host.inbox, 2);
+
+  // currentSong 多组超长艺人使整帧 > 8KB，且 queue 仅 1 条：旧 Math.ceil(1/2)===1 死循环
+  const hugeAr = Array.from({ length: 16 }, () => ({ name: '艺'.repeat(200) }));
+  host.send(JSON.stringify({
+    type: 'state_update',
+    payload: {
+      isPlaying: true,
+      currentSong: { id: 1, name: '歌'.repeat(200), ar: hugeAr, al: { picUrl: `https://cdn.example/${'p'.repeat(400)}` } },
+      queue: [{ id: 1, name: 'x', ar: [] }],
+      queueIndex: 0,
+    },
+  }));
+  // 再发一条合法小帧，证明事件循环没有卡死且连接仍正常工作
+  host.send(JSON.stringify({
+    type: 'state_update',
+    payload: { isPlaying: false, currentSong: { id: 2, name: 'ok', ar: [] }, queue: [], queueIndex: -1 },
+  }));
+  await waitFor(ctrl.inbox, 1);
+  const last = ctrl.inbox.at(-1);
+  assert.equal(last.type, MSG_TYPES.STATE_UPDATE);
+  assert.equal(last.payload.currentSong.id, 2);
+  await closeWs(ctrl);
+  await closeWs(host);
+});
+
 test('remote：控制帧小顶——>1KB 的 controller 帧静默丢弃不炸连', async () => {
   const host = await tryConnect('?role=host');
   await waitFor(host.inbox, 1);

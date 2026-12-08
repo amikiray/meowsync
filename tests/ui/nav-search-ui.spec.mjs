@@ -624,7 +624,7 @@ describe('useAddToPlaylist：裸关键词按 prefSearchSource 分派', () => {
     musicApi.searchSongs.mockResolvedValueOnce([{ id: 5, name: 'hit' }])
     const atp = makePicker()
     await pickSearch(atp, '关键词')
-    expect(musicApi.searchSongs).toHaveBeenCalledWith('关键词', 30)
+    expect(musicApi.searchSongs).toHaveBeenCalledWith('关键词', 30, expect.any(AbortSignal))
     expect(musicApi.searchQQSongs).not.toHaveBeenCalled()
     expect(musicApi.searchYouTubeSongs).not.toHaveBeenCalled()
     expect(atp.songPickerResults.value[0].id).toBe(5)

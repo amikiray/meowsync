@@ -80,7 +80,7 @@ describe('useSearchNav：YouTube 搜索', () => {
   it('handleYTSongSearch：行形归一 yt_ 曲 + continuation 亮灯 + total 恒 null', async () => {
     const { nav } = makeNav()
     await nav.handleYTSongSearch('lofi beats')
-    expect(musicApi.searchYouTubeSongs).toHaveBeenCalledWith('lofi beats', { limit: 20 })
+    expect(musicApi.searchYouTubeSongs).toHaveBeenCalledWith('lofi beats', { limit: 20, signal: expect.any(AbortSignal) })
     const s = nav.searchSongResults.value[0]
     expect(s.id).toBe('yt_vid00000001')
     expect(s.name).toBe('曲-vid00000001')
@@ -126,13 +126,13 @@ describe('useSearchNav：YouTube 搜索', () => {
       items: [ROW('vid00000002'), ROW('vid00000001')], continuation: 'tok-2',
     })
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchYouTubeSongs).toHaveBeenLastCalledWith('lofi', { limit: 20, continuation: 'tok-1' })
+    expect(musicApi.searchYouTubeSongs).toHaveBeenLastCalledWith('lofi', { limit: 20, continuation: 'tok-1', signal: expect.any(AbortSignal) })
     expect(nav.searchSongResults.value.map(s => s.id)).toEqual(['yt_vid00000001', 'yt_vid00000002'])
     expect(nav.ytContinuation.value).toBe('tok-2')
 
     musicApi.searchYouTubeSongs.mockResolvedValueOnce({ items: [ROW('vid00000003')], continuation: null })
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchYouTubeSongs).toHaveBeenLastCalledWith('lofi', { limit: 20, continuation: 'tok-2' })
+    expect(musicApi.searchYouTubeSongs).toHaveBeenLastCalledWith('lofi', { limit: 20, continuation: 'tok-2', signal: expect.any(AbortSignal) })
     expect(nav.ytContinuation.value).toBeNull() // null 收键见底
     musicApi.searchYouTubeSongs.mockClear()
     await nav.loadMoreSearchSongs()
@@ -193,13 +193,13 @@ describe('useSearchNav：YouTube 搜索', () => {
     await nav.handleQQSongSearch('周杰伦')
     expect(nav.ytContinuation.value).toBeNull()
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchQQSongs).toHaveBeenLastCalledWith('周杰伦', { limit: 20, page: 2 })
+    expect(musicApi.searchQQSongs).toHaveBeenLastCalledWith('周杰伦', { limit: 20, page: 2, signal: expect.any(AbortSignal) })
     expect(musicApi.searchYouTubeSongs).toHaveBeenCalledTimes(1) // 只打过头页
     // 网易云口径同样隔离——searchSongsPage offset 不吃 YT 游标
     await nav.handlePlaylistSearch('x')
     musicApi.searchYouTubeSongs.mockClear()
     await nav.loadMoreSearchSongs()
-    expect(musicApi.searchSongsPage).toHaveBeenLastCalledWith('x', { limit: 20, offset: 1 })
+    expect(musicApi.searchSongsPage).toHaveBeenLastCalledWith('x', { limit: 20, offset: 1, signal: expect.any(AbortSignal) })
     expect(musicApi.searchYouTubeSongs).not.toHaveBeenCalled()
   })
 })

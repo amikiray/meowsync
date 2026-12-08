@@ -418,7 +418,7 @@ describe('App.vue 编辑弹窗结构钉', () => {
     expect(edit).toMatch(/e\.key === 'Tab'/)
     expect(edit).toContain('[role="dialog"][aria-label="编辑歌单"]')
     expect(edit).toMatch(/trapTabKeydown\(\s*e\s*,\s*dialog\s*\)/)
-    expect(gates.split('trapTabKeydown').length - 1).toBe(1)
+    expect(gates.split('trapTabKeydown').length - 1).toBe(5)
 
     const realRects = Element.prototype.getClientRects
     Element.prototype.getClientRects = function () { return [{ width: 1 }] }

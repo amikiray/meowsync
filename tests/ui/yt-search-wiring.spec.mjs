@@ -137,7 +137,7 @@ describe('App.vue：search-yt-songs 接线（缺口1）', () => {
     await wrapper.findComponent(TopNavigation).vm.$emit('search-yt-songs', 'lofi beats')
     await vi.waitFor(() => expect(wrapper.vm.searchSongResults.length).toBe(1))
 
-    expect(musicApi.searchYouTubeSongs).toHaveBeenCalledWith('lofi beats', { limit: 20 })
+    expect(musicApi.searchYouTubeSongs).toHaveBeenCalledWith('lofi beats', { limit: 20, signal: expect.any(AbortSignal) })
     expect(wrapper.vm.searchSongResults[0].id).toBe('yt_vid00000001')
     expect(wrapper.vm.centerView).toBe('search')
     // 缺口2 透传面：YT 结果集 total 恒 null，但游标在场 → hasMore 亮灯

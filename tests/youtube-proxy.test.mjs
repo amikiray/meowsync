@@ -235,7 +235,7 @@ test('ytDispatcher：懒建缓存、同值同实例、值变重建销毁旧池�
   proxyValue = 'http://127.0.0.1:8080';
   const d2 = ytProxy.ytDispatcher();
   assert.ok(d2 instanceof ProxyAgent && d2 !== d1);                  // 值变重建
-  assert.equal(d1.destroyed, true);                                  // 旧池销毁
+  assert.ok(d1.closed || d1.destroyed);                                // 旧池优雅关闭
   // （destroyed 是 undici 公开 getter——不 wrap destroy：实例级覆写会让
   // dispatcher-base 内部 this.destroy(err,cb) 递归进包装器爆栈）
   proxyValue = null;
@@ -397,22 +397,22 @@ test('fetchStream：googlevideo 跳换隧道 agent 对+proxy:false、跳过本�
   assert.equal(checkHostCalls.length, 0);                           // 本机校验整跳跳过
 });
 
-test('fetchStream：代理在位但非 YT 域维持现状——guarded agent 在位、无 proxy 键', async () => {
+test('fetchStream：代理在位但非 YT 域走直连 guarded agent 且显式 proxy:false 防 env 代理覆写', async () => {
   reset();
   proxyValue = PROXY;
   await io.fetchStream('https://m701.music.126.net/a.mp3', { timeout: 5000 });
   const cfg = axiosCalls[0];
-  assert.ok(!('proxy' in cfg));
+  assert.equal(cfg.proxy, false);
   assert.ok(cfg.httpAgent && cfg.httpsAgent);
   assert.ok(!(cfg.httpsAgent instanceof HttpsProxyAgent));          // 钉扎 agent 非隧道
   assert.deepEqual(checkHostCalls, ['m701.music.126.net']);         // 本机校验照常
 });
 
-test('fetchStream：代理未配时 googlevideo 维持现状（逐字节旧行为）', async () => {
+test('fetchStream：代理未配时 googlevideo 走直连 guarded agent 且显式 proxy:false', async () => {
   reset();
   await io.fetchStream(GV, { timeout: 5000 });
   const cfg = axiosCalls[0];
-  assert.ok(!('proxy' in cfg));
+  assert.equal(cfg.proxy, false);
   assert.ok(cfg.httpAgent && cfg.httpsAgent);
   assert.equal(checkHostCalls.length, 1);
 });
@@ -428,7 +428,7 @@ test('fetchStream：YT→非 YT 重定向跳——首跳走代理，离族跳回
   assert.equal(axiosCalls.length, 2);
   assert.equal(axiosCalls[0].proxy, false);                         // 首跳隧道
   assert.ok(axiosCalls[0].httpsAgent instanceof HttpsProxyAgent);
-  assert.ok(!('proxy' in axiosCalls[1]) && axiosCalls[1].httpAgent // 离族跳直连守卫
+  assert.ok(axiosCalls[1].proxy === false && axiosCalls[1].httpAgent // 离族跳直连守卫
     && !(axiosCalls[1].httpsAgent instanceof HttpsProxyAgent));
   assert.deepEqual(checkHostCalls, ['m701.music.126.net']);
 });
