@@ -406,14 +406,13 @@ export default {
     }
 
     const removePlaylist = async (playlistId) => {
-      // 语义分岔要说清：本地单移除连带清服务端镜像与已下载文件；远端单只从
-      // 列表移除，服务器上的已下载资源保留（要清走下载页删歌单）
+      // 本地单与远端单移除时均统一清理该歌单已下载资源；single_song_ 临时壳无下载产物
       const pl = props.userPlaylists.find(p => String(p.id) === String(playlistId))
-      const confirmText = isLocalPlaylistId(pl?.id)
-        ? '确定要删除该歌单吗？其已下载资源将一并清理'
-        : isSingleSongShellId(pl?.id)
-          ? '确定要从库中移除该歌单吗？'
-          : '确定要从库中移除该歌单吗？已下载文件保留在服务器（可在下载页中清理）'
+      const confirmText = isSingleSongShellId(pl?.id)
+        ? '确定要从库中移除该歌单吗？'
+        : isLocalPlaylistId(pl?.id)
+          ? '确定要删除该歌单吗？其已下载的音视频文件将一并清理'
+          : '确定要从库中移除该歌单吗？其已下载的音视频文件将一并清理'
       if (!await pixelConfirm(confirmText, { confirmText: '移除', danger: true })) {
         closeMenu(playlistId)
         return
@@ -654,15 +653,14 @@ export default {
    新 ink-64 类才需登记 style.css 白名单，ink-86 本就达标不用） */
 .panel-count { color: var(--ink-86); font-weight: 500; margin-left: 6px; }
 
-/* 头行：label 左 + 新建键右。右缘 12px 与 label 左 12 对称、落行块可视缘同轴——
-   overlay 平台（macOS 默认）标题/钮/行块缘全对齐；经典平台 gutter 车道 10px
-   只推滚动区内行块（头行在区外不动）：钮右缘与行块右缘错 ~10px、对 ⋯ 列缘
-   （内收12+right:10+车道10→W−32）错 ~20px——对称优先于凑 ⋯ 缘；hover:none 常显即恒态 */
+/* 头行：label 左 + 新建键右。左 22px 与上方 .side-nav-row 图标轴（12+10）同齐；
+   右 14px 配 32px 钮内 15px 图标（+8.5px 内余隙 → 视觉右缘 ~22.5px）成视觉对称，
+   按钮盒体亦舒展落在 12px 侧栏轨内 */
 .panel-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  padding-right: 12px;
+  padding: 0 14px 0 22px;
   flex-shrink: 0;
 }
 
@@ -674,7 +672,7 @@ export default {
   font-weight: 600;
   line-height: 20px;
   color: var(--ink);
-  padding: 0 12px 12px; /* 顶距 0：顶缘严落 20px 首行轴，与主区首页「接着听」封面顶缘同轴 */
+  padding: 0 0 12px;
   flex-shrink: 0;
 }
 
@@ -714,9 +712,8 @@ export default {
   /* 窄轨行块 ~55px：操作簇在该态已 display:none（style.css ~:738），
      64px 保留位无物可让——回收为对称 6px 让封面居中 */
   .app-sidebar:not(.app-sidebar--open) .pl-row-main { padding: 9px 6px; }
-  /* 窄轨 label/行内件全藏后头行只剩添加键——与居中封面列对位
-     （经典滚动条平台 scrollbar-gutter:auto 吐车道，封面心漂 ~5px，可接受） */
-  .app-sidebar:not(.app-sidebar--open) .panel-head { justify-content: center; padding-right: 0; }
+  /* 窄轨 label/行内件全藏后头行只剩添加键——复位左右内距与居中封面列对位 */
+  .app-sidebar:not(.app-sidebar--open) .panel-head { justify-content: center; padding: 0; }
   /* 未展开态 label 隐藏，负顶距失去同轴对象——复位回常态档避免添加键上漂出轨 */
   .app-sidebar:not(.app-sidebar--open) .panel-create-btn { margin: 0 0 6px; }
   /* 窄轨导航列：藏文字留图标（下载项 remoteMode 闸可能只剩 2 枚），

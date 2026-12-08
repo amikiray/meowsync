@@ -59,6 +59,7 @@ vi.mock('../../src/composables/usePlayer.js', () => ({
 }))
 
 import { downloadsApi } from '../../src/api/downloads.js'
+import { pixelConfirm } from '../../src/lib/feedback.js'
 import SongList from '../../src/components/SongList.vue'
 import PlaylistPanel from '../../src/components/PlaylistPanel.vue'
 import SongFormDialog from '../../src/components/SongFormDialog.vue'
@@ -401,8 +402,63 @@ describe('SongList：远端单外部源曲的服务端下载入口', () => {
     releaseMirror()
     await vi.waitFor(() => expect(downloadsApi.downloadSongToServer).toHaveBeenCalled())
     const [plId, songId, opts] = downloadsApi.downloadSongToServer.mock.calls.at(-1)
-    expect([plId, songId]).toEqual(['local_pl_1', 'yt_dQw4w9WgXcQ'])
+    expect(plId).toBe('local_pl_1')
+    expect(songId).toBe('yt_dQw4w9WgXcQ')
     expect('track' in opts).toBe(false) // 锚定 owner 单形态——不随切单改判
+  })
+
+  it('视频已下载时菜单显示「视频已下载」并禁用，角标提示「已下载音视频到服务器」', async () => {
+    const yt = mkSong('yt_dQw4w9WgXcQ', '视频曲', { youtube: { videoId: 'dQw4w9WgXcQ', hasVideo: true } })
+    downloadsApi.listTasks.mockResolvedValueOnce({
+      data: [{
+        songId: 'yt_dQw4w9WgXcQ',
+        status: 'completed',
+        filesIntact: true,
+        audioPath: '1/audio/a.mp3',
+        videoPath: '1/video/v.mp4',
+      }],
+    })
+    wrapper = mountList({ selectedPlaylist: LOCAL_PL(), songs: [yt] })
+    await vi.waitFor(() => expect(wrapper.find('.song-tag[title="已下载音视频到服务器"]').exists()).toBe(true))
+    const menu = await openMenuAt(0)
+    const videoBtn = itemWith(menu, '视频已下载')
+    expect(videoBtn).toBeTruthy()
+    expect(videoBtn.disabled).toBe(true)
+    expect(itemWith(menu, '下载视频到服务器')).toBeUndefined()
+  })
+
+  it('从歌单移除：未下载曲一键移除；已下载曲弹出确认框，取消不发事件、确认才发', async () => {
+    pixelConfirm.mockClear()
+    const sUndl = mkSong(101, '未下载曲')
+    const sDl = mkSong(102, '已下载曲')
+    downloadsApi.listTasks.mockResolvedValueOnce({
+      data: [{ songId: '102', status: 'completed', filesIntact: true, audioPath: '1/audio/102.mp3', videoPath: null }],
+    })
+    wrapper = mountList({ selectedPlaylist: LOCAL_PL(), songs: [sUndl, sDl] })
+    await vi.waitFor(() => expect(wrapper.find('.song-tag[title="已下载到服务器"]').exists()).toBe(true))
+
+    // 未下载曲：直接移除，不弹确认框
+    let menu = await openMenuAt(0)
+    itemWith(menu, '从歌单移除').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(pixelConfirm).not.toHaveBeenCalled()
+    expect(wrapper.emitted('remove-from-playlist')).toHaveLength(1)
+    expect(wrapper.emitted('remove-from-playlist')[0][0].id).toBe(101)
+
+    // 已下载曲：取消确认 → 不发 remove-from-playlist
+    pixelConfirm.mockResolvedValueOnce(false)
+    menu = await openMenuAt(1)
+    itemWith(menu, '从歌单移除').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(pixelConfirm).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('remove-from-playlist')).toHaveLength(1)
+
+    // 已下载曲：确认移除 → 发 remove-from-playlist
+    pixelConfirm.mockResolvedValueOnce(true)
+    menu = await openMenuAt(1)
+    itemWith(menu, '从歌单移除').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await vi.waitFor(() => expect(wrapper.emitted('remove-from-playlist')).toHaveLength(2))
+    expect(wrapper.emitted('remove-from-playlist')[1][0].id).toBe(102)
   })
 })
 

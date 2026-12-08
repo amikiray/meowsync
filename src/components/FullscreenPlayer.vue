@@ -28,7 +28,7 @@
 
     <div class="fullscreen-player__content">
       <div class="fullscreen-player__topbar">
-        <div class="min-w-0">
+        <div class="min-w-0 flex-1">
           <p class="fullscreen-player__eyebrow">Now Playing</p>
           <h2 class="fullscreen-player__title">{{ currentSong?.name || '未播放' }}</h2>
           <p class="fullscreen-player__artist">
@@ -36,25 +36,23 @@
           </p>
         </div>
 
-        <div class="fullscreen-player__topbar-actions">
-          <button
-            class="fullscreen-player__topbar-button"
-            :aria-pressed="lyricMode === 'translation'"
-            aria-label="切换歌词原文/译文"
-            title="切换歌词原文/译文"
-            @click="$emit('update:lyric-mode', lyricMode === 'original' ? 'translation' : 'original')"
-          >
-            {{ lyricMode === 'original' ? '原文' : '译文' }}
-          </button>
-          <button class="fullscreen-player__topbar-button fullscreen-player__close" @click="$emit('close')">退出</button>
-        </div>
+        <button
+          type="button"
+          class="fullscreen-player__close"
+          aria-label="退出全屏"
+          title="退出全屏 (Esc)"
+          @click="$emit('close')"
+        >
+          <PixelIcon name="close" :size="16" />
+        </button>
       </div>
 
       <div class="fullscreen-player__bottom">
         <div class="fullscreen-player__controls">
           <div class="fullscreen-player__buttons">
-            <button @click="$emit('previous-song')" :disabled="!currentSong" class="fullscreen-player__control-button" title="上一首" aria-label="上一首"><PixelIcon name="prev" :size="22" /></button>
+            <button type="button" @click="$emit('previous-song')" :disabled="!currentSong" class="fullscreen-player__control-button" title="上一首" aria-label="上一首"><PixelIcon name="prev" :size="22" /></button>
             <button
+              type="button"
               @click="$emit('toggle-play')"
               :disabled="!currentSong"
               class="fullscreen-player__control-button fullscreen-player__control-button--primary"
@@ -62,7 +60,7 @@
               :title="songSwitching ? '切换歌曲中' : (isPlaying ? '暂停' : '播放')"
               :aria-label="songSwitching ? '切换歌曲中' : (isPlaying ? '暂停' : '播放')"
             ><PixelIcon :name="isPlaying ? 'pause' : 'play'" :size="isPlaying ? 28 : 32" /></button>
-            <button @click="$emit('next-song')" :disabled="!currentSong" class="fullscreen-player__control-button" title="下一首" aria-label="下一首"><PixelIcon name="next" :size="22" /></button>
+            <button type="button" @click="$emit('next-song')" :disabled="!currentSong" class="fullscreen-player__control-button" title="下一首" aria-label="下一首"><PixelIcon name="next" :size="22" /></button>
           </div>
 
           <div class="fullscreen-player__info-row">
@@ -85,6 +83,19 @@
                 @input="$emit('update-volume', Number($event.target.value))"
               />
             </div>
+
+            <button
+              type="button"
+              class="fullscreen-player__lyric-toggle"
+              :aria-pressed="lyricMode === 'translation'"
+              aria-label="切换歌词原文/译文"
+              :title="lyricMode === 'original' ? '当前：原文（点击切换译文）' : '当前：译文（点击切换原文）'"
+              @click="$emit('update:lyric-mode', lyricMode === 'original' ? 'translation' : 'original')"
+            >
+              <span class="fullscreen-player__lyric-seg" :class="{ 'is-active': lyricMode === 'original' }">原</span>
+              <span class="fullscreen-player__lyric-sep" aria-hidden="true">/</span>
+              <span class="fullscreen-player__lyric-seg" :class="{ 'is-active': lyricMode === 'translation' }">译</span>
+            </button>
           </div>
         </div>
 
@@ -441,7 +452,10 @@ export default {
 @media (prefers-reduced-motion: reduce) {
   .fullscreen-player__topbar,
   .fullscreen-player__bottom,
-  .fullscreen-player__progress-hit {
+  .fullscreen-player__progress-hit,
+  .fullscreen-player__close,
+  .fullscreen-player__lyric-toggle,
+  .fullscreen-player__lyric-seg {
     transition: none;
   }
 }
@@ -462,13 +476,6 @@ export default {
   justify-content: space-between;
   align-items: flex-start;
   gap: 16px;
-}
-
-.fullscreen-player__topbar-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 14px;
 }
 
 .fullscreen-player__eyebrow {
@@ -578,9 +585,9 @@ export default {
   margin: 14px 0 0;
 }
 
-.fullscreen-player__topbar-button,
-.fullscreen-player__topbar-button:hover,
-.fullscreen-player__topbar-button:active,
+.fullscreen-player__lyric-toggle,
+.fullscreen-player__lyric-toggle:hover,
+.fullscreen-player__lyric-toggle:active,
 .fullscreen-player__control-button,
 .fullscreen-player__control-button:hover,
 .fullscreen-player__control-button:active,
@@ -668,22 +675,71 @@ export default {
   color: white;
 }
 
-/* 顶栏两键与播放键同族底色（control-button 粉 tint），退出键同档。
-   全局 reset 剥光 padding 后命中盒只剩字形高 ~20px——退出是触屏唯一
-   关闭路径（无 Esc/下滑手势），补内距到 40px 档 */
-.fullscreen-player__topbar-button {
-  background: rgba(182, 125, 158, 0.32);
-  color: white;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  padding: 8px 14px;
-  min-height: 40px;
+/* 右上角极简退出键：40×40 触控盒，弱底高对比梅红 ×，不与歌词内容争主次 */
+.fullscreen-player__close {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(182, 125, 158, 0.16);
+  color: rgb(126, 49, 88);
+  border: 1px solid rgba(126, 49, 88, 0.2);
+  cursor: pointer;
+  backdrop-filter: none;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+.fullscreen-player__close:hover {
+  background: rgba(182, 125, 158, 0.34);
+  border-color: rgba(126, 49, 88, 0.36);
+  color: rgb(96, 32, 66);
+}
+.fullscreen-player__close:active {
+  background: rgba(182, 125, 158, 0.45);
 }
 
-/* 全局环是 currentColor——本页键色 white 落粉底上偏虚，换深色环
-   （box-shadow 晕环被上方 !important 重置剥光，只能走 outline 本身）。
-   音量 range 同样待遇：它的环色是全局 --pixel-highlight 白 30%，而
-   range 恰是「焦点钉显」语义的依赖件——环不可见则钉显得不到解释 */
-.fullscreen-player__topbar-button:focus-visible,
+/* 信息行尾部轻量「原 / 译」切换：与时间、音量同色同轴，无重底块不抢走带与歌词主次 */
+.fullscreen-player__lyric-toggle {
+  flex-shrink: 0;
+  padding: 4px 7px;
+  margin: -4px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border: none;
+  color: rgb(126, 49, 88);
+  font-size: 13px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease;
+}
+.fullscreen-player__lyric-toggle:hover {
+  background: rgba(182, 125, 158, 0.18);
+}
+.fullscreen-player__lyric-toggle:active {
+  background: rgba(182, 125, 158, 0.28);
+}
+.fullscreen-player__lyric-sep {
+  opacity: 0.35;
+  font-size: 12px;
+}
+.fullscreen-player__lyric-seg {
+  padding-bottom: 1px;
+  border-bottom: 1.5px solid transparent;
+  opacity: 0.45;
+  transition: opacity 0.18s ease, border-color 0.18s ease;
+}
+.fullscreen-player__lyric-seg.is-active {
+  opacity: 1;
+  font-weight: 700;
+  border-bottom-color: currentColor;
+}
+
+/* 全局环是 currentColor——换深色环确保键盘焦点清晰可见 */
+.fullscreen-player__lyric-toggle:focus-visible,
 .fullscreen-player__control-button:focus-visible,
 .fullscreen-player__close:focus-visible,
 .fullscreen-player__volume :deep(.jirai-slider:focus-visible) {
@@ -700,28 +756,20 @@ export default {
   opacity: 0.5;
 }
 
-.fullscreen-player__close {
-  flex-shrink: 0;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  backdrop-filter: none;
-}
-
 @media (max-width: 768px) {
   .fullscreen-player__content {
-    padding: 16px;
+    padding: calc(16px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px))
+      calc(16px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px));
   }
 
   .fullscreen-player__topbar {
-    align-items: stretch;
-    flex-direction: column;
+    align-items: flex-start;
+    flex-direction: row;
+    gap: 12px;
   }
 
-  .fullscreen-player__topbar-actions {
-    justify-content: flex-end;
-  }
-
-  .fullscreen-player__close {
-    align-self: auto;
+  .fullscreen-player__buttons {
+    gap: 12px;
   }
 
   .fullscreen-player__bottom {
@@ -737,8 +785,9 @@ export default {
   }
 
   .fullscreen-player__info-row {
-    align-items: flex-start;
-    flex-direction: column;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 16px;
     margin-top: 10px;
   }
 

@@ -334,4 +334,74 @@ describe('CSS 源钉板：命中带/字号地板/分段锚', () => {
     expect(fitBlock).toContain('flex: 0 1 auto')
     expect(fitBlock).toContain('container-type: inline-size')
   })
+
+  it('App.vue 歌单页 SongList @play-song 走原地播放 playPlaylistSong，不跳转 watch 页', () => {
+    const appSrc = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
+    const songListTag = appSrc.match(/<SongList[\s\S]*?\/>/)?.[0] || ''
+    expect(songListTag).toContain('@play-song="playPlaylistSong"')
+    expect(songListTag).not.toContain('@play-song="openWatchSong"')
+  })
+})
+
+describe('WatchView：氛围背景预加载防闪与快切丢弃', () => {
+  const OrigImage = globalThis.Image
+  let pendingImages
+
+  beforeEach(() => {
+    pendingImages = []
+    globalThis.Image = class FakeImage {
+      constructor() {
+        this.complete = false
+        this.naturalWidth = 0
+        this.onload = null
+        this.onerror = null
+        this._src = ''
+        pendingImages.push(this)
+      }
+      set src(v) { this._src = v }
+      get src() { return this._src }
+      decode() { return Promise.resolve() }
+    }
+  })
+
+  afterEach(() => {
+    globalThis.Image = OrigImage
+  })
+
+  it('切歌期间保留旧氛围图直至新图解码落地，快切时丢弃过期预载', async () => {
+    const SONG_A = { id: 10, name: 'A', ar: [{ name: 'a' }], al: { picUrl: '/a.jpg' }, dt: 1000 }
+    const SONG_B = { id: 11, name: 'B', ar: [{ name: 'b' }], al: { picUrl: '/b.jpg' }, dt: 1000 }
+    const SONG_C = { id: 12, name: 'C', ar: [{ name: 'c' }], al: { picUrl: '/c.jpg' }, dt: 1000 }
+    const w = mountWatch({ currentSong: SONG_A, tab: 'queue' })
+
+    // 首次进入：封面加载完前不渲染未解码图
+    expect(w.vm.displayedAmbientUrl).toBe('')
+    expect(pendingImages).toHaveLength(1)
+    pendingImages[0].onload()
+    await Promise.resolve()
+    await nextTick()
+    expect(w.vm.displayedAmbientUrl).toBe('/a.jpg')
+
+    // 切到 B：未加载完期间仍保留 A（无黑屏闪烁）
+    await w.setProps({ currentSong: SONG_B })
+    expect(w.vm.displayedAmbientUrl).toBe('/a.jpg')
+    expect(pendingImages).toHaveLength(2)
+
+    // B 还没下完又快切到 C
+    await w.setProps({ currentSong: SONG_C })
+    expect(pendingImages).toHaveLength(3)
+    // 过期预载 B 即使迟到触发也不得回写（handler 已摘除 + stale 闸）
+    expect(pendingImages[1].onload).toBeNull()
+    expect(w.vm.displayedAmbientUrl).toBe('/a.jpg')
+
+    // C 加载解码完成 → 平滑切换到 C
+    pendingImages[2].onload()
+    await Promise.resolve()
+    await nextTick()
+    expect(w.vm.displayedAmbientUrl).toBe('/c.jpg')
+
+    // 切到无封面曲 → 清空，触发纯暗背景平滑退场
+    await w.setProps({ currentSong: { id: 13, name: 'D', ar: [{ name: 'd' }], al: {}, dt: 1000 } })
+    expect(w.vm.displayedAmbientUrl).toBe('')
+  })
 })

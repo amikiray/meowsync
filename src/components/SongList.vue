@@ -212,8 +212,8 @@
               <span
                 v-if="serverDownloadedStates[song.id]"
                 class="pg-chip pg-chip--static song-tag"
-                title="已下载到服务器"
-                aria-label="已下载到服务器"
+                :title="serverVideoDownloadedStates[song.id] ? '已下载音视频到服务器' : '已下载到服务器'"
+                :aria-label="serverVideoDownloadedStates[song.id] ? '已下载音视频到服务器' : '已下载到服务器'"
               ><PixelIcon name="check" :size="11" /></span>
             </h4>
             <p class="song-artist">
@@ -377,10 +377,11 @@
             type="button"
             class="pg-menu-item"
             role="menuitem"
-            :disabled="Boolean(serverDownloadingStates[showDownloadMenu])"
+            :disabled="Boolean(serverDownloadingStates[showDownloadMenu]) || Boolean(serverVideoDownloadedStates[showDownloadMenu])"
             @click="downloadServerVideo(menuSong)"
           >
             <template v-if="serverDownloadingStates[showDownloadMenu]"><span class="pixel-loading" aria-hidden="true"></span> 处理中...</template>
+            <template v-else-if="serverVideoDownloadedStates[showDownloadMenu]"><PixelIcon name="check" :size="13" /> 视频已下载</template>
             <template v-else><PixelIcon name="play" :size="13" /> 下载视频到服务器</template>
           </button>
 
@@ -887,7 +888,7 @@ import { isVipSong, visibleSongs, isLocalPlaylistId, isSingleSongShellId, isFile
 import { playlistDisplayCover } from '../lib/playlist-edit.js'
 import { serverCaps } from '../lib/caps'
 import { shareOrCopy, songShareUrl } from '../lib/share'
-import { toast } from '../lib/feedback'
+import { toast, pixelConfirm } from '../lib/feedback'
 import { cycleMenuItems } from '../lib/focus-trap'
 import { musicApi } from '../api/music.js'
 import { apiErrorMessage } from '../api/http'
@@ -1055,7 +1056,7 @@ export default {
     // 服务端下载子域（composables/useServerDownloads.js）：状态批量映射 +
     // 行级下载/删除/视频补件 + 轮询生命周期（切单/卸载守卫全内置）
     const {
-      serverDownloadedStates, serverDownloadingStates,
+      serverDownloadedStates, serverVideoDownloadedStates, serverDownloadingStates,
       canServerDownload, canServerVideo,
       downloadSongDirect, toggleServerDownload, downloadServerVideo,
     } = useServerDownloads({
@@ -1174,11 +1175,20 @@ export default {
       if (song) emit('edit-song', song, trigger)
     }
 
-    // 从歌单移除：远端曲走墓碑、本地曲真删——合并语义在 App 侧统一
-    const removeFromPlaylistFromMenu = () => {
+    // 从歌单移除：已下载曲目先二次确认（移除会连带删已下载音视频），未下载曲目一键移除
+    const removeFromPlaylistFromMenu = async () => {
       const song = menuSong.value
       closeDownloadMenu()
-      if (song) emit('remove-from-playlist', song)
+      if (!song) return
+      if (serverDownloadedStates.value[song.id]) {
+        const mediaDesc = serverVideoDownloadedStates.value[song.id] ? '音视频文件' : '音频文件'
+        const ok = await pixelConfirm(
+          `确定要从歌单移除「${song.name}」吗？该曲已下载的${mediaDesc}将一并删除。`,
+          { confirmText: '移除并删除', danger: true }
+        )
+        if (!ok) return
+      }
+      emit('remove-from-playlist', song)
     }
 
     const shareFromMenu = () => {
@@ -1455,6 +1465,7 @@ export default {
 
       showDownloadMenu,
       serverDownloadedStates,
+      serverVideoDownloadedStates,
       serverDownloadingStates,
       toggleDownloadMenu,
       playNextFromMenu,

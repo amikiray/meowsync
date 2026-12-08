@@ -501,11 +501,21 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         }
       }
 
-      // 本地单可能有服务端镜像产物（镜像行+下载任务+文件）——通知服务端级联清；
-      // 失败仅留孤儿行，本地删除照常生效。single_song_ 壳从不镜像，不发空炮
-      if (isLocalPlaylistId(playlist.id) && !isSingleSongShellId(playlist.id)) {
-        downloadsApi.removeLocalMirror(playlist.id).catch(err =>
-          console.warn('镜像清理失败（留孤儿行）:', playlist.id, err?.message))
+      // 从库中移除歌单时统一清理服务端已下载资源：
+      // - 本地单走 removeLocalMirror 级联清镜像行+任务+文件
+      // - 远端单走 deletePlaylistDownloads 清理该歌单在服务端已下载的音视频文件（404 表示从未下载，静默忽略）
+      // single_song_ 壳无服务端落库产物，不发空炮
+      if (!isSingleSongShellId(playlist.id)) {
+        if (isLocalPlaylistId(playlist.id)) {
+          downloadsApi.removeLocalMirror(playlist.id).catch(err =>
+            console.warn('镜像清理失败（留孤儿行）:', playlist.id, err?.message))
+        } else {
+          downloadsApi.deletePlaylistDownloads?.(playlist.id)?.catch?.(err => {
+            if (err?.response?.status !== 404) {
+              console.warn('已下载文件清理失败:', playlist.id, err?.message)
+            }
+          })
+        }
       }
 
       savePlaylistsToStorage()

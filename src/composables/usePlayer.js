@@ -494,14 +494,13 @@ export function usePlayer({
       playSong(song, { preserveContext: true })
     }
 
-    // 侧栏歌单行悬停 ▶：选歌单（不换主区视图），加载完即播
+    // 侧栏歌单行悬停 ▶ / 首页货架播放：选歌单并原地开播（不强制跳转 watch 页）
     const playPlaylistFromSidebar = async (playlist) => {
       const ok = await selectPlaylist(playlist)
       if (!ok) return
-      // 判空早于关抽屉/进 watch——no-op 点击不该带着合上抽屉的副作用
+      // 判空早于关抽屉——no-op 点击不该带着合上抽屉的副作用
       if (!playPlaylist(false)) return // 空单：toast 在 playPlaylist 内
       setSidebarOpen(false)
-      enterWatch() // 点歌单播放即进入 watch 页（YTM 同款导航）
     }
 
     // 队列抽屉「正在播放：X」来源名——队列无归属（搜索结果/删库歌单）时

@@ -61,11 +61,12 @@ describe('TopNavigation.vue 源钉板：三列 chrome 对齐', () => {
     expect(inner).not.toContain('margin: 0 auto')
   })
 
-  it('≥1024 三列：--sidebar-w 中列吃整组 max-content 1fr + column-gap 归零', () => {
+  it('≥1024 三列：--sidebar-w 中列吃整组 max-content 1fr + column-gap 归零 + 搜索栏左缘与「接着听」同式对齐', () => {
     expect(src).toContain('grid-template-columns: var(--sidebar-w, 260px) minmax(0, max-content) 1fr')
     expect(src).toContain('column-gap: 0')
     expect(src).toContain('.topnav { padding-left: 0; }')
-    expect(src).toContain('.topnav-search { justify-content: flex-start; padding-left: var(--page-pad-x, 20px); }')
+    expect(src).toContain('justify-content: flex-start;')
+    expect(src).toContain('padding-left: max(var(--page-pad-x, 20px), calc((100vw - var(--sidebar-w, 260px) - var(--feed-max, 1280px)) / 2));')
   })
 
   it('≥1472 派生边档整体退役（全文件零命中）', () => {

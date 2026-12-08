@@ -13,7 +13,8 @@ import { toast, pixelConfirm } from '../lib/feedback.js'
 //   closeDownloadMenu — 行菜单 UI 关闭回调
 //   isLocalPlaylist / isShareShell — 组件侧已有 computed（多处共用，注入不搬）
 export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, isShareShell }) {
-  const serverDownloadedStates = ref({})  // 是否已下载
+  const serverDownloadedStates = ref({})  // 是否已下载（音频）
+  const serverVideoDownloadedStates = ref({}) // 是否已下载视频
   const serverDownloadingStates = ref({}) // 是否正在下载
   // 组件卸载标志：单曲下载轮询挂在 v-if 挂载的组件上，切到管理面板即卸载——
   // props 卸载后仍持旧值，stillCurrent 永真会让孤儿轮询空转 10min 还跨视图弹窗
@@ -98,6 +99,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
     // findExistingPlaylistId 自然解析——无需前置镜像
     if (!playlistId || !props.songs.length || isShareShell.value) {
       serverDownloadedStates.value = {}
+      serverVideoDownloadedStates.value = {}
       // 在途标记不清：下载任务按 songId 键控且服务端仍在跑，标记要活到
       // 任务终态（轮询 finally 复位），不随视图清空——否则切回会露出
       // 重复下载入口撞出假失败 toast
@@ -113,19 +115,23 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
       if (!Array.isArray(tasks)) {
         throw new Error('任务列表响应格式异常')
       }
-      const downloadedIds = new Set(
-        // completed 但文件已被外部删除的行（filesIntact=false）不算已下载——
-        // 与单曲状态口径一致，重新露出下载入口走自愈重跑
-        tasks.filter(t => t.status === 'completed' && t.filesIntact !== false)
-          .map(t => String(t.songId))
+      // completed 但文件已被外部删除的行（filesIntact=false）不算已下载——
+      // 与单曲状态口径一致，重新露出下载入口走自愈重跑
+      const completedTasks = tasks.filter(t => t.status === 'completed' && t.filesIntact !== false)
+      const downloadedIds = new Set(completedTasks.map(t => String(t.songId)))
+      const videoDownloadedIds = new Set(
+        completedTasks.filter(t => Boolean(t.videoPath)).map(t => String(t.songId))
       )
       for (const song of props.songs) {
-        serverDownloadedStates.value[song.id] = downloadedIds.has(String(song.id))
+        const sid = String(song.id)
+        serverDownloadedStates.value[song.id] = downloadedIds.has(sid)
+        serverVideoDownloadedStates.value[song.id] = videoDownloadedIds.has(sid)
       }
     } catch (error) {
       if (seq !== statusCheckSeq) return
       // 查询失败必须清空旧状态：否则切歌单/服务重启后残留上一歌单的"已下载"标记
       serverDownloadedStates.value = {}
+      serverVideoDownloadedStates.value = {}
       console.error('查询下载状态失败:', error)
     }
   }
@@ -141,6 +147,10 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
     // 在途守卫：处理中再点会发出重复请求撞服务端 409，
     // 用户看到的却是"下载失败"——直接关菜单静默返回
     if (serverDownloadingStates.value[song.id]) {
+      closeDownloadMenu()
+      return
+    }
+    if (wantVideo && serverVideoDownloadedStates.value[song.id]) {
       closeDownloadMenu()
       return
     }
@@ -171,7 +181,10 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
       try {
         serverDownloadingStates.value[song.id] = true
         await downloadsApi.deleteSongDownload(ownerPlaylistId, song.id)
-        if (stillCurrent()) serverDownloadedStates.value[song.id] = false
+        if (stillCurrent()) {
+          serverDownloadedStates.value[song.id] = false
+          serverVideoDownloadedStates.value[song.id] = false
+        }
         // toast 有意不受 stillCurrent 把守（与下载分支不同口径）：删除是
         // 全局破坏性操作——文件已没，跨视图也要给用户一句交代；状态位
         // 才按视图归属把守
@@ -261,6 +274,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
         }
         if (!stillCurrent()) return // 幂等命中也走同一出口：视图已换即静默
         serverDownloadedStates.value[song.id] = true
+        if (wantVideo) serverVideoDownloadedStates.value[song.id] = true
         toast(wantVideo ? '视频下载成功' : '下载成功', 'success')
       } catch (error) {
         console.error('下载失败:', error)
@@ -292,6 +306,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
     if (plChanged) {
       lastPlaylistId = plId
       serverDownloadedStates.value = {}
+      serverVideoDownloadedStates.value = {}
       closeDownloadMenu() // 菜单目标已随歌单失效，不留悬空菜单
     }
     const fp = `${plId ?? ''}|${(list || []).map(t => String(t?.id)).sort().join(',')}`
@@ -305,7 +320,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
   })
 
   return {
-    serverDownloadedStates, serverDownloadingStates,
+    serverDownloadedStates, serverVideoDownloadedStates, serverDownloadingStates,
     canServerDownload, canServerVideo,
     downloadSongDirect, toggleServerDownload, downloadServerVideo,
     checkAllSongsDownloadStatus,

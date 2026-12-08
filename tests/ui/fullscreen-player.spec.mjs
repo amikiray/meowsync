@@ -88,10 +88,10 @@ describe('FullscreenPlayer：dialog 语义与焦点闭环', () => {
     const focusables = [...root.querySelectorAll(
       'a[href], button:not([disabled]), input:not([disabled]), ' +
       'select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    // 可聚焦集自证闭合：首=顶栏歌词键、末=进度滑杆（DOM 序即 Tab 序）
+    // 可聚焦集自证闭合：首=右上角退出键、末=进度滑杆（DOM 序即 Tab 序）
     const first = focusables[0]
     const last = focusables.at(-1)
-    expect(first.className).toContain('fullscreen-player__topbar-button')
+    expect(first.className).toContain('fullscreen-player__close')
     expect(last.getAttribute('role')).toBe('slider')
 
     last.focus()
@@ -172,7 +172,7 @@ describe('FullscreenPlayer：dialog 语义与焦点闭环', () => {
     await nextTick()
     const root = wrapper.element
     expect(document.activeElement).toBe(root) // tabindex=-1 开层即焦——逃逸口现场
-    const first = root.querySelector('.fullscreen-player__topbar-button')
+    const first = root.querySelector('.fullscreen-player__close')
     const last = root.querySelector('[role="slider"]')
     root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }))
     expect(document.activeElement).toBe(last) // 不再从根落下层
@@ -191,7 +191,7 @@ describe('FullscreenPlayer：dialog 语义与焦点闭环', () => {
     document.body.dispatchEvent(e)
     expect(e.defaultPrevented).toBe(true)
     expect(document.activeElement).toBe(
-      wrapper.element.querySelector('.fullscreen-player__topbar-button'))
+      wrapper.element.querySelector('.fullscreen-player__close'))
   })
 
   it('body overflow 存旧还原：挂载压 hidden、卸载写回旧值而非清空', async () => {
@@ -281,16 +281,26 @@ describe('FullscreenPlayer：进度滑杆（BottomPlayer 同契约）', () => {
 })
 
 describe('FullscreenPlayer：控件语义', () => {
-  it('顶栏歌词键 aria-pressed 随态翻转', async () => {
+  it('底部「原/译」切换键 aria-pressed 与激活段随态翻转', async () => {
     wrapper = mountPlayer({ lyricMode: 'translation' })
-    const lyricBtn = wrapper.find('.fullscreen-player__topbar-button')
+    const lyricBtn = wrapper.find('.fullscreen-player__lyric-toggle')
     expect(lyricBtn.attributes('aria-pressed')).toBe('true')
+    expect(lyricBtn.findAll('.fullscreen-player__lyric-seg')[1].classes()).toContain('is-active')
 
     await lyricBtn.trigger('click')
     expect(wrapper.emitted('update:lyric-mode')[0]).toEqual(['original']) // translation→original
 
     await wrapper.setProps({ lyricMode: 'original' })
     expect(lyricBtn.attributes('aria-pressed')).toBe('false')
+    expect(lyricBtn.findAll('.fullscreen-player__lyric-seg')[0].classes()).toContain('is-active')
+  })
+
+  it('右上角退出图标键可访问名齐备且点击发 close', async () => {
+    wrapper = mountPlayer()
+    const closeBtn = wrapper.find('.fullscreen-player__close')
+    expect(closeBtn.attributes('aria-label')).toBe('退出全屏')
+    await closeBtn.trigger('click')
+    expect(wrapper.emitted('close')).toHaveLength(1)
   })
 
   it('TextAlive 画布宿主 aria-hidden——读屏词走 DOM 词列不吃画布噪音', () => {

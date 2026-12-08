@@ -27,6 +27,17 @@ export function useHomeFeed({ userPlaylists, selectedPlaylist, playingPlaylistId
     }
   }
 
+  // 从最近播放历史移除指定曲目（删除已上传 file_ 资产后清掉失效卡片，避免点回 404）
+  const removeFromPlayHistory = (songId) => {
+    if (songId == null) return
+    const next = playHistory.value.filter(s => String(s.id) !== String(songId))
+    if (next.length === playHistory.value.length) return
+    playHistory.value = next
+    if (!writeJSON(PLAY_HISTORY_STORAGE_KEY, playHistory.value)) {
+      console.warn('[home-feed] 最近播放历史持久化失败')
+    }
+  }
+
   // 最近播放的歌单：记播放上下文的归属歌单（playingPlaylistId，已在快照时锁死）。
   // single_song_ 单曲分享是临时壳不算歌单；saved_queue_ 是用户歌单照记。
   // 对象优先查 userPlaylists 活副本（本地歌单的 tracks 只有那里有），查不到才落 stub
@@ -81,6 +92,6 @@ export function useHomeFeed({ userPlaylists, selectedPlaylist, playingPlaylistId
 
   return {
     playHistory, playlistHistory,
-    recordPlayHistory, recordPlaylistHistory, restoreHistory
+    recordPlayHistory, removeFromPlayHistory, recordPlaylistHistory, restoreHistory
   }
 }

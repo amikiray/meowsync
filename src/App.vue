@@ -85,7 +85,7 @@
           @open="openShelfPlaylist"
           @open-watch="enterWatch"
           @resume-watch="resumeWatch"
-          @play-song="openWatchRecent"
+          @play-song="playRecentSong"
           @play-playlist="playShelfPlaylist"
           @add-to-playlist="handleOpenAddToPlaylist"
         />
@@ -99,9 +99,9 @@
           :selected-playlist="selectedPlaylist"
           :playlist-downloads-refresh-key="playlistDownloadsRefreshKey"
           :playlist-in-library="selectedPlaylistInLibrary"
-          @play-song="openWatchSong"
-          @play-all="playPlaylistAndWatch(false)"
-          @play-shuffle="playPlaylistAndWatch(true)"
+          @play-song="playPlaylistSong"
+          @play-all="playPlaylist(false)"
+          @play-shuffle="playPlaylist(true)"
           @play-next="playNextInQueue"
           @add-to-queue="addToQueueEnd"
           @add-to-playlist="handleOpenAddToPlaylist"
@@ -133,7 +133,7 @@
           :loading="searching"
           @open="openSearchPlaylist"
           @add="addPlaylistToLibrary"
-          @play-song="openWatchSearchSong"
+          @play-song="playSearchSong"
           @add-to-playlist="handleOpenAddToPlaylist"
           @close="closeSearchView"
           @load-more-songs="loadMoreSearchSongs"
@@ -574,7 +574,7 @@ import { useHomeFeed } from './composables/useHomeFeed'
 import { visibleSongs } from './lib/song'
 import { serverCaps, loadServerCaps } from './lib/caps'
 import { isConfirmOpen, resolveConfirm, toast, pixelConfirm } from './lib/feedback'
-import { httpsCover, isResolvableTrackId } from './lib/url'
+import { httpsCover, isResolvableTrackId, isSingleSongShellId } from './lib/url'
 import { readShareParams, consumeUrlShareParams } from './lib/share-params'
 import { LS_KEYS, readJSON, writeJSON } from './lib/storage'
 import { initSync, pullFromServer, markDirty, onRemoteApply, attachWriteHook, createPullRefresh, PTR_THRESHOLD_PX } from './lib/sync'
@@ -590,6 +590,7 @@ import PlaylistPanel from './components/PlaylistPanel.vue'
 import HomeFeed from './components/HomeFeed.vue'
 import { uploadFile, deleteUploadedSong } from './api/uploads'
 import { downloadsApi } from './api/downloads'
+import { apiErrorMessage } from './api/http'
 import { isFileTrackId, isLocalPlaylistId, isEphemeralPlaylistId, coverSizeUrl } from './lib/song'
 import { acceptCoverUrl, trackCoverCandidates, playlistDisplayCover } from './lib/playlist-edit.js'
 import FeedbackHost from './components/FeedbackHost.vue'
@@ -992,30 +993,55 @@ export default {
     }
 
     // file_ 曲从歌单移除时追问是否删资产——曲删了文件还在盘上挂着
-    //（uploads 伪歌单的登记行不归歌单生命周期管）。在其他歌单仍被引用的
-    // 曲不删资产（登记行是按 songId 的，一删全灭）
+    //（uploads 伪歌单的登记行不归歌单生命周期管）。在其他歌单或当前播放队列
+    // 仍被引用的曲不删资产；不把 playHistory 算作硬引用（历史无手动清除入口，
+    // 否则听过一次就永久无法清理服务器文件），确认删文件后同步从历史摘除
     const fileTrackRefCount = (songId) => {
       const inLists = userPlaylists.value.reduce((n, pl) => {
         const inTracks = pl.tracks?.some(t => String(t.id) === String(songId))
         const inAdded = pl.addedTracks?.some(t => String(t.id) === String(songId))
         return n + (inTracks || inAdded ? 1 : 0)
       }, 0)
-      // 播放队列/历史里的 file_ 也算活引用——曲还在播/可点回就把资产删了必 404
       const inQueue = playingSongs.value?.some(t => String(t.id) === String(songId)) ? 1 : 0
-      const inHistory = playHistory.value?.some(t => String(t.id) === String(songId)) ? 1 : 0
-      return inLists + inQueue + inHistory
+      return inLists + inQueue
     }
 
     const handleRemoveSongFromPlaylist = async (song) => {
+      const playlistId = selectedPlaylist.value?.id
       const wasFile = isFileTrackId(song?.id)
       // 未入库预览单/无效输入被拒（false）——曲还在单里，不追问删资产
       if (removeSongFromPlaylist(song) === false) return
-      // 移除后全库零引用才追问删资产——登记行按 songId，一删所有歌单都断源
-      if (!wasFile || fileTrackRefCount(song.id) > 0) return
-      if (!await pixelConfirm(`「${song.name}」已不再被任何歌单引用。连服务器上的文件（音频/视频/歌词/封面）一起删掉吗？`, { confirmText: '删除文件', danger: true })) return
-      await deleteUploadedSong(song.id)
-        .then(() => toast('已删除服务器上的文件', 'success'))
-        .catch(e => toast(e?.message || '删除文件失败', 'error'))
+      if (wasFile) {
+        // 移除后全库零引用才追问删资产——登记行按 songId，一删所有歌单都断源
+        if (fileTrackRefCount(song.id) > 0) return
+        if (!await pixelConfirm(`「${song.name}」已不再被任何歌单引用。连服务器上的文件（音频/视频/歌词/封面）一起删掉吗？`, { confirmText: '删除文件', danger: true })) return
+        await deleteUploadedSong(song.id)
+          .then(() => {
+            removeFromPlayHistory(song.id)
+            toast('已删除服务器上的文件', 'success')
+          })
+          .catch(e => toast(e?.message || '删除文件失败', 'error'))
+        return
+      }
+      // 非上传曲（网易云/QQ/B站/YouTube）：同步删除该歌单下已下载的音频/视频/歌词/封面及任务行
+      // 服务端按 playlistId 隔离存储，清理不影响其他歌单里的同 id 曲目
+      if (playlistId != null && !isSingleSongShellId(playlistId) && isResolvableTrackId(song?.id)) {
+        try {
+          const res = await downloadsApi.deleteSongDownload(playlistId, song.id)
+          handlePlaylistDownloadsDeleted(playlistId)
+          if (centerView.value === 'watch' && String(currentSong.value?.id) === String(song.id)) {
+            probeSongDownloaded()
+          }
+          if ((res?.data?.deletedFiles ?? 0) > 0) {
+            toast(`已同步清理「${song.name}」的已下载音视频文件`, 'info')
+          }
+        } catch (err) {
+          // 404 = 该歌单尚未镜像/导入或该曲未曾下载，属常态静默跳过
+          if (err?.response?.status !== 404) {
+            toast(`已从歌单移除，但清理已下载文件失败：${apiErrorMessage(err)}`, 'error')
+          }
+        }
+      }
     }
 
     // 整单删除后清扫孤儿 file_ 资产：单没了登记行/文件还挂在 uploads 伪歌单
@@ -1031,7 +1057,11 @@ export default {
       if (!orphans.length) return
       if (!await pixelConfirm(`歌单已删除。其中 ${orphans.length} 个本地上传曲目的服务器文件（音频/视频/歌词/封面）要一起删掉吗？`, { confirmText: '删除文件', danger: true })) return
       let ok = 0, failed = 0
-      for (const id of orphans) await deleteUploadedSong(id).then(() => { ok++ }).catch(() => { failed++ })
+      for (const id of orphans) {
+        await deleteUploadedSong(id)
+          .then(() => { removeFromPlayHistory(id); ok++ })
+          .catch(() => { failed++ })
+      }
       // 成败分报——全吞再报「已删除」是破坏性操作谎报（在途 409/限流 429 都可能）
       toast(
         failed ? `已删除 ${ok} 个文件，${failed} 个失败（可能在传输中或被限流）` : '已删除服务器上的文件',
@@ -1048,7 +1078,7 @@ export default {
     // ——收敛 composables/useHomeFeed.js
     const {
       playHistory, playlistHistory,
-      recordPlayHistory, recordPlaylistHistory, restoreHistory
+      recordPlayHistory, removeFromPlayHistory, recordPlaylistHistory, restoreHistory
     } = useHomeFeed({ userPlaylists, selectedPlaylist, playingPlaylistId })
 
     // 播放器内核域（composables/usePlayer.js）：Howler 生命周期 / 队列
@@ -1145,6 +1175,24 @@ export default {
       enterWatch()
       if (!isPlaying.value) togglePlay()
     }
+
+    // 歌单/搜索/首页点曲统一原地播放（不强制跳转 watch 播放页）；
+    // 歌单与搜索结果中再次点击当前正在播/暂停的同一首时切换暂停/继续，不从头重播
+    const playPlaylistSong = (song) => {
+      if (song && currentSong.value && String(song.id) === String(currentSong.value.id)) {
+        togglePlay()
+        return
+      }
+      playSong(song)
+    }
+    const playSearchSong = (song) => {
+      if (song && currentSong.value && String(song.id) === String(currentSong.value.id)) {
+        togglePlay()
+        return
+      }
+      playSongFromSearch(song)
+    }
+    const playRecentSong = (song, list) => playSongFromRelated(song, list)
 
     // Watch 沉浸舞台令牌层（style.css :root[data-stage="watch"]）：挂在
     // <html> 上才能让 teleport 到 body 的菜单/对话框/toast 同走舞台令牌；
@@ -1820,6 +1868,10 @@ export default {
       openWatchPanel,
       openWatchOrBack,
       openWatchSong,
+      playPlaylist,
+      playPlaylistSong,
+      playSearchSong,
+      playRecentSong,
       openWatchSearchSong,
       openWatchRecent,
       enterWatch, // 首页「接着听」在播态：只进播放页不重播

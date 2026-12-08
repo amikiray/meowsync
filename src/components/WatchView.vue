@@ -7,9 +7,11 @@
          app-shell 底之上、内容之下——壳层 isolation:isolate 圈住）。
          key 换 URL 即换元素，Transition 叠化；无封面只剩舞台底色 -->
     <div class="watch-ambient" aria-hidden="true">
-      <Transition name="watch-ambient-fade">
-        <img v-if="ambientUrl" :key="ambientUrl" :src="ambientUrl" alt="" class="watch-ambient-img" />
-      </Transition>
+      <div class="watch-ambient-layers">
+        <Transition name="watch-ambient-fade">
+          <img v-if="displayedAmbientUrl" :key="displayedAmbientUrl" :src="displayedAmbientUrl" alt="" class="watch-ambient-img" />
+        </Transition>
+      </div>
       <div class="watch-ambient-scrim"></div>
     </div>
 
@@ -767,12 +769,53 @@ export default {
     // 舞台位 HD 升档：占位铺位→实探顶替→stale 闸协议收
     // src/composables/useStageCover.js 单点；coverUrl 兼作 watch 同曲换封面源
     const stageCoverSrc = useStageCover(() => props.currentSong, coverUrl)
-    // 氛围场底图：小尺寸封面高糊放大（舞台底色由它供给）——换曲叠化
-    // 由模板 :key + Transition 承担
+    // 氛围场底图：小尺寸封面高糊放大（舞台底色由它供给）。
+    // 预加载+解码落地后再切换 displayedAmbientUrl：防止新封面未下完时旧图先淡出成黑屏、
+    // 新图随后整帧弹亮导致整页闪烁；快切歌时 onCleanup 丢弃在途旧预载
     const ambientUrl = computed(() => {
       const u = songThumbUrl(props.currentSong, 200)
       return u ? httpsCover(u) : ''
     })
+    const displayedAmbientUrl = ref('')
+    watch(ambientUrl, (nextUrl, _prev, onCleanup) => {
+      if (!nextUrl) {
+        displayedAmbientUrl.value = ''
+        return
+      }
+      if (nextUrl === displayedAmbientUrl.value) return
+      if (typeof Image === 'undefined') {
+        displayedAmbientUrl.value = nextUrl
+        return
+      }
+      let stale = false
+      const img = new Image()
+      img.decoding = 'async'
+      const commit = () => {
+        if (!stale) displayedAmbientUrl.value = nextUrl
+      }
+      const finishLoad = () => {
+        img.onload = null
+        img.onerror = null
+        if (typeof img.decode === 'function') {
+          img.decode().then(commit, commit)
+        } else {
+          commit()
+        }
+      }
+      onCleanup(() => {
+        stale = true
+        img.onload = null
+        img.onerror = null
+      })
+      img.onload = finishLoad
+      img.onerror = () => {
+        img.onload = null
+        img.onerror = null
+        if (!stale) displayedAmbientUrl.value = ''
+      }
+      img.src = nextUrl
+      if (img.complete && img.naturalWidth > 0) finishLoad()
+    }, { immediate: true })
     const artistText = computed(() =>
       (props.currentSong?.ar || props.currentSong?.artists || [])
         .map(a => a?.name).filter(Boolean).join(', ') || '未知艺术家'
@@ -1769,6 +1812,7 @@ export default {
       dragIndex,
       stageCoverSrc,
       ambientUrl,
+      displayedAmbientUrl,
       artistText,
       songArtist,
       formatDuration,
@@ -1863,6 +1907,17 @@ export default {
   inset: 0;
   z-index: -1; /* app-shell isolation:isolate 圈住——画在壳底之上、内容之下 */
   pointer-events: none;
+  overflow: hidden;
+}
+/* 共享模糊+透明度合成层：新图在旧图之上 0→1 叠化，旧图在底保持满不透明直至覆满，
+   消除双图同淡导致的暗谷闪烁与双份 80px blur 抖动 */
+.watch-ambient-layers {
+  position: absolute;
+  inset: 0;
+  filter: blur(80px) saturate(1.4);
+  transform: scale(1.25); /* 收糊化后漏出的未覆盖缘 */
+  opacity: .55;
+  will-change: opacity;
 }
 .watch-ambient-img {
   position: absolute;
@@ -1870,9 +1925,6 @@ export default {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  filter: blur(80px) saturate(1.4);
-  transform: scale(1.25); /* 收糊化后漏出的未覆盖缘 */
-  opacity: .55;
 }
 .watch-ambient-scrim {
   position: absolute;
@@ -1881,13 +1933,25 @@ export default {
     radial-gradient(120% 90% at 50% 0%, transparent 40%, rgba(11, 11, 11, .55) 100%),
     linear-gradient(to bottom, rgba(11, 11, 11, .35), var(--stage-bg, #0b0b0b) 85%);
 }
-.watch-ambient-fade-enter-active,
-.watch-ambient-fade-leave-active { transition: opacity .6s ease; }
+.watch-ambient-fade-enter-active {
+  z-index: 2;
+  transition: opacity .85s ease;
+}
+.watch-ambient-fade-leave-active {
+  z-index: 1;
+  /* 切歌叠化期旧图垫底满不透明，待顶层新图渐满后再收尾释放（transitionend 保活） */
+  transition: opacity .1s linear .75s;
+}
+.watch-ambient-fade-leave-active:only-child {
+  /* 切至无封面曲时平滑退回纯暗舞台 */
+  transition: opacity .6s ease;
+}
 .watch-ambient-fade-enter-from,
 .watch-ambient-fade-leave-to { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {
   .watch-ambient-fade-enter-active,
-  .watch-ambient-fade-leave-active { transition: none; }
+  .watch-ambient-fade-leave-active,
+  .watch-ambient-fade-leave-active:only-child { transition: none; }
 }
 
 /* ── 页头行：返回 + 音画分段 + ⋯ 触发键（常显在流 40px）── */

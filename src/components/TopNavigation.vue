@@ -869,7 +869,12 @@ export default {
     column-gap: 0;
   }
   .topnav-left { padding-left: max(16px, env(safe-area-inset-left, 0px)); }
-  .topnav-search { justify-content: flex-start; padding-left: var(--page-pad-x, 20px); }
+  /* 与 HomeFeed .home-feed 的 --feed-bleed 同式（100vw − --sidebar-w ≡ .app-main 100cqw），
+     宽屏主区居中时搜索栏左缘仍与下方「接着听」严密同轴 */
+  .topnav-search {
+    justify-content: flex-start;
+    padding-left: max(var(--page-pad-x, 20px), calc((100vw - var(--sidebar-w, 260px) - var(--feed-max, 1280px)) / 2));
+  }
 }
 
 .topnav-left {
