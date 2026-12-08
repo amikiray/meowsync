@@ -60,8 +60,8 @@
           <h2 class="home-section-sub">最近单曲</h2>
         </div>
         <!-- 节头右侧操作组：随机漫游全端归位（原 hero 次键——作用域不变仍是
-             最近单曲）；「更多/收起」只服务双栏档（默认 12 首 2×6、点击放全量，
-             ≤12 条无键），窄档显隐归 CSS——auto-fill/横滑轨本就全量直排 -->
+             最近单曲）；「更多/收起」只服务双栏档（默认 10 首 2×5、点击放全量，
+             ≤10 条无键），窄档显隐归 CSS——auto-fill/横滑轨本就全量直排 -->
         <div class="home-section-actions">
           <button
             type="button"
@@ -70,7 +70,7 @@
             @click="roamRecents"
           ><PixelIcon name="shuffle" :size="14" /> 随机漫游</button>
           <button
-            v-if="visibleRecents.length > 12"
+            v-if="visibleRecents.length > 10"
             type="button"
             class="ink-btn ink-btn--sm ink-btn--ghost home-more-btn"
             :aria-expanded="recentsOpen"
@@ -776,7 +776,7 @@ export default {
   .home-topgrid {
     display: grid;
     grid-template-columns: var(--hero-col-w, 240px) minmax(0, 1fr);
-    column-gap: var(--hero-col-gap, 36px);
+    column-gap: var(--hero-col-gap, 44px);
     align-items: start;
   }
   .home-topgrid .home-hero { padding-bottom: 0; }
@@ -788,13 +788,16 @@ export default {
     flex-direction: column;
     align-self: start;
   }
-  /* 节题升格为栏题：与右栏「最近单曲」节题同级同档（原 13px 灰降档撤） */
+  /* 节题升格为栏题：高度钉齐右栏 .home-section-head（32px 控件档），左右两栏标题与下方封面严密齐顶 */
   .home-topgrid .home-hero:not(:only-child) .home-hero-label {
+    display: flex;
+    align-items: center;
+    min-height: var(--ctrl-h-sm, 32px);
     font-size: var(--fs-section, 16px);
     font-weight: 600;
-    line-height: 1.5;
+    line-height: 1.4;
     color: var(--ink);
-    margin-bottom: var(--rhythm-head, 12px);
+    margin-bottom: var(--rhythm-head, 16px);
     align-self: flex-start;
   }
   /* 封面吃满栏宽成正方——展示尺寸 = 列宽变量（240/≥1600 260） */
@@ -809,16 +812,20 @@ export default {
     max-width: none; /* ≥901 的 480 限宽松绑——栏宽即行长 */
     align-self: stretch; /* 满栏宽，主键 width:100% 才有参照 */
   }
-  /* 竖卡歌名 20px 双行封顶：nowrap 单行省略换 -webkit-box 两行钳 */
+  /* 竖卡歌名：单行省略、固定行高（18px/1.4）——超长歌名不再在 240px 窄栏折行挤成一团，
+     同时锁死左栏固有高度，与右栏 5 行单曲底缘精确平齐 */
   .home-topgrid .home-hero:not(:only-child) .home-hero-name {
     margin-top: 0;
-    font-size: 20px;
-    white-space: normal;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
+    font-size: 18px;
+    line-height: 1.4;
+    white-space: nowrap;
     overflow: hidden;
-    text-wrap: balance;
+    text-overflow: ellipsis;
+  }
+  .home-topgrid .home-hero:not(:only-child) .home-hero-sub {
+    margin-top: 4px;
+    font-size: 13px;
+    line-height: 1.4;
   }
   .home-topgrid .home-hero:not(:only-child) .home-hero-actions { margin-top: 14px; }
   .home-topgrid .home-hero:not(:only-child) .home-hero-primary {
@@ -832,24 +839,29 @@ export default {
   .home-topgrid > .home-hero:only-child .home-hero-info { max-width: 560px; }
   .home-topgrid > .home-hero:only-child .home-hero-name { font-size: var(--fs-hero, 28px); }
 
-  /* 右栏：2 列紧凑网格、默认 12 首（2×6）；顶排 align-content:start——
-     旧 flex 列 + space-between 摊行隙病根移除（少曲不再拉裂） */
-  .home-topgrid .home-section { padding-bottom: 0; }
+  /* 右栏：2 列舒展网格、默认 10 首（2×5）；左侧细发丝栏线 + 等距内边距把左右两区
+     彻底隔开（44+44=88px / 宽屏 52+52=104px），消除「左重右轻」的贴近错觉；
+     margin-top -8px 抵消首行 padding-top，首行封面顶缘与左栏主封面齐平、末行底缘与主按钮同高 */
+  .home-topgrid .home-section {
+    padding-bottom: 0;
+    padding-left: var(--hero-col-gap, 44px);
+    border-left: var(--hairline-soft);
+  }
   .home-topgrid .home-songs {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px 20px;
+    gap: 12px 28px;
+    margin-top: -8px;
     align-content: start;
   }
-  .home-topgrid:not(.home-topgrid--open) .home-songrow:nth-child(n+13) { display: none; }
+  .home-topgrid:not(.home-topgrid--open) .home-songrow:nth-child(n+11) { display: none; }
   .home-topgrid .home-more-btn { display: inline-flex; }
 }
-/* ≥1600 视口：左栏列宽/栏距/歌名/行隙再升一档（视口轴非容器轴；
-   ≥1600 主区恒 ≥960 阈值，无需叠加容器条件） */
+/* ≥1600 视口：左栏列宽/栏距/歌名/行隙同步升档（左体 374px vs 右体 376px 保持底缘齐平） */
 @media (min-width: 1600px) {
-  .home-topgrid { --hero-col-w: 260px; --hero-col-gap: 44px; }
-  .home-topgrid .home-hero:not(:only-child) .home-hero-name { font-size: 22px; }
-  .home-topgrid .home-songs { gap: 14px 24px; }
+  .home-topgrid { --hero-col-w: 260px; --hero-col-gap: 52px; }
+  .home-topgrid .home-hero:not(:only-child) .home-hero-name { font-size: 20px; }
+  .home-topgrid .home-songs { gap: 18px 32px; }
 }
 
 /* 区块：间距分组（无发丝线）——区块间 --rhythm-section(48)，节题→内容 --rhythm-head(12) */
@@ -859,8 +871,9 @@ export default {
 
 .home-section-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  min-height: var(--ctrl-h-sm, 32px);
   gap: var(--rhythm-intra, 8px);
   margin-bottom: var(--rhythm-head, 12px);
 }
@@ -891,25 +904,23 @@ export default {
   align-self: center;
 }
 
-/* 最近播放单曲卡网格：auto-fill 自适应列数，230px 地板收两行信息。
-   行无框后列间 16 撑开列界，行间 4 + 行内 padding 撑点击面；
-   横向负出血 -8px 抵消 .home-songrow 左右 8px padding，让封面左缘与「最近单曲」标题齐平 */
+/* 最近播放单曲卡网格：auto-fill 自适应列数，260px 地板收两行信息不挤压。
+   横向负出血 -10px 抵消桌面端 .home-songrow 左右 10px padding，让封面左缘与「最近单曲」标题齐平 */
 .home-songs {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 4px 16px;
-  margin-inline: -8px;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px 24px;
+  margin-inline: -10px;
 }
 
 /* 单曲行：div 外壳挂整卡 @click（内边距可点零死区）。常态无框无底——
-   一格一框是噪声；hover 浅墨底把歌名与行尾添加键连成一个容器。
-   点击面 6+38+6=50px ≥ 44 触屏下限，padding 不能再缩 */
+   一格一框是噪声；hover 浅墨底把歌名与行尾添加键连成一个容器 */
 .home-songrow {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
-  padding: 6px 8px;
+  padding: 8px 10px;
   cursor: pointer;
   transition: background .12s;
 }
@@ -922,7 +933,7 @@ export default {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   text-align: left;
   cursor: pointer;
 }
@@ -943,10 +954,10 @@ export default {
   outline-color: var(--paper);
 }
 
-/* 照片封面不 pixelated——高分辨率封面缩放时 pixelated 会出劣质锯齿 */
+/* 照片封面不 pixelated——48px 与 96px @2x 缩略图精确 1:2，缩放清晰且支撑双栏底缘同高 */
 .home-songrow-cover {
-  width: 38px;
-  height: 38px;
+  width: 48px;
+  height: 48px;
   object-fit: cover;
   border: var(--hairline);
   flex-shrink: 0;
@@ -966,10 +977,10 @@ export default {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 3px;
 }
 .home-songrow-name {
-  font-size: var(--fs-row, 13px);
+  font-size: 14px;
   font-weight: 500;
   color: var(--ink);
   white-space: nowrap;
@@ -977,7 +988,7 @@ export default {
   text-overflow: ellipsis;
 }
 .home-songrow-artist {
-  font-size: var(--fs-meta, 11px);
+  font-size: 12px;
   color: var(--ink-64);
   white-space: nowrap;
   overflow: hidden;
@@ -1018,8 +1029,9 @@ export default {
   scrollbar-width: none;
 }
 .home-shelf::-webkit-scrollbar { display: none; }
-/* ≥641 货架卡 160→200（新节奏档：卡体升一档撑全宽首屏） */
+/* ≥641 货架卡 160→200；≥1024 桌面档卡距升 28 留足呼吸 */
 @media (min-width: 641px) { .home-shelf { grid-auto-columns: 200px; gap: 24px; } }
+@media (min-width: 1024px) { .home-shelf { gap: 28px; } }
 
 /* 卡片外壳已上收全局 style.css——这里只留「整卡可点」语义 */
 .grid-card { cursor: pointer; }
@@ -1031,6 +1043,7 @@ export default {
 .home-feed .home-shelf .grid-card {
   border: 0;
   padding: 0;
+  gap: 10px;
   background: transparent;
   box-shadow: none;
   border-radius: 0;
@@ -1063,6 +1076,9 @@ export default {
     grid-auto-flow: column;
     grid-template-rows: repeat(3, auto);
     grid-auto-columns: min(88vw, 320px);
+    gap: 4px 16px;
+    margin-top: 0;
+    margin-inline: -8px;
     overflow-x: auto;
     scroll-snap-type: x mandatory;
     margin-right: calc(-1 * var(--page-pad-x, 12px));
@@ -1070,7 +1086,14 @@ export default {
   }
   .home-songrow {
     scroll-snap-align: start;
+    padding: 6px 8px;
+    gap: 6px;
   }
+  .home-songrow-main { gap: 10px; }
+  .home-songrow-cover { width: 38px; height: 38px; }
+  .home-songrow-info { gap: 1px; }
+  .home-songrow-name { font-size: var(--fs-row, 13px); }
+  .home-songrow-artist { font-size: var(--fs-meta, 11px); }
 }
 
 /* 页脚收版（pg-stamp 自带 text-align:center，无需再排栅）——与区块同走

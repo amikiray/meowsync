@@ -682,7 +682,7 @@ describe('HomeFeed：「接着听」主角区', () => {
 })
 
 describe('HomeFeed：「接着听｜最近单曲」双栏容器查询 + 「更多」展开', () => {
-  it('源钉板：容器阈值 960 / 左竖卡右双列 2×6 / n+13 隐藏 / 列宽变量 240·260 / 病根规则不复活 / 货架卡 200', () => {
+  it('源钉板：容器阈值 960 / 左竖卡右双列 2×5 / n+11 隐藏 / 列宽变量 240·260 / 病根规则不复活 / 货架卡 200', () => {
     const src = vueSrc('HomeFeed.vue')
     // 阈值走容器轴（.app-main container-type:inline-size 在 style.css 登记）
     expect(src).toContain('@container (min-width: 960px)')
@@ -700,7 +700,7 @@ describe('HomeFeed：「接着听｜最近单曲」双栏容器查询 + 「更�
     // 左栏定宽 + 右栏余宽（列宽/栏距走变量，≥1600 视口升档），不再 5fr:7fr
     const topgrid = rules.get('.home-topgrid') ?? ''
     expect(topgrid).toContain('grid-template-columns: var(--hero-col-w, 240px) minmax(0, 1fr)')
-    expect(topgrid).toContain('column-gap: var(--hero-col-gap, 36px)')
+    expect(topgrid).toContain('column-gap: var(--hero-col-gap, 44px)')
     // 竖卡黑胶台（仅非孤 hero）：flex 列、封面 1:1 吃满栏宽、双行歌名 20px、
     // 主键满宽；孤 hero 保持横排画报占满行（封面 200 / info 560 / hero 档字号）
     const heroCol = rules.get('.home-topgrid .home-hero:not(:only-child)') ?? ''
@@ -709,19 +709,20 @@ describe('HomeFeed：「接着听｜最近单曲」双栏容器查询 + 「更�
     const heroWrap = rules.get('.home-topgrid .home-hero:not(:only-child) .home-hero-cover-wrap') ?? ''
     expect(heroWrap).toContain('aspect-ratio: 1')
     const heroName = rules.get('.home-topgrid .home-hero:not(:only-child) .home-hero-name') ?? ''
-    expect(heroName).toContain('font-size: 20px')
-    expect(heroName).toContain('-webkit-line-clamp: 2')
+    expect(heroName).toContain('font-size: 18px')
+    expect(heroName).toContain('white-space: nowrap')
+    expect(heroName).toContain('text-overflow: ellipsis')
     const heroPrimary = rules.get('.home-topgrid .home-hero:not(:only-child) .home-hero-primary') ?? ''
     expect(heroPrimary).toContain('width: 100%')
     expect(rules.get('.home-topgrid > .home-hero:only-child')).toContain('grid-column: 1 / -1')
     expect(rules.get('.home-topgrid > .home-hero:only-child .home-hero-cover-wrap')).toContain('width: 200px')
     expect(rules.get('.home-topgrid > .home-hero:only-child .home-hero-info')).toContain('max-width: 560px')
     expect(rules.get('.home-topgrid > .home-hero:only-child .home-hero-name')).toContain('font-size: var(--fs-hero, 28px)')
-    // 右栏 2 列紧凑网格默认 12 首（2×6）——n+13 隐藏钉在 :not(--open) 限定规则内
+    // 右栏 2 列舒展网格默认 10 首（2×5）——n+11 隐藏钉在 :not(--open) 限定规则内
     const homeSongs = rules.get('.home-topgrid .home-songs') ?? ''
     expect(homeSongs).toContain('grid-template-columns: repeat(2, minmax(0, 1fr))')
     expect(homeSongs).toContain('align-content: start')
-    expect(rules.get('.home-topgrid:not(.home-topgrid--open) .home-songrow:nth-child(n+13)')).toContain('display: none')
+    expect(rules.get('.home-topgrid:not(.home-topgrid--open) .home-songrow:nth-child(n+11)')).toContain('display: none')
     expect(src).not.toContain('nth-child(n+7)')
     // 「更多」键：基档恒藏（.home-section-actions 限定抬权压全局
     // .ink-btn{display:inline-flex} 的同特异度拼序）、双栏档翻 inline-flex；
@@ -751,7 +752,7 @@ describe('HomeFeed：「接着听｜最近单曲」双栏容器查询 + 「更�
     expect(src).toContain('@media (min-width: 1600px)')
     const wide = src.match(/@media \(min-width: 1600px\)\s*\{((?:[^{}]|\{[^}]*\})*)\}/)?.[1] ?? ''
     expect(wide).toContain('--hero-col-w: 260px')
-    expect(wide).toContain('font-size: 22px')
+    expect(wide).toContain('font-size: 20px')
     expect(src).not.toContain('width: 280px')
     // 货架卡 ≥641 档 160→200
     expect(src).toContain('grid-auto-columns: 200px')
@@ -799,22 +800,22 @@ describe('HomeFeed：「接着听｜最近单曲」双栏容器查询 + 「更�
     expect(w2.find('.home-more-btn').text()).toBe('收起')
   })
 
-  it('可见 ≤12 条时无「更多」键，第 13 行越门出键（v-if=visibleRecents.length>12 边界）', () => {
+  it('可见 ≤10 条时无「更多」键，第 11 行越门出键（v-if=visibleRecents.length>10 边界）', () => {
     const mk = (n) => Array.from({ length: n }, (_, i) => ({
       id: 3000 + i, name: `歌${i}`, ar: [{ name: '艺人' }],
       al: { name: `歌${i}` },
     }))
-    // hero 占 1 → 13 条 recents 网格恰 12 行：不越 >12 门无键
-    const w = track(mount(HomeFeed, { props: { recents: mk(13), recentPlaylists: [] } }))
-    expect(w.findAll('.home-songrow')).toHaveLength(12)
+    // hero 占 1 → 11 条 recents 网格恰 10 行：不越 >10 门无键
+    const w = track(mount(HomeFeed, { props: { recents: mk(11), recentPlaylists: [] } }))
+    expect(w.findAll('.home-songrow')).toHaveLength(10)
     expect(w.find('.home-more-btn').exists()).toBe(false)
     // 包裹层仍在（hero 存在即渲）但无 open 类
     expect(w.find('.home-topgrid').exists()).toBe(true)
     expect(w.find('.home-topgrid').classes()).not.toContain('home-topgrid--open')
     w.unmount()
-    // 14 条 → 13 行：第 13 行越门出键
-    const w2 = track(mount(HomeFeed, { props: { recents: mk(14), recentPlaylists: [] } }))
-    expect(w2.findAll('.home-songrow')).toHaveLength(13)
+    // 12 条 → 11 行：第 11 行越门出键
+    const w2 = track(mount(HomeFeed, { props: { recents: mk(12), recentPlaylists: [] } }))
+    expect(w2.findAll('.home-songrow')).toHaveLength(11)
     expect(w2.find('.home-more-btn').exists()).toBe(true)
     expect(w2.find('.home-more-btn').text()).toBe('更多')
   })

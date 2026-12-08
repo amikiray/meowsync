@@ -44,11 +44,11 @@ describe('style.css 源钉板：全宽壳 + --content-max 退役', () => {
     expect(css).toContain('--player-bar-h: 69.2px')
   })
 
-  it('下载页 ≥641 margin 挂点：与搜索框/首页/歌单同走 --feed-max 内容帽（100cqw）', () => {
+  it('下载页 ≥641 margin 挂点：与搜索框/首页/歌单同走 --page-pad-x / --feed-max 内容帽（100cqw）', () => {
     // 挂点走 compact 档 641/640.98 对——直接钉 .downloads-panel 所在媒体块
     // （style.css 另有 asp-dialog 的 641 块，须按内容锁定防误锚）
     const block = css.match(/@media \(min-width: 641px\)\s*\{\s*\.downloads-panel\s*\{[^}]*\}\s*\}/)?.[0] || ''
-    expect(block).toContain('margin: 20px max(20px, calc((100cqw - var(--feed-max, 1280px)) / 2))')
+    expect(block).toContain('margin: 20px max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2))')
   })
 })
 
@@ -115,7 +115,7 @@ describe('BottomPlayer.vue 源钉板：全宽墨条', () => {
 describe('逐视图限宽挂点（100cqw → .app-main 容器）', () => {
   it('SongList.vue .song-list-main 横向与顶栏搜索框/首页同走 --feed-max 帽公式（左右对称）', () => {
     const main = vueSrc('SongList.vue').match(/\.song-list-main\s*\{[^}]*\}/)?.[0] || ''
-    expect(main).toContain('padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2))')
+    expect(main).toContain('padding: 24px max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2))')
   })
 
   it('PlaylistGrid.vue .playlist-grid-wrap 横向与搜索框/首页/歌单同走 --feed-max 帽公式', () => {

@@ -800,10 +800,13 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
 :root { --ctrl-h: 36px; --ctrl-h-sm: 32px; }
 
 /* 页缘横槽令牌：内容视图统一 padding-inline 源（song-list/home-feed/
-   playlist-grid 消费；≤640 降 12——此前仅 song-list 降，
-   home/grid 滞留 20；watch 舞台走自带 --watch-pad-x，不吃本令牌） */
+   playlist-grid/settings/downloads/topnav-search 同源消费；
+   桌面端 ≥1024 抬至 32、≥1280 抬至 40，消除大屏贴侧栏/贴边拥挤感；
+   ≤640 降 12；watch 舞台走自带 --watch-pad-x，不吃本令牌） */
 :root { --page-pad-x: 20px; }
 @media (max-width: 640.98px) { :root { --page-pad-x: 12px; } }
+@media (min-width: 1024px) { :root { --page-pad-x: 32px; } }
+@media (min-width: 1280px) { :root { --page-pad-x: 40px; } }
 
 /* 壳列令牌：全宽壳三列同一事实源（U2 消费）；
    --view-max=非首页内容帽（等价旧 1440−280−2×20=1120 主内容列）；
@@ -823,6 +826,14 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
   --fs-section: 16px;
   --fs-row: 13px;
   --fs-meta: 11px;
+}
+/* 桌面端首页节奏放松：顶部入场 40 / 节题→内容 16 / 区块间 56，给主画布留呼吸 */
+@media (min-width: 1024px) {
+  :root {
+    --rhythm-head: 16px;
+    --rhythm-section: 56px;
+    --rhythm-hero-top: 40px;
+  }
 }
 
 /* 底栏总高令牌：三段阶梯 77.2/73.2/69.2（= 内列 pad8+件高+pad8 + 1.2
@@ -1928,9 +1939,9 @@ button.queue-head-name:hover { color: var(--accent-magenta-ink); text-decoration
 }
 
 /* 下载页 margin 挂点：≤640.98 留组件侧 m-3(12)；≥641 走与顶栏搜索框/首页/歌单页
-   同式的 --feed-max 内容帽（挂点走 compact 档惯例 641/640.98 对） */
+   同式的 --page-pad-x / --feed-max 内容帽（挂点走 compact 档惯例 641/640.98 对） */
 @media (min-width: 641px) {
-  .downloads-panel { margin: 20px max(20px, calc((100cqw - var(--feed-max, 1280px)) / 2)); }
+  .downloads-panel { margin: 20px max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2)); }
 }
 
 /* 印刷稿致敬：打印时保留画布色与发丝线（这套美学本来就该上纸） */

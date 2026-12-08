@@ -430,9 +430,12 @@
 
 <style scoped>
 .song-list-main {
-  /* 竖向 --page-pad-x、横向与 HomeFeed/顶栏搜索框同走 --feed-max 内容帽公式
+  /* 竖向 24px（移动端收 12px），横向与 HomeFeed/顶栏搜索框同走 --page-pad-x / --feed-max 帽公式
      （cqw 解析到 .app-main 容器），桌面端左右间距与上方搜索框起点严密对齐且左右对称 */
-  padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2));
+  padding: 24px max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2));
+}
+@media (max-width: 640.98px) {
+  .song-list-main { padding-top: 12px; padding-bottom: 12px; }
 }
 
 .song-rows {
