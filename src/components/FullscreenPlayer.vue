@@ -791,6 +791,12 @@ export default {
     margin-top: 10px;
   }
 
+  /* 移动端扩大隐形点击热区至 ~36px，不撑高信息行视觉高度 */
+  .fullscreen-player__lyric-toggle {
+    padding: 8px 10px;
+    margin: -8px -3px;
+  }
+
   .fullscreen-player__volume {
     width: 120px;
     justify-content: flex-start;

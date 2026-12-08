@@ -1175,9 +1175,11 @@ export default {
       if (song) emit('edit-song', song, trigger)
     }
 
-    // 从歌单移除：已下载曲目先二次确认（移除会连带删已下载音视频），未下载曲目一键移除
+    // 从歌单移除：已下载曲目先二次确认（移除会连带删已下载音视频），未下载曲目一键移除；
+    // 确认等待窗内锚定 ownerPlaylistId + unmounted，防止切单后误删新歌单里的同 id 曲目
     const removeFromPlaylistFromMenu = async () => {
       const song = menuSong.value
+      const ownerPlaylistId = props.selectedPlaylist?.id
       closeDownloadMenu()
       if (!song) return
       if (serverDownloadedStates.value[song.id]) {
@@ -1186,7 +1188,7 @@ export default {
           `确定要从歌单移除「${song.name}」吗？该曲已下载的${mediaDesc}将一并删除。`,
           { confirmText: '移除并删除', danger: true }
         )
-        if (!ok) return
+        if (!ok || unmounted || String(props.selectedPlaylist?.id) !== String(ownerPlaylistId)) return
       }
       emit('remove-from-playlist', song)
     }

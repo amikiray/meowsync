@@ -1134,7 +1134,7 @@ export default {
       enterWatch, openWatchPanel,
       selectPlaylistAndShow, openSearchPlaylist, openShelfPlaylist,
       previewPlaylistById,
-      openWatchSong, openWatchSearchSong, openWatchRecent, playPlaylistAndWatch,
+      openWatchSong,
       handleSearch,
       handlePlaylistSearch, handleQQSongSearch, handleYTSongSearch, handleBiliSongSearch,
       loadMoreSearchSongs, showSingleResult,
@@ -1144,9 +1144,6 @@ export default {
       userPlaylists, selectedPlaylist, loadingSongs, selectPlaylist,
       savePlaylistsToStorage, healMissingQqCovers,
       playSong: (s, o) => playSong(s, o),
-      playSongFromSearch: (s) => playSongFromSearch(s),
-      playSongFromRelated: (s, l) => playSongFromRelated(s, l),
-      playPlaylist: (sh) => playPlaylist(sh),
     })
 
     // 侧栏主导航（首页/下载/设置）：复用 nav 域既有入口——navHome/
@@ -1177,16 +1174,28 @@ export default {
     }
 
     // 歌单/搜索/首页点曲统一原地播放（不强制跳转 watch 播放页）；
-    // 歌单与搜索结果中再次点击当前正在播/暂停的同一首时切换暂停/继续，不从头重播
+    // 仅当点击的歌曲既是当前曲又属于当前播放上下文（同歌单 / 同为非歌单搜索队列）时
+    // 才切换暂停/继续；跨歌单点同 id 曲照常切队列归属并播新上下文
     const playPlaylistSong = (song) => {
-      if (song && currentSong.value && String(song.id) === String(currentSong.value.id)) {
+      if (
+        song &&
+        currentSong.value &&
+        String(song.id) === String(currentSong.value.id) &&
+        selectedPlaylist.value?.id != null &&
+        String(playingPlaylistId.value) === String(selectedPlaylist.value.id)
+      ) {
         togglePlay()
         return
       }
       playSong(song)
     }
     const playSearchSong = (song) => {
-      if (song && currentSong.value && String(song.id) === String(currentSong.value.id)) {
+      if (
+        song &&
+        currentSong.value &&
+        String(song.id) === String(currentSong.value.id) &&
+        playingPlaylistId.value == null
+      ) {
         togglePlay()
         return
       }
@@ -1872,14 +1881,11 @@ export default {
       playPlaylistSong,
       playSearchSong,
       playRecentSong,
-      openWatchSearchSong,
-      openWatchRecent,
       enterWatch, // 首页「接着听」在播态：只进播放页不重播
       resumeWatch, // 首页「接着听」暂停态：进播放页并原地续播
       openShelfPlaylist,
       playShelfPlaylist,
       playingPlaylistId,
-      playPlaylistAndWatch,
       watchBack,
       playSongFromRelated,
       openQueueSource,

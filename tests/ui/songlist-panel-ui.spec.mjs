@@ -460,6 +460,49 @@ describe('SongList：远端单外部源曲的服务端下载入口', () => {
     await vi.waitFor(() => expect(wrapper.emitted('remove-from-playlist')).toHaveLength(2))
     expect(wrapper.emitted('remove-from-playlist')[1][0].id).toBe(102)
   })
+
+  it('从歌单移除确认等待窗内切单：放弃 emit，防误删新歌单里的同 id 曲目', async () => {
+    pixelConfirm.mockClear()
+    const sDl = mkSong(102, '已下载曲')
+    downloadsApi.listTasks.mockResolvedValueOnce({
+      data: [{ songId: '102', status: 'completed', filesIntact: true, audioPath: '1/audio/102.mp3', videoPath: null }],
+    })
+    wrapper = mountList({ selectedPlaylist: LOCAL_PL(), songs: [sDl] })
+    await vi.waitFor(() => expect(wrapper.find('.song-tag[title="已下载到服务器"]').exists()).toBe(true))
+
+    let resolveConfirm
+    pixelConfirm.mockImplementationOnce(() => new Promise(r => { resolveConfirm = r }))
+    const menu = await openMenuAt(0)
+    itemWith(menu, '从歌单移除').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+
+    // 确认窗挂起期间切换到另一歌单
+    await wrapper.setProps({ selectedPlaylist: REMOTE_PL(), songs: [sDl] })
+    resolveConfirm(true)
+    await nextTick()
+    await Promise.resolve()
+
+    expect(wrapper.emitted('remove-from-playlist')).toBeUndefined()
+  })
+
+  it('下载视频到服务器若返回 completed 但无 videoPath，不误锁为「视频已下载」', async () => {
+    const yt = mkSong('yt_dQw4w9WgXcQ', '视频曲', { youtube: { videoId: 'dQw4w9WgXcQ', hasVideo: true } })
+    downloadsApi.listTasks.mockResolvedValueOnce({ data: [] })
+    downloadsApi.downloadSongToServer.mockResolvedValueOnce({
+      data: { status: 'completed', audioPath: '1/audio/a.mp3', videoPath: null },
+    })
+    wrapper = mountList({ selectedPlaylist: LOCAL_PL(), songs: [yt] })
+    await nextTick()
+    const menu = await openMenuAt(0)
+    itemWith(menu, '下载视频到服务器').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await vi.waitFor(() => expect(downloadsApi.downloadSongToServer).toHaveBeenCalled())
+    await nextTick()
+
+    // 音频标已下载，但视频未落盘，菜单仍保留可点的「下载视频到服务器」
+    const menu2 = await openMenuAt(0)
+    expect(itemWith(menu2, '视频已下载')).toBeUndefined()
+    expect(itemWith(menu2, '下载视频到服务器')).toBeTruthy()
+  })
 })
 
 describe('PlaylistPanel：centerView 高亮闸与 ⋯ 菜单', () => {

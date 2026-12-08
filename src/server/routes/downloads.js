@@ -12,7 +12,7 @@ const { parseJsonBody } = require('../lib/validate');
 const {
   downloadTaskBody, quickDownloadBody, mirrorBody
 } = require('../../shared/contracts.js');
-const { MIRROR_PLAYLIST_ID_RE, parseNumericId } = require('../../shared/predicates.js');
+const { MIRROR_PLAYLIST_ID_RE, NETEASE_ID_RE, parseNumericId } = require('../../shared/predicates.js');
 // 写请求 CSRF 同源闸（与 routes/sync.js 同口径）：本文件全部非 GET/HEAD
 // 端点先过 csrfOriginOk——session 写 authGate 已查，但开放部署（users
 // 空表）与 DOWNLOAD_TOKEN 旁路不经那一道，且 parseJsonBody 不校验
@@ -460,6 +460,30 @@ app.delete('/downloads/playlists/:playlistId/files', async (c) => {
     return c.json({ code: 200, data: result });
   } catch (error) {
     return handleError(c, error, '批量删除歌单已下载文件失败');
+  }
+});
+
+// 从歌单库移除歌单时级联清理服务端歌单行、队列、任务与已下载文件
+// （按 netease_playlist_id 定位，不与内部自增 PK 混用；中止活跃队列、排空协程后删表行与文件，
+// 未导入/未镜像过的歌单幂等返回 { deleted: false }；local_uploads 不匹配白名单且服务层双拦）
+app.delete('/downloads/playlists/:playlistId', async (c) => {
+  if (!csrfOriginOk(c)) return fail(c, 403, 'Forbidden');
+  if (!rateLimit(c, 'downloads-write', 30)) return fail(c, 429, '请求太频繁，稍后再试');
+  try {
+    const rawId = String(c.req.param('playlistId') || '').trim();
+    const validRemote = NETEASE_ID_RE.test(rawId);
+    const validLocal = MIRROR_PLAYLIST_ID_RE.test(rawId) && rawId.length <= LOCAL_MIRROR_ID_MAX;
+    if (!validRemote && !validLocal) {
+      return fail(c, 400, '无效的歌单 ID');
+    }
+    const pl = playlistsRepo.findPlaylistByNeteaseId(rawId);
+    if (!pl) {
+      return c.json({ code: 200, data: { deleted: false } });
+    }
+    const deleted = await downloadManager.deletePlaylistCascade(pl.id);
+    return c.json({ code: 200, data: { deleted: !!deleted } });
+  } catch (error) {
+    return handleError(c, error, '清理歌单下载资源失败');
   }
 });
 

@@ -34,6 +34,7 @@ const { downloadsApi } = vi.hoisted(() => ({
     mirrorLocalPlaylist: vi.fn(async () => ({})),
     quickDownloadPlaylist: vi.fn(async () => ({})),
     deletePlaylistDownloads: vi.fn(async () => ({})),
+    deletePlaylistCascade: vi.fn(async () => ({ data: { deleted: true } })),
     deleteSongDownload: vi.fn(async () => ({ data: { success: true, deletedFiles: 2 } })),
     listTasks: vi.fn(async () => ({ data: [] })),
     getSongDownloadStatus: vi.fn(async () => null),
@@ -112,6 +113,7 @@ beforeEach(() => {
   resetAuthState()
   vi.clearAllMocks()
   downloadsApi.deleteSongDownload.mockResolvedValue({ data: { success: true, deletedFiles: 2 } })
+  downloadsApi.deletePlaylistCascade.mockResolvedValue({ data: { deleted: true } })
 })
 
 afterEach(() => {
@@ -215,17 +217,31 @@ describe('handleRemoveSongFromPlaylist：移除歌曲时同步删除已下载音
     expect(w.vm.playHistory).toHaveLength(0)
   })
 
-  it('移除远端歌单时同步调用 deletePlaylistDownloads 清理已下载文件', async () => {
+  it('移除远端歌单时调用 deletePlaylistCascade 级联清理队列与文件，失败时提示错误', async () => {
     const w = await mountApp()
     const remotePl = { id: 77777, name: '远端网易云单', trackCount: 5 }
     w.vm.userPlaylists.splice(0, w.vm.userPlaylists.length, remotePl)
 
     await w.vm.handleRemovePlaylist(77777)
 
-    expect(downloadsApi.deletePlaylistDownloads).toHaveBeenCalledWith(77777)
+    expect(downloadsApi.deletePlaylistCascade).toHaveBeenCalledWith(77777)
+
+    // 级联清理失败时给用户明确反馈
+    downloadsApi.deletePlaylistCascade.mockRejectedValueOnce({
+      response: { status: 409, data: { message: '该歌单正在删除中' } },
+    })
+    const remotePl2 = { id: 77778, name: '远端单2', trackCount: 2 }
+    w.vm.userPlaylists.splice(0, w.vm.userPlaylists.length, remotePl2)
+    await w.vm.handleRemovePlaylist(77778)
+    await nextTick()
+    await Promise.resolve()
+    expect(toast).toHaveBeenCalledWith(
+      '歌单已移除，但清理已下载文件失败：该歌单正在删除中',
+      'error'
+    )
   })
 
-  it('歌单/搜索/首页点歌与播全单统一原地播放，不强制跳转 watch 页；点当前曲切暂停/续播', async () => {
+  it('歌单/搜索/首页点歌与播全单统一原地播放；跨歌单点同 id 曲切队列归属，同歌单再点才切暂停/续播', async () => {
     const appSrc = readFileSync(resolve(process.cwd(), 'src/App.vue'), 'utf8')
     const homeTag = appSrc.match(/<HomeFeed[\s\S]*?\/>/)?.[0] || ''
     const songListTag = appSrc.match(/<SongList[\s\S]*?\/>/)?.[0] || ''
@@ -239,13 +255,25 @@ describe('handleRemoveSongFromPlaylist：移除歌曲时同步删除已下载音
 
     const w = await mountApp()
     const song = { id: 42, name: '当前曲', ar: [{ name: '艺人' }], al: { name: '' }, dt: 100000 }
+    const plA = { id: 'local_pl_a', name: 'A', tracks: [song], trackCount: 1 }
+    const plB = { id: 'local_pl_b', name: 'B', tracks: [song], trackCount: 1 }
+    w.vm.userPlaylists.splice(0, w.vm.userPlaylists.length, plA, plB)
     w.vm.currentSong = song
-    // 点当前曲走 togglePlay，不触发跳转 watch
+    w.vm.playingPlaylistId = 'local_pl_a'
+    w.vm.selectedPlaylist = plB
+    w.vm.songs = [song]
     w.vm.centerView = 'songs'
+
+    // 跨歌单点同 id 曲：走 playSong 切换 playingPlaylistId 到 B，不误暂停 A
     w.vm.playPlaylistSong(song)
+    expect(w.vm.playingPlaylistId).toBe('local_pl_b')
     expect(w.vm.centerView).toBe('songs')
+
+    // 切到搜索结果点同 id 曲（当前在播歌单 B）：应切换为非歌单搜索队列（playingPlaylistId 归 null）
+    w.vm.searchSongResults = [song]
     w.vm.centerView = 'search'
     w.vm.playSearchSong(song)
+    expect(w.vm.playingPlaylistId).toBeNull()
     expect(w.vm.centerView).toBe('search')
   })
 })

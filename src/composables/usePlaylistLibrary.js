@@ -3,7 +3,7 @@ import { musicApi } from '../api/music.js'
 import { downloadsApi } from '../api/downloads.js'
 // /cover 惰性封面解析走统一 axios 实例——登录态部署需要 withCredentials 会话
 // 与拦截器注入的 download-token 头；裸 fetch 会吃上闸 API 的 401
-import http from '../api/http.js'
+import http, { apiErrorMessage } from '../api/http.js'
 import { readJSON, writeJSON, LS_KEYS } from '../lib/storage.js'
 import { onRemoteApply } from '../lib/sync.js'
 import { toast } from '../lib/feedback.js'
@@ -501,19 +501,20 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         }
       }
 
-      // 从库中移除歌单时统一清理服务端已下载资源：
-      // - 本地单走 removeLocalMirror 级联清镜像行+任务+文件
-      // - 远端单走 deletePlaylistDownloads 清理该歌单在服务端已下载的音视频文件（404 表示从未下载，静默忽略）
+      // 从库中移除歌单时统一级联清理服务端队列/任务与已下载文件：
+      // - 本地单走 removeLocalMirror（与在途镜像 POST 串行防竞态，服务端同调 deletePlaylistCascade）
+      // - 远端单走 deletePlaylistCascade（中止活跃队列、排空协程、删队列行与全部音视频文件）
       // single_song_ 壳无服务端落库产物，不发空炮
       if (!isSingleSongShellId(playlist.id)) {
         if (isLocalPlaylistId(playlist.id)) {
-          downloadsApi.removeLocalMirror(playlist.id).catch(err =>
-            console.warn('镜像清理失败（留孤儿行）:', playlist.id, err?.message))
+          downloadsApi.removeLocalMirror(playlist.id).catch(err => {
+            console.warn('镜像清理失败（留孤儿行）:', playlist.id, err?.message)
+            toast(`歌单已删除，但清理已下载文件失败：${apiErrorMessage(err)}`, 'error')
+          })
         } else {
-          downloadsApi.deletePlaylistDownloads?.(playlist.id)?.catch?.(err => {
-            if (err?.response?.status !== 404) {
-              console.warn('已下载文件清理失败:', playlist.id, err?.message)
-            }
+          downloadsApi.deletePlaylistCascade?.(playlist.id)?.catch?.(err => {
+            console.warn('已下载资源级联清理失败:', playlist.id, err?.message)
+            toast(`歌单已移除，但清理已下载文件失败：${apiErrorMessage(err)}`, 'error')
           })
         }
       }

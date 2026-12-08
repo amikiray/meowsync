@@ -227,6 +227,13 @@ export const downloadsApi = {
     });
   },
 
+  // 歌单从库移除时级联清理服务端歌单行、队列、任务与已下载文件（中止活跃队列+排空）
+  deletePlaylistCascade: (playlistId) => {
+    return http.delete(`/downloads/playlists/${encodeURIComponent(playlistId)}`, {
+      timeout: 90000
+    });
+  },
+
   // 本地歌单（local_pl_*/saved_queue_*）先镜像到服务端 DB，之后所有下载路由
   // 用 playlist.id 直调（服务端 findExistingPlaylistId 按 netease_playlist_id 解析镜像）。
   // 返回 {playlistId, mirrored, skipped, truncated}——skipped = 无服务端下载源

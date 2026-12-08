@@ -20,14 +20,13 @@ import { prefSearchSource } from '../lib/prefs.js'
 //   healMissingQqCovers — 库域 qq_ 无专辑曲封面惰性回填：点卡导入落库
 //     收尾 fire-and-forget 补跑（缺省空函数——缺 dep 静默不补，裸调
 //     TypeError 会被外层 catch 谎报成导入失败）
-//   playSong / playSongFromSearch / playSongFromRelated / playPlaylist —
-//     播放器域（usePlayer 先实例化；惰性转发是双向循环依赖下的惯例写法）
+//   playSong — 播放器域（usePlayer 先实例化；惰性转发是双向循环依赖下的惯例写法）
 export function useSearchNav({
   gates,
   searchQuery, currentSong, watchTab, isFullscreenPlayerOpen,
   userPlaylists, selectedPlaylist, loadingSongs, selectPlaylist,
   savePlaylistsToStorage, healMissingQqCovers = () => {},
-  playSong, playSongFromSearch, playSongFromRelated, playPlaylist,
+  playSong,
 }) {
   const centerView = ref('home') // 'home' | 'songs' | 'search' | 'watch' | 'downloads' | 'settings'
   const sidebarOpen = ref(false) // 移动端歌单库抽屉
@@ -385,22 +384,6 @@ export function useSearchNav({
     playSong(song)
   }
 
-  const openWatchSearchSong = (song) => {
-    enterWatch()
-    playSongFromSearch(song)
-  }
-
-  // 首页最近播放：队列上下文就是历史列表本身（连播沿着记录往下走）
-  const openWatchRecent = (song, list) => {
-    enterWatch()
-    playSongFromRelated(song, list)
-  }
-
-  const playPlaylistAndWatch = (shuffle) => {
-    if (!playPlaylist(shuffle)) return // 空单不跳 watch（toast 在 playPlaylist 内）
-    enterWatch()
-  }
-
   // ── 搜索 ──
 
   // 裸关键词搜索入口（顶栏 @search 唯一落点）：按「搜索源」偏好分派——
@@ -636,9 +619,8 @@ export function useSearchNav({
   // 单曲/单视频链接 resolve 结果的落点（useExternalImport 的 asResult 路径
   // 调本函数）：与歌单搜索同区展示、只此一行——用户自行点行播放/收藏/下载，
   // 不建 single_song_ 壳、不自动播。立案段与四 handler 同构（闸序一致）；
-  // total=1 让深挖键天然灭。行点击走既有 openWatchSearchSong/
-  // playSongFromSearch（队列=本单曲）；结果区复用 SongList 行渲染/徽标/
-  // ⋯菜单，不新增视图
+  // total=1 让深挖键天然灭。行点击走 playSearchSong / playSongFromSearch
+  //（队列=本单曲）；结果区复用 SongList 行渲染/徽标/⋯菜单，不新增视图
   const showSingleResult = (song, source) => {
     gates.preview.invalidate()
     centerView.value = 'search'
@@ -731,7 +713,7 @@ export function useSearchNav({
     // 打开动作
     selectPlaylistAndShow, openSearchPlaylist, openShelfPlaylist,
     previewPlaylistById,
-    openWatchSong, openWatchSearchSong, openWatchRecent, playPlaylistAndWatch,
+    openWatchSong,
     // 搜索
     handleSearch,
     handlePlaylistSearch, handleQQSongSearch, handleYTSongSearch, handleBiliSongSearch,

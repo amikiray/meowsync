@@ -444,3 +444,34 @@ test('镜像端到端：本地歌单删下载足迹后立即可重镜（不再�
   assert.equal(remirror.status, 200);
   assert.ok((await remirror.json()).data.playlistId);
 });
+
+test('DELETE /downloads/playlists/:playlistId：远端歌单级联清理队列/任务/行/文件，幂等与边界拦截', async () => {
+  const { pl, queue, task, audioPath } = seedDownload('777030');
+  assert.ok(existsSync(audioPath));
+
+  // 异源 CSRF 拒 403
+  const csrfRes = await app.request('http://t/downloads/playlists/777030', {
+    method: 'DELETE',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(csrfRes.status, 403);
+
+  // 非法 ID（含 local_uploads）拒 400
+  assert.equal((await app.request('http://t/downloads/playlists/local_uploads', { method: 'DELETE' })).status, 400);
+  assert.equal((await app.request('http://t/downloads/playlists/single_song_1', { method: 'DELETE' })).status, 400);
+
+  // 正常级联删远端单：行/队列/任务/文件全清
+  const res = await app.request('http://t/downloads/playlists/777030', { method: 'DELETE' });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).data.deleted, true);
+  assert.equal(playlistsRepo.findPlaylistById(pl.id), null);
+  assert.equal(queuesRepo.findQueueById(queue.id), null);
+  assert.equal(tasksRepo.findTaskById(task.id), null);
+  await drainCleanups();
+  assert.equal(existsSync(audioPath), false);
+
+  // 未导入/已删除单幂等返回 200 { deleted: false }
+  const idem = await app.request('http://t/downloads/playlists/777030', { method: 'DELETE' });
+  assert.equal(idem.status, 200);
+  assert.equal((await idem.json()).data.deleted, false);
+});

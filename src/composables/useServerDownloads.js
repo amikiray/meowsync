@@ -225,6 +225,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
           ...(isLocalPlaylistId(ownerPlaylistId) ? {} : { track: song })
         })
         const submittedTask = response?.data
+        let lastStData = null
         // completed 短路（幂等返回）才跳过轮询；pending/downloading 进入轮询
         if (submittedTask?.status !== 'completed') {
           // 轮询窗口封顶 10min：超时只报"仍在后台"，任务在服务端继续跑
@@ -252,6 +253,7 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
             }
             pollErrors = 0
             if (stData?.downloaded) {
+              lastStData = stData
               terminal = 'completed'
               break
             }
@@ -274,8 +276,17 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
         }
         if (!stillCurrent()) return // 幂等命中也走同一出口：视图已换即静默
         serverDownloadedStates.value[song.id] = true
-        if (wantVideo) serverVideoDownloadedStates.value[song.id] = true
-        toast(wantVideo ? '视频下载成功' : '下载成功', 'success')
+        // 核验实际视频工件是否落盘：防止无 videoPath 的幂等短路/跳过视频分支把菜单锁死为「视频已下载」
+        const videoPresent = submittedTask?.status === 'completed'
+          ? Boolean(submittedTask.videoPath)
+          : Boolean(lastStData?.videoReady || lastStData?.task?.videoPath)
+        if (videoPresent) serverVideoDownloadedStates.value[song.id] = true
+        toast(
+          wantVideo
+            ? (videoPresent ? '视频下载成功' : '音频已下载，未获取到视频文件')
+            : '下载成功',
+          wantVideo && !videoPresent ? 'info' : 'success'
+        )
       } catch (error) {
         console.error('下载失败:', error)
         // 409 过载：按消息区分删除墓碑（管理页级联/镜像删除后 ~130s 重下会撞）
