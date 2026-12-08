@@ -415,7 +415,6 @@ export default {
   height: 100%;
   object-fit: cover;
   border: 1.2px solid var(--white-40);
-  image-rendering: pixelated;
   display: block;
 }
 .track-cover--fallback {
@@ -557,6 +556,7 @@ export default {
   font-family: var(--font-mono);
   font-weight: 400; /* 数值档——标签才是 300 */
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--label-grey);
   white-space: nowrap;
 }
@@ -629,7 +629,7 @@ export default {
   }
   .track-meta {
     flex: 0 0 var(--sidebar-w, 260px);
-    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-left: max(22px, env(safe-area-inset-left, 0px));
   }
   .player-controls {
     position: absolute;

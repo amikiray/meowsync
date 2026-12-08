@@ -146,7 +146,6 @@ const videoFlagTitle = computed(() => {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  image-rendering: pixelated;
   display: block;
 }
 

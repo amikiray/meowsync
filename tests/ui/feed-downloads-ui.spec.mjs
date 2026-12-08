@@ -510,7 +510,7 @@ describe('HomeFeed：接着听/货架/播放态/快捷操作', () => {
     expect(next.attributes('disabled')).toBeDefined()
   })
 
-  it('主页/结果页无英文双语微标签（源钉板：label 摘除 + 中文节题升格 首页 16/600、结果页 13/600）', () => {
+  it('主页/结果页无英文双语微标签（源钉板：label 摘除 + 中文节题统一升格 16/600）', () => {
     // 中英双语微标签全摘、只留中文名——jsdom 不算样式，结构/字号全走源码钉
     const home = vueSrc('HomeFeed.vue')
     for (const tag of ['>overview<', '>recent<', '>playlists<', '>albums<']) {
@@ -521,11 +521,11 @@ describe('HomeFeed：接着听/货架/播放态/快捷操作', () => {
       expect(grid).not.toContain(tag)
     }
     const homeSub = home.match(/\.home-section-sub\s*\{[^}]*\}/)?.[0] ?? ''
-    // 首页发丝线摘除后节题升到 16px 撑区块边界
+    // 首页与结果页节题统一走 --fs-section(16px/600)
     expect(homeSub).toContain('font-size: var(--fs-section, 16px)')
     expect(homeSub).toContain('font-weight: 600')
     const gridSub = grid.match(/\.result-section-sub\s*\{[^}]*\}/)?.[0] ?? ''
-    expect(gridSub).toContain('font-size: 13px')
+    expect(gridSub).toContain('font-size: var(--fs-section, 16px)')
     expect(gridSub).toContain('font-weight: 600')
   })
 

@@ -84,7 +84,7 @@
           @click="showCompleted = !showCompleted"
         >
           <span class="dtl-group-toggle-left">
-            <span class="dtl-group-tag dtl-group-tag--ok">completed:</span>
+            <span class="dtl-group-tag dtl-group-tag--ok">已完成</span>
             <span class="pg-label pg-label--dim">{{ groupedTasks.completed.length }} 条</span>
           </span>
           <span class="dtl-group-toggle-note">{{ showCompleted ? '收起' : '展开' }}</span>
@@ -111,8 +111,8 @@
            调度（暂停/取消语义不适用），但重试/删除要可见 -->
       <section v-if="standaloneTasks.length" class="dtl-group">
         <div class="dtl-group-head">
-          <span class="dtl-group-tag">standalone:</span>
-          <span class="pg-label pg-label--dim">未入队单曲 · {{ standaloneTasks.length }} 条</span>
+          <span class="dtl-group-tag">未入队单曲</span>
+          <span class="pg-label pg-label--dim">{{ standaloneTasks.length }} 条</span>
         </div>
         <div
           v-for="task in pgStandalone.rows.value"
@@ -237,9 +237,9 @@ const pgStandalone = mkGroupWindow(() => props.standaloneTasks)
 
 // 同构三段的组描述数组：key 对 groupedTasks，pg 是该组的渐进窗
 const taskGroups = [
-  { key: 'failed', tag: 'failed:', tagClass: 'dtl-group-tag--fail', pg: pgFailed },
-  { key: 'downloading', tag: 'downloading:', tagClass: '', pg: pgDownloading },
-  { key: 'pending', tag: 'pending:', tagClass: '', pg: pgPending }
+  { key: 'failed', tag: '失败', tagClass: 'dtl-group-tag--fail', pg: pgFailed },
+  { key: 'downloading', tag: '下载中', tagClass: '', pg: pgDownloading },
+  { key: 'pending', tag: '等待中', tagClass: '', pg: pgPending }
 ]
 </script>
 
@@ -286,6 +286,7 @@ const taskGroups = [
   font-family: var(--font-display);
   font-weight: 700;
   font-size: 18px;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   color: var(--ink);
 }
@@ -357,12 +358,10 @@ const taskGroups = [
   margin-bottom: 8px;
 }
 
-/* 分组签：等宽小写，状态即签名（failed/completed 上色） */
+/* 分组签：中文状态标题（失败/已完成按语义色区分） */
 .dtl-group-tag {
-  font-family: var(--font-mono);
-  font-weight: 300;
   font-size: 12px;
-  letter-spacing: .05em;
+  font-weight: 600;
   color: var(--ink);
 }
 
@@ -414,5 +413,11 @@ const taskGroups = [
 .dtl-more {
   display: flex;
   margin: 10px auto 2px;
+}
+
+:root[data-theme="glitch-restoration"] .dtl-stat,
+:root[data-theme="glitch-restoration"] .dtl-task,
+:root[data-theme="glitch-restoration"] .dtl-group-toggle {
+  border-radius: 6px;
 }
 </style>

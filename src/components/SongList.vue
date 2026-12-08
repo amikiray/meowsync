@@ -476,7 +476,6 @@
   object-fit: cover;
   border: var(--hairline);
   display: block;
-  image-rendering: pixelated;
 }
 
 .playlist-hero-fallback {

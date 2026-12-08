@@ -621,7 +621,7 @@ export default {
   padding: 20px 0 0; /* 与主区首行同轴：全站 masthead→内容 = 20 */
 }
 
-/* 主导航：与歌单行同律的留白节奏 + 居中指示条（pl-row--active 同族） */
+/* 主导航：克制留白节奏，激活态走纯粹表面抬升（无左侧竖条挤压） */
 .side-nav {
   display: flex;
   flex-direction: column;
@@ -629,11 +629,10 @@ export default {
   margin: 0 12px;
 }
 .side-nav-row {
-  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 10px;
+  padding: 8px 10px;
   font-size: 13px;
   font-weight: 500;
   color: var(--ink);
@@ -641,23 +640,20 @@ export default {
   border: 0;
   text-align: left;
   cursor: pointer;
-  transition: background .15s ease, box-shadow .15s ease;
+  transition: background .15s ease, box-shadow .15s ease, color .15s ease;
 }
 .side-nav-row:hover { background: var(--ink-06); }
 .side-nav-row--active,
 .side-nav-row--active:hover {
-  background: var(--ink-10);
+  background: rgba(254, 254, 254, .52);
+  box-shadow: inset 0 0 0 1px rgba(30, 30, 30, .14);
   font-weight: 600;
 }
-.side-nav-row--active::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 2.5px;
-  height: 14px;
-  background: var(--ink);
+/* 首页是白纸画布：浅白底会融入背景，改用克制浅墨底 */
+.app-shell[data-view="home"] .side-nav-row--active,
+.app-shell[data-view="home"] .side-nav-row--active:hover {
+  background: var(--ink-06);
+  box-shadow: inset 0 0 0 1px rgba(30, 30, 30, .12);
 }
 /* 导航区与歌单区之间唯一发丝线——层级靠分组不靠框 */
 .side-nav-sep { border-bottom: var(--hairline-soft); margin: 4px 0 8px; }
@@ -736,62 +732,46 @@ export default {
 }
 
 /* 歌单行：留白节奏（无分隔线），整行可点；
-   行块左右内收 12px + 行内左 10px → 封面左缘严落 22px，与上方导航图标、「我的歌单」同轴 */
+   行块左右内收 12px + 行内左右对称 10px → 封面左缘严落 22px，与导航图标、「我的歌单」同轴 */
 .pl-row {
   position: relative;
   margin: 2px 12px;
 }
 
 .pl-row-main {
-  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
-  /* 右槽常态 14——.pl-actions 为浮出式不常驻占宽（触屏 hover:none 常显态见下条媒体块回填 64） */
-  padding: 8px 14px 8px 10px;
+  /* 左右对称 10px——.pl-actions 为浮出式不常驻占宽（触屏 hover:none 常显态见下条媒体块回填 64） */
+  padding: 8px 10px;
   cursor: pointer;
   transition: background .15s ease, box-shadow .15s ease;
 }
 
 .pl-row-main:hover { background: var(--ink-06); }
 
-/* 激活行：克制墨底 + 左侧居中短标尺（替代全高硬色竖条，在彩布与白纸上均不刺眼） */
+/* 激活行：彩纸画布上走通透浅纸卡抬升 + 极细内描边，去掉紧贴封面的左侧竖条，观感轻盈整齐 */
 .pl-row--active .pl-row-main,
 .pl-row--active .pl-row-main:hover {
-  background: var(--ink-10);
-}
-.pl-row--active .pl-row-main::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 2.5px;
-  height: 20px;
-  background: var(--ink);
+  background: rgba(254, 254, 254, .52);
+  box-shadow: inset 0 0 0 1px rgba(30, 30, 30, .14);
 }
 .pl-row--active .pl-name { color: var(--ink); font-weight: 600; }
 
-/* glitch-restoration 主题：圆角柔影浮卡 + 居中胶囊指示条 */
+/* glitch-restoration 主题：圆角柔影浮白卡，无左侧挤条 */
 :root[data-theme="glitch-restoration"] .side-nav-row,
 :root[data-theme="glitch-restoration"] .pl-row-main {
   border-radius: 8px;
 }
 :root[data-theme="glitch-restoration"] .side-nav-row--active,
-:root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main {
-  background: rgba(255, 255, 255, .78);
-  box-shadow: 0 1px 3px rgba(78, 86, 98, .08), inset 0 0 0 1px rgba(78, 86, 98, .12);
-}
 :root[data-theme="glitch-restoration"] .side-nav-row--active:hover,
+:root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main,
 :root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main:hover {
-  background: rgba(255, 255, 255, .92);
+  background: var(--paper);
+  box-shadow: 0 1px 4px rgba(78, 86, 98, .08), inset 0 0 0 1px rgba(78, 86, 98, .12);
 }
-:root[data-theme="glitch-restoration"] .side-nav-row--active::before,
-:root[data-theme="glitch-restoration"] .pl-row--active .pl-row-main::before {
-  left: 3px;
-  width: 3px;
-  border-radius: 999px;
-  background: var(--accent-magenta-ink);
+:root[data-theme="glitch-restoration"] .side-nav-row--active {
+  color: var(--accent-magenta-ink);
 }
 
 .pl-cover-wrap {

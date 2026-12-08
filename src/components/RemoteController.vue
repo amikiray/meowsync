@@ -449,7 +449,6 @@ onUnmounted(() => {
   height: 100%;
   object-fit: cover;
   border: 1.2px solid var(--white-40);
-  image-rendering: pixelated;
   display: block;
 }
 

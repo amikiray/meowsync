@@ -44,11 +44,11 @@ describe('style.css 源钉板：全宽壳 + --content-max 退役', () => {
     expect(css).toContain('--player-bar-h: 69.2px')
   })
 
-  it('下载页 ≥641 margin 挂点：--view-max 同式内容帽（100cqw）', () => {
+  it('下载页 ≥641 margin 挂点：与搜索框/首页/歌单同走 --feed-max 内容帽（100cqw）', () => {
     // 挂点走 compact 档 641/640.98 对——直接钉 .downloads-panel 所在媒体块
     // （style.css 另有 asp-dialog 的 641 块，须按内容锁定防误锚）
     const block = css.match(/@media \(min-width: 641px\)\s*\{\s*\.downloads-panel\s*\{[^}]*\}\s*\}/)?.[0] || ''
-    expect(block).toContain('margin: 20px max(20px, calc((100cqw - var(--view-max, 1120px)) / 2))')
+    expect(block).toContain('margin: 20px max(20px, calc((100cqw - var(--feed-max, 1280px)) / 2))')
   })
 })
 
@@ -118,9 +118,9 @@ describe('逐视图限宽挂点（100cqw → .app-main 容器）', () => {
     expect(main).toContain('padding: var(--page-pad-x, 20px) max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2))')
   })
 
-  it('PlaylistGrid.vue .playlist-grid-wrap 横向 --view-max 帽公式', () => {
+  it('PlaylistGrid.vue .playlist-grid-wrap 横向与搜索框/首页/歌单同走 --feed-max 帽公式', () => {
     const wrap = vueSrc('PlaylistGrid.vue').match(/\.playlist-grid-wrap\s*\{[^}]*\}/)?.[0] || ''
-    expect(wrap).toContain('padding: 0 max(var(--page-pad-x, 20px), calc((100cqw - var(--view-max, 1120px)) / 2))')
+    expect(wrap).toContain('padding: 0 max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2))')
   })
 
   it('HomeFeed.vue .home-feed padding + .home-shelf 右出血同式 --feed-max（--feed-bleed 单源）', () => {

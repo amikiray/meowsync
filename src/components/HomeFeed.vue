@@ -730,6 +730,7 @@ export default {
    scoped 属性只挂末段复合选择器，编译为
    :root[data-theme=…] .home-hero-cover[data-v-xxx] */
 :root[data-theme="glitch-restoration"] .home-hero-cover { border-radius: 6px; }
+:root[data-theme="glitch-restoration"] .home-songrow { border-radius: 6px; }
 :root[data-theme="glitch-restoration"] .home-songrow-cover { border-radius: 4px; }
 @media (max-width: 640.98px) {
   .home-hero { column-gap: 14px; padding-bottom: 32px; }
@@ -891,11 +892,13 @@ export default {
 }
 
 /* 最近播放单曲卡网格：auto-fill 自适应列数，230px 地板收两行信息。
-   行无框后列间 16 撑开列界，行间 4 + 行内 padding 撑点击面 */
+   行无框后列间 16 撑开列界，行间 4 + 行内 padding 撑点击面；
+   横向负出血 -8px 抵消 .home-songrow 左右 8px padding，让封面左缘与「最近单曲」标题齐平 */
 .home-songs {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 4px 16px;
+  margin-inline: -8px;
 }
 
 /* 单曲行：div 外壳挂整卡 @click（内边距可点零死区）。常态无框无底——

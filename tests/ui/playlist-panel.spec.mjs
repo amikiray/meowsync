@@ -310,8 +310,8 @@ describe('PlaylistPanel：侧栏主导航 + 行降噪（U3）', () => {
     const hoverNone = css.match(/@media \(hover: none\)\s*\{[\s\S]*?\n\}/)?.[0] ?? ''
     expect(hoverNone).toContain('opacity: 1')
     expect(hoverNone).toContain('padding-right: 64px')
-    // 行块右槽常态 14（动作键不再常驻占宽）
-    expect(css).toContain('padding: 8px 14px 8px 10px')
+    // 行块左右对称 10（动作键不再常驻占宽）
+    expect(css).toContain('padding: 8px 10px')
     // meta 行只剩「N 首」——创建者并入 .pl-info 的 title 提示
     expect(css).toContain('<p class="pl-meta">{{ playlist.trackCount ?? 0 }} 首</p>')
     expect(css).toContain(':title="`${playlist.name} · ${playlist.creator?.nickname')

@@ -353,18 +353,18 @@ export default {
 </script>
 
 <style scoped>
-/* 主区全宽视图（与 DownloadsPanel 同型）：纵向单列卡片流，最大宽收 720 */
+/* 主区视图（与首页/歌单/搜索/下载同走 --feed-max 左缘轴）：卡片单列限宽 760，左缘严齐顶栏搜索框 */
 .settings-panel {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding: 20px 16px 40px;
+  padding: 20px max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2)) 40px;
 }
-.settings-col { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.settings-col { max-width: 760px; margin: 0; display: flex; flex-direction: column; gap: 16px; }
 
-.settings-title { font-size: 20px; font-weight: 600; color: var(--ink); margin: 0; }
+.settings-title { font-family: var(--font-display); font-size: 24px; font-weight: 700; line-height: 1.25; color: var(--ink); margin: 0; }
 .settings-sub { font-size: 12px; color: var(--ink-64); margin: 6px 0 0; }
 .settings-loading, .settings-error {
   font-size: 13px; color: var(--ink-64); padding: 24px; text-align: center;
@@ -373,10 +373,10 @@ export default {
 
 /* 盒与纸面由 .pg-panel 供（glitch 下自动圆角柔影）——这里只留内槽布局 */
 .settings-card {
-  padding: 16px;
+  padding: 20px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 .settings-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-card-title { font-size: 15px; font-weight: 600; color: var(--ink); margin: 0; }
@@ -426,7 +426,7 @@ export default {
 .settings-stepper-val { font-family: var(--font-mono); font-size: 12px; min-width: 44px; text-align: center; }
 
 @media (max-width: 640.98px) {
-  .settings-panel { padding: 14px 10px 32px; }
-  .settings-card { padding: 12px; }
+  .settings-panel { padding: 14px 12px 32px; }
+  .settings-card { padding: 14px; gap: 12px; }
 }
 </style>

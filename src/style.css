@@ -1412,10 +1412,9 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
   cursor: pointer;
 }
 .queue-row:hover { background: var(--ink-06); }
-/* 当前行：浅墨块 + 左侧 accent 书脊（inset shadow 不占布局宽度） */
+/* 当前行：克制浅墨衬底（不再加左侧竖条，与侧栏/歌单页选中语义统一） */
 .queue-row--current {
   background: var(--ink-10);
-  box-shadow: inset 2.4px 0 0 var(--accent-magenta-ink);
 }
 /* :hover 特异度(0,2,0)高于--current(0,1,0)——悬停当前行会把标记从ink-10调回ink-06，补钉 */
 .queue-row--current:hover { background: var(--ink-10); }
@@ -1535,6 +1534,7 @@ button.queue-head-name:hover { color: var(--accent-magenta-ink); text-decoration
 .queue-row-duration {
   font-family: var(--font-mono);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-64);
   flex-shrink: 0;
 }
@@ -1927,11 +1927,10 @@ button.queue-head-name:hover { color: var(--accent-magenta-ink); text-decoration
   }
 }
 
-/* 下载页 margin 挂点：≤640.98 留组件侧 m-3(12)；≥641 原 sm:m-5(20) 升为
-   与 --view-max 同式的内容帽——margin 挂点与 padding 挂点同式同律
-   （挂点走 compact 档惯例 641/640.98 对，640–640.98 亚像素缝不落空档） */
+/* 下载页 margin 挂点：≤640.98 留组件侧 m-3(12)；≥641 走与顶栏搜索框/首页/歌单页
+   同式的 --feed-max 内容帽（挂点走 compact 档惯例 641/640.98 对） */
 @media (min-width: 641px) {
-  .downloads-panel { margin: 20px max(20px, calc((100cqw - var(--view-max, 1120px)) / 2)); }
+  .downloads-panel { margin: 20px max(20px, calc((100cqw - var(--feed-max, 1280px)) / 2)); }
 }
 
 /* 印刷稿致敬：打印时保留画布色与发丝线（这套美学本来就该上纸） */

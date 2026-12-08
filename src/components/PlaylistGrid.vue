@@ -47,8 +47,8 @@
             @click="$emit('play-song', song)"
           >
             <span class="song-result-index">
-              <span class="song-result-index-num">{{ songStartIndex + i + 1 }}</span>
-              <span class="song-result-index-play"><PixelIcon name="play" :size="16" /></span>
+              <span class="song-result-index-num">{{ String(songStartIndex + i + 1).padStart(2, '0') }}</span>
+              <span class="song-result-index-play"><PixelIcon name="play" :size="14" /></span>
             </span>
             <!-- 封面是紧邻歌名的装饰图：alt 置空防 SR 把歌名报两遍；
                  @error 按曲 id 记进 failedThumbs——裂图直接落音符占位，
@@ -464,9 +464,9 @@ export default {
 
 <style scoped>
 .playlist-grid-wrap {
-  /* 同 .home-feed：border-top 抬滚动条车道离顶页缘，底缘滚齐
-     播放器发丝线；横向页缘走 --view-max 内容帽公式（cqw 解析到 .app-main 容器） */
-  padding: 0 max(var(--page-pad-x, 20px), calc((100cqw - var(--view-max, 1120px)) / 2));
+  /* 同 .home-feed / .song-list-main：border-top 抬滚动条车道离顶页缘，底缘滚齐
+     播放器发丝线；横向页缘走 --feed-max 内容帽公式（与顶栏搜索框/首页同轴） */
+  padding: 0 max(var(--page-pad-x, 20px), calc((100cqw - var(--feed-max, 1280px)) / 2));
   border-top: 20px solid transparent;
   height: 100%;
   overflow-y: auto;
@@ -547,11 +547,10 @@ export default {
   margin-bottom: 8px;
 }
 
-/* 节题：英文 pg-label 微标签摘除后中文副题升格为唯一节题——13px/600，
-   与 .home-section-sub 同律（已出彩布白名单，scoped --ink 全壳生效） */
+/* 节题：与首页 .home-section-sub 同档（--fs-section: 16px / 600） */
 .result-section-sub {
   margin: 0; /* 防御性归零——全局 * 重置已覆盖，显式声明防未来重置变更波及节头 baseline */
-  font-size: 13px;
+  font-size: var(--fs-section, 16px);
   font-weight: 600;
   color: var(--ink);
 }
@@ -562,13 +561,15 @@ export default {
   font-size: 11px;
 }
 
-/* 歌曲行：留白节奏（无分隔线），点击区收进 -main（行是容器，行尾添加键不落播放） */
+/* 歌曲行：留白节奏（无分隔线），负外边距出血 8px 让首列序号与节题/发丝线严密左齐；
+   竖向 padding 8px + 40px 封面 = 56px 恒定行高（守虚拟滚动 rowHeight: 56 契约） */
 .song-result-row {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 8px 8px;
-  transition: background 0.12s;
+  margin-inline: -8px;
+  padding: 8px;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
 }
 
 .song-result-main {
@@ -584,22 +585,34 @@ export default {
   background: var(--ink-06);
 }
 
-.song-result-row--playing {
-  background: var(--ink-10);
-}
-/* 同上：hover(0,2,0)会压过--playing(0,1,0)把当前行调暗——钉住 */
+/* 当前播行：粉纸画布上浮透白纸面 + 细描边，hover 态不调暗 */
+.song-result-row--playing,
 .song-result-row--playing:hover {
-  background: var(--ink-10);
+  background: rgba(254, 254, 254, .46);
+  box-shadow: inset 0 0 0 1px rgba(30, 30, 30, .12);
+}
+.song-result-row--playing .song-result-name {
+  font-weight: 600;
+}
+
+:root[data-theme="glitch-restoration"] .song-result-row {
+  border-radius: 6px;
+}
+:root[data-theme="glitch-restoration"] .song-result-row--playing,
+:root[data-theme="glitch-restoration"] .song-result-row--playing:hover {
+  background: var(--paper);
+  box-shadow: 0 1px 4px rgba(78, 86, 98, .08), inset 0 0 0 1px rgba(78, 86, 98, .14);
 }
 
 .song-result-index {
-  width: 18px;
+  width: 24px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-64);
 }
 
@@ -684,7 +697,7 @@ export default {
 }
 
 .song-result-meta {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-64);
   white-space: nowrap;
   overflow: hidden;
@@ -693,7 +706,8 @@ export default {
 
 .song-result-duration {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-64);
   flex-shrink: 0;
 }

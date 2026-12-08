@@ -423,6 +423,7 @@ function getQueueCover(queue) {
 .dql-row {
   position: relative;
 }
+.dql-row + .dql-row { margin-top: 4px; }
 
 /* 点击区是 row-main——kebab 是它的兄弟节点，消灭嵌套可交互 */
 .dql-row-main {
@@ -431,24 +432,31 @@ function getQueueCover(queue) {
   gap: 10px;
   padding: 10px 44px 10px 16px; /* 封面位 = scroll pad 10 + 行内左 16 → 内缘 26px，与 dtl 卡内容轴（16+边1.2+10≈27）近同轴 */
   cursor: pointer;
-  transition: background .12s;
+  transition: background .14s ease, box-shadow .14s ease;
 }
 
 .dql-row-main:hover { background: var(--ink-06); }
 
-.dql-row--sel .dql-row-main {
-  background: var(--ink-10);
+/* 选中行：克制浅墨衬底 + 1px 内描边（无硬直角外 outline 框） */
+.dql-row--sel .dql-row-main,
+.dql-row--sel .dql-row-main:hover {
+  background: var(--ink-06);
+  box-shadow: inset 0 0 0 1px rgba(30, 30, 30, .22);
 }
 
-.dql-row--sel {
-  outline: var(--hairline);
-  outline-offset: -2.4px; /* 内收 1.2px + scroll padding 10px → 框四边 ~11px 等量留白 */
+:root[data-theme="glitch-restoration"] .dql-row-main {
+  border-radius: 8px;
+}
+:root[data-theme="glitch-restoration"] .dql-row--sel .dql-row-main,
+:root[data-theme="glitch-restoration"] .dql-row--sel .dql-row-main:hover {
+  background: var(--ink-06);
+  box-shadow: inset 0 0 0 1px rgba(78, 86, 98, .22);
 }
 
-/* 选中行获焦仍可辨——选中态的 1.2px outline 会压掉全局焦点环 */
+/* 选中行获焦清晰可辨 */
 .dql-row-main:focus-visible {
   outline: 2px solid var(--ink);
-  outline-offset: -4px;
+  outline-offset: -3px;
 }
 
 .dql-cover-wrap {
@@ -462,7 +470,6 @@ function getQueueCover(queue) {
   height: 100%;
   object-fit: cover;
   border: var(--hairline);
-  image-rendering: pixelated;
   display: block;
 }
 

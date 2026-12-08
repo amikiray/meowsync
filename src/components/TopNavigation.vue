@@ -868,7 +868,7 @@ export default {
     grid-template-columns: var(--sidebar-w, 260px) minmax(0, max-content) 1fr;
     column-gap: 0;
   }
-  .topnav-left { padding-left: max(16px, env(safe-area-inset-left, 0px)); }
+  .topnav-left { padding-left: max(22px, env(safe-area-inset-left, 0px)); }
   /* 与 HomeFeed .home-feed 的 --feed-bleed 同式（100vw − --sidebar-w ≡ .app-main 100cqw），
      宽屏主区居中时搜索栏左缘仍与下方「接着听」严密同轴 */
   .topnav-search {
