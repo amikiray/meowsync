@@ -238,7 +238,8 @@ function makeGuardedLookup() {
 
     const pinned = pins.get(key);
     if (pinned) {
-      return callback(...pick(pinned));
+      // 保持异步回调语义（防 Zalgo）
+      return process.nextTick(callback, ...pick(pinned));
     }
 
     let settled = false;
@@ -249,12 +250,14 @@ function makeGuardedLookup() {
     }, DNS_LOOKUP_TIMEOUT_MS);
     timer.unref?.();
 
-    dnsCb.lookup(hostname, options, (err, result, family) => {
+    // 统一按 { all: true } 全量解析全部 A/AAAA 记录再校验并 pin，
+    // 防止单族/单条查询污染 pins 导致同实例后续切换协议族误拒或漏检私网记录
+    dnsCb.lookup(hostname, { all: true }, (err, result) => {
       clearTimeout(timer);
       if (settled) return;
       settled = true;
       if (err) return callback(err);
-      const list = wantAll ? result : [{ address: result, family }];
+      const list = Array.isArray(result) ? result : [];
       if (list.length === 0) {
         return callback(guardedError(`DNS 空结果: ${hostname}`));
       }

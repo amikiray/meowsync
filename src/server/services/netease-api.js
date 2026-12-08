@@ -126,14 +126,22 @@ const UNLOCK_CONCURRENCY = 4;
 // 还要含「有/无代理」语境——带 proxyOrigin 的链路选源期过代理白名单预筛，
 // 两语境共享同一键会让带代理的读消费直连写入的集合（绕过预筛产死链），
 // 或让直连的读消费被白名单筛过的集合（平白丢可用镜像）
+const { awaitWithSignal } = require('../lib/stream-resolve-cache');
 const UNLOCK_CACHE_TTL_MS = 60000;
 const UNLOCK_CACHE_MAX = 256;
 const unlockCache = new Map(); // `${purpose}|${'px'|'direct'}|${id}` -> {url, br, source, at}
+const unlockGen = new Map();   // String(id) -> generation（forgetSongUnlock 递增防在途脏写）
+const getUnlockGen = (id) => unlockGen.get(String(id)) || 0;
 const unlockCacheKey = (purpose, id, proxied) => `${purpose}|${proxied ? 'px' : 'direct'}|${id}`;
 const unlockCacheGet = (purpose, id, proxied) => {
   const key = unlockCacheKey(purpose, id, proxied);
   const hit = unlockCache.get(key);
-  if (hit && Date.now() - hit.at < UNLOCK_CACHE_TTL_MS) return hit;
+  if (hit && Date.now() - hit.at < UNLOCK_CACHE_TTL_MS) {
+    // 命中挪尾实现真 LRU
+    unlockCache.delete(key);
+    unlockCache.set(key, hit);
+    return hit;
+  }
   if (hit) unlockCache.delete(key);
   return null;
 };
@@ -513,6 +521,7 @@ async function resolveTrackUnlock(trackId, {
   // UNBLOCK_TIMEOUT_MS）；并发等待方在 await 共享 promise 后自查自己的
   // signal 决定吃不吃结果
   const produce = async () => {
+    const startGen = getUnlockGen(trackId);
     // 逐源失败归因——产出经 unlockInflight 键共享给并发搭车者，errors
     // 必须随共享结果 {resolved, errors} 一起走，否则搭车调用方无归因（L1）
     const errors = [];
@@ -707,7 +716,9 @@ async function resolveTrackUnlock(trackId, {
           // mint cacheKey 去重消费）：在场直通，缺席不编
           ...(unblocked.mediaId ? { mediaId: unblocked.mediaId } : {}),
         };
-        unlockCacheSet(purpose, trackId, proxied, resolved);
+        if (getUnlockGen(trackId) === startGen) {
+          unlockCacheSet(purpose, trackId, proxied, resolved);
+        }
         // 源一次成功 = 凭据面回春——连败清零（已盖章的不撤，窗内仍跳过）
         sourceHealth.noteSourceOk(source);
         // errors 可能非空：前序源失败留痕随成功结果一起下发
@@ -756,9 +767,9 @@ async function resolveTrackUnlock(trackId, {
     } else {
       shared = true;
     }
-    const out = await gate;
+    // 等待方与自身 signal 竞速离场，共享链后台续跑不陪绑
+    const out = await awaitWithSignal(gate, signal);
     resolved = out?.resolved ?? null;
-    // errors 随共享结果下发——本调用方可能是搭车者
     errors = out?.errors ?? [];
     throwIfAborted();
   }
@@ -831,6 +842,8 @@ async function qqUnlockInfo(mid, opts = {}) {
 // 全程 best-effort：任一环失败不阻塞重试主路径。
 function forgetSongUnlock(songId) {
   const id = String(songId);
+  unlockGen.set(id, getUnlockGen(id) + 1);
+  if (unlockGen.size > 2048) unlockGen.delete(unlockGen.keys().next().value);
   const suffix = `|${id}`;
   for (const k of [...unlockCache.keys()]) if (k.endsWith(suffix)) unlockCache.delete(k);
   for (const k of [...unlockInflight.keys()]) if (k.endsWith(suffix)) unlockInflight.delete(k);

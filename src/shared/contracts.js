@@ -3,6 +3,8 @@
 // 层——这里只收「形状与量纲」：类型、必填、上限。
 // looseObject 放行未知键（与历史行为一致：多余字段被忽略而非 400）。
 import { z } from 'zod';
+import { LYRIC_ALIGN_MAX_LINE_CHARS, LYRIC_ALIGN_MAX_LINES } from './limits.js';
+export { LYRIC_ALIGN_MAX_LINE_CHARS, LYRIC_ALIGN_MAX_LINES };
 
 const PLAYLIST_ID = z.union([
   z.number().int().positive(),
@@ -123,12 +125,11 @@ export const authCredentialsBody = z.looseObject({
   password: z.string().min(8, '密码至少 8 位').max(128)
 });
 
-// POST /ai/lyric-translate 与 /ai/lyric-verify：id 形态（数字/qq_/bv_/yt_ 前缀）
-// 由路由层正则把关——这里只收「存在且是标量」
+// POST /ai/lyric-translate 与 /ai/lyric-verify：id 形态由路由层严格校验，这里先守体量
 export const aiLyricBody = z.looseObject({
-  id: z.union([z.string(), z.number()]),
-  sourceTitle: z.string().optional(),
-  sourceAuthor: z.string().optional(),
+  id: z.union([z.string().min(1).max(200), z.number().int().positive()]),
+  sourceTitle: z.string().max(500).optional(),
+  sourceAuthor: z.string().max(200).optional(),
   // lyric-verify 可选：来源轨道 id——yt_ 形态时服务端反解投稿自署本家
   // 作判定语境（声明位进 vkey 分键）；缺席与旧 body 行为逐位同
   trackId: z.string().max(200).optional(),
@@ -157,13 +158,6 @@ export const aiTestBody = z.looseObject({
   apiKey: z.string().max(1000).optional(),
   model: z.string().max(500).optional()
 });
-
-// /lyric-align 歌词行上限的唯一真相源：schema 校验、路由层取词截断、
-// 客户端发送前截断（usePlayer alignCurrentLyrics）、下载链纯文本补轴
-// 截断（file-downloader alignPlainLrc）共用同一份数——单行 ≤500 字、
-// 行数 ≤600，超了原样发只会吃笼统 400
-export const LYRIC_ALIGN_MAX_LINE_CHARS = 500;
-export const LYRIC_ALIGN_MAX_LINES = 600;
 
 // POST /lyric-align：音频定位（audioPath 直指或 songId 查 download_tasks）
 // 与歌词行来源（lines 直传或 songId 拉词源）的组合判定在路由层——

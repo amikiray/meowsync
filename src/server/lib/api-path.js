@@ -6,6 +6,8 @@ const PREFIXES = [
   '/downloads', '/playlists', '/audio-proxy', '/img-proxy', '/remote',
   '/ping', '/healthz', '/bilibili', '/youtube', '/qq',
   '/song-meta', '/ai', '/auth', '/uploads', '/settings', '/match', '/lyric-align',
+  // '/lyric'：显式登记手选词/外源词段（不隐式依赖 music.js ALLOWED_APIS 的 'lyric'）
+  '/lyric',
   // '/unlock'：手选媒体源绑定面（/unlock/candidates|manual）——不登记则
   // authGate 把它当非 API 公开 GET、SPA 兜底喂 index.html 而非 JSON 404
   '/unlock', '/sync',

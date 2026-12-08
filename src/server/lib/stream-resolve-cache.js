@@ -49,4 +49,28 @@ function createTtlCache({ max = 256, ttlMs = 60000 } = {}) {
   };
 }
 
-module.exports = { createTtlCache };
+// 与调用方 AbortSignal 竞速等待共享 Promise：
+// 共享单飞（inflight gate）后台续跑不因单个等待方离场而中断，但本等待方
+// 在 signal abort 时必须立刻 reject 离场，并在 settle 后摘除监听器防泄漏
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    const err = new Error('aborted');
+    err.aborted = true;
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('aborted');
+      err.aborted = true;
+      reject(err);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); }
+    );
+  });
+}
+
+module.exports = { createTtlCache, awaitWithSignal };

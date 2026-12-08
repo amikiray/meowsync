@@ -210,7 +210,7 @@ function heuristicTimes({ lines, energies, frameMs = FRAME_MS, durationMs }) {
 
 // ── LLM 响应校验：长度/单调/范围三件套，违例拒收（调用方重试或降级）─────
 // 兼容 {times:[...]} 与裸数组两种回包
-function normalizeLlmTimes(raw, count, durationMs) {
+function normalizeLlmTimes(raw, count, durationMs, minMs = 0) {
   const arr = Array.isArray(raw) ? raw : raw?.times;
   if (!Array.isArray(arr) || arr.length !== count) return null;
   const out = new Array(count);
@@ -221,6 +221,7 @@ function normalizeLlmTimes(raw, count, durationMs) {
   }
   for (let i = 0; i < count; i++) {
     if (out[i] < 0 || out[i] > durationMs) return null;
+    if (i === 0 && minMs > 0 && out[0] < minMs) return null;
     if (i > 0 && out[i] < out[i - 1]) return null;
   }
   return out;
@@ -271,7 +272,8 @@ async function llmAlignTimes({ envelope, onsets, durationMs, frameMs, lines, sig
         tag: 'align',
       });
       if (signal?.aborted) return null;
-      times = normalizeLlmTimes(ans, chunk.length, durationMs);
+      // 跨块单调约束：后续块首行不得早于上一块末行 startHintMs，防后半首坍缩挤成 200ms 间隔
+      times = normalizeLlmTimes(ans, chunk.length, durationMs, startHintMs);
     }
     if (times === null) return null;
     all.push(...times);
@@ -408,6 +410,12 @@ async function alignWithEnvelope({ env, lines, signal }) {
   let times = null;
   if (aiEnabled()) {
     times = await llmAlignTimes({ envelope, onsets, durationMs, frameMs, lines, signal });
+    // 中止/超时必须穿透为 abort 错误，不可静默降级为启发式污染并发搭车者或下载落盘
+    if (signal?.aborted) {
+      const err = new Error('aborted');
+      err.aborted = true;
+      throw err;
+    }
   }
   const alignedBy = times ? 'llm' : 'heuristic';
   if (!times) times = heuristicTimes({ lines, energies, frameMs, durationMs });

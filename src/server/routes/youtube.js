@@ -8,7 +8,7 @@ const { stripAbsolutePaths } = require('../lib/sanitize');
 const { rateLimit } = require('../lib/rate-limit');
 const { matchWithBudget, matchTracksPool, toMatchedJson } = require('../services/netease-match');
 const { resolveYoutubeStreams } = require('../services/youtube-resolve');
-const { createTtlCache } = require('../lib/stream-resolve-cache');
+const { createTtlCache, awaitWithSignal } = require('../lib/stream-resolve-cache');
 const { extractYouTubeId, extractYouTubePlaylistId, YT_ID_RE } = require('../../shared/predicates.js');
 // 手选媒体源绑定消费步：自有源腿败亡时绑定点名媒体顶替——只闸
 // kind==='audio'（绑定语义是音源顶替，resolveById 只产音频流，视频模式
@@ -460,10 +460,10 @@ app.get('/youtube/stream', async (c) => {
     let streams = null;
     let ownErr = null; // 自有源错误存外侧——绑定腿也空/死时回原分档路径
     try {
-      ({ streams } = await resolveStreamsShared(videoId, {
+      ({ streams } = await awaitWithSignal(resolveStreamsShared(videoId, {
         kind, prefer,
         skipCache: c.req.query('retry') === '1'
-      }));
+      }), c.req.raw.signal));
     } catch (e) {
       if (e?.aborted || c.req.raw.signal?.aborted) throw e; // 走外层 499
       ownErr = e;

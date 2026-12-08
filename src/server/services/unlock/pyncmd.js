@@ -42,7 +42,10 @@ async function resolve(info, { signal } = {}) {
         : AbortSignal.timeout(PYN_TIMEOUT_MS),
     },
   );
-  if (!res.ok) throw new Error(`pyncmd HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`pyncmd HTTP ${res.status}`);
+  }
   const body = await readJsonCapped(res);
   if (body && typeof body === 'object' && body.br > 0 && typeof body.url === 'string' && body.url) {
     // size 一并透传：有它则下游时长对账免一次 HEAD RTT

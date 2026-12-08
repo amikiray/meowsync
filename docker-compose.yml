@@ -32,6 +32,8 @@ services:
       - BASE_PATH=${VITE_BASE_PATH:-/}
       # 公网/局域网暴露时必需：/downloads、/playlists、/song-meta、/ai、/uploads、/settings 写接口鉴权令牌
       - DOWNLOAD_TOKEN=${DOWNLOAD_TOKEN:-}
+      # 公网首启初始化闸：设置后 /auth/setup 须携带匹配的 x-setup-token 请求头，封堵空表抢注窗口
+      - SETUP_TOKEN=${SETUP_TOKEN:-}
       # 在会改写 Host 的反向代理后部署时才需要设为 1
       - TRUST_PROXY=${TRUST_PROXY:-}
       # 可选：AI 辅助（OpenAI 兼容接口，三项全配才启用；公网部署请同时设 DOWNLOAD_TOKEN）
@@ -47,6 +49,11 @@ services:
       - YT_COOKIE=${YT_COOKIE:-}
       # 可选：YouTube 出站代理（http(s)，可内嵌 user:pass；与 YT_COOKIE 正交——换出口 IP 绕 IP 级风控）
       - YT_PROXY=${YT_PROXY:-}
+      # 可选：外源歌词出站代理（LRCLIB/酷狗等）
+      - LYRIC_PROXY=${LYRIC_PROXY:-}
+      # 可选：/audio-proxy 本地字节缓存 TTL（小时）与配额上限（MiB；0=禁用）
+      - MEDIA_CACHE_TTL_HOURS=${MEDIA_CACHE_TTL_HOURS:-}
+      - MEDIA_CACHE_MAX_MB=${MEDIA_CACHE_MAX_MB:-}
       # 数据目录（SQLite + 下载文件）；默认 /app/data，与下方挂载卷一致
       - DATA_DIR=${DATA_DIR:-}
       - DOWNLOAD_DIR=${DOWNLOAD_DIR:-}

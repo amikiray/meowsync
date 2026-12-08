@@ -20,6 +20,8 @@ const app = new Hono();
 // 仍拒——它们没有可翻译词源，放行只会空耗一次上游调用再 404
 // 20 位上限的 bounded 形与共享无界 NETEASE_ID_RE 语义不同——直接用共享名防遮蔽
 const { NETEASE_ID_BOUNDED_RE, QQ_SONG_ID_RE, EXT_LYRIC_ID_RE, YT_TRACK_ID_RE, isLikelyChineseLyric } = require('../../shared/predicates.js');
+// 严格 extId 形态校验：封堵超长/控制符/路径穿越垃圾串污染 SQLite 缓存
+const EXT_LYRIC_ID_SAFE_RE = /^(?:ytm|lrclib|kugou|netease)_[A-Za-z0-9._-]{1,120}$/;
 const { neteaseLyricBody } = require('../../shared/lrc.js');
 // 翻译业务层（分块/对半拆/时间闸/净化/复贴/哨兵）收敛在 services/lyric-translate——
 // 本路由只留 CSRF/参数/限流/inflight/缓存行编排
@@ -57,7 +59,7 @@ async function fetchLyricRaw(id, signal) {
   // 同口径归一（nolyric/uncollected/占位词→''，见下方裸 id 支注），异常
   // 原样上抛（传输故障语义与 qq_ 支一致）。非数字尾段（netease_abc 类）
   // 配不上 lyric 接口形参——不进本支，落下方 EXT 支路按反查处理
-  const neM = id.match(/^netease_(\d+)$/);
+  const neM = id.match(/^netease_(\d{1,20})$/);
   if (neM) {
     const res = await callNeteaseApi('lyric', { id: neM[1] }, { signal });
     return neteaseLyricBody(res?.body);
@@ -119,19 +121,11 @@ app.post('/ai/lyric-translate', async (c) => {
   if (error) return error;
   const id = String(body.id ?? '');
   if (!NETEASE_ID_BOUNDED_RE.test(id) && !QQ_SONG_ID_RE.test(id)
-    && !EXT_LYRIC_ID_RE.test(id)) return fail(c, 400, '非法 songId');
+    && !EXT_LYRIC_ID_SAFE_RE.test(id)) return fail(c, 400, '非法 songId');
   const signal = c.req.raw.signal;
 
-  // 行存在即命中——skip 哨兵（tlyric=''）也是有效缓存项，防止
-  // already-zh/无词曲每次重播都重打上游 lyric。但 skip 是启发式判定
-  // 的结果（isLikelyChineseLyric/credit 行都可能误判），给 7 天 TTL：过期按未命中
-  // 重判一次，避免一次瞬时误判被永久固化；重新判为 skip 时 DO UPDATE
-  // 刷新 updated_at 续期（SQL 细节收敛在 repositories/lyricAi.js）。
-  // 缓存查询先于 aiEnabled 闸：AI 关闭后已落库译文（含官方 netease/qq
-  // 译文——本来就不依赖 AI）照常下发，只是不再产新译文（verify 同口径）
-  // AI 译文行按 模型@prompt版本 盐键读（translationModelKey——盐规则
-  // 收口在 repositories/lyricAi）；skip 哨兵与官方译文不参盐照常命中
-  const rowOf = () => lyricAiRepo.getCachedTranslation(id, lyricAiRepo.translationModelKey(aiModel()));
+  // 传裸 aiModel() 给 repo，由 getCachedTranslation 单点拼盐键（避免 model@t1@t1 二次加盐失配）
+  const rowOf = () => lyricAiRepo.getCachedTranslation(id, aiModel());
   const skipInsert = (reason) => markSkip(id, reason);
   const cached0 = rowOf();
   if (cached0) {
@@ -213,8 +207,7 @@ app.post('/ai/lyric-translate', async (c) => {
     if (aborted || signal?.aborted) return c.body(null, 499);
     if (!translated.size) return fail(c, 502, 'AI 未返回有效翻译');
     const result = buildTlyric({ lrc, lines, translated });
-    // 截断产出永不写库：缓存无完成度标记，截断译文固化成「完整缓存」
-    // 比现状更差——只在去重文本全覆盖时落库，部分覆盖照旧经响应透出
+    // 截断产出永不写库：只在去重文本全覆盖时落库（Prompt 已要求不可译行保留原文不省略键）
     if (translated.size === jobs.length) {
       lyricAiRepo.upsertTranslation(id, result, lyricAiRepo.translationModelKey(aiModel()));
     }
@@ -243,19 +236,17 @@ app.post('/ai/lyric-verify', async (c) => {
   const { data: body, error } = await parseJsonBody(c, aiLyricBody, 64 * 1024);
   if (error) return error;
   const id = String(body.id ?? '');
-  // 外源词源 id 同收——下载链外源词的归属核验键就是 extId（vkey 同口径）
-  if (!NETEASE_ID_BOUNDED_RE.test(id) && !EXT_LYRIC_ID_RE.test(id)) return fail(c, 400, '非法 songId');
+  // 外源词源 id 同收——严格格式闸防超长垃圾串写入 verdict 缓存
+  if (!NETEASE_ID_BOUNDED_RE.test(id) && !EXT_LYRIC_ID_SAFE_RE.test(id)) return fail(c, 400, '非法 songId');
   const sourceTitle = String(body.sourceTitle || '').trim();
   const sourceAuthor = String(body.sourceAuthor || '').trim();
   if (!sourceTitle) return fail(c, 400, '缺少 sourceTitle');
   const signal = c.req.raw.signal;
-  // yt_ 来源（前端携 trackId=来源轨道 id）先反解投稿自署本家——判官的
-  // 声明语境证据。解析必须在 vkey 之前：缓存键含声明位，先定 declMark
-  // 才能命中级联/下载链已落的声明语境判定行；AI 关时也照解析——判定
-  // 缓存查询同样吃这个键面。fail-soft——上游故障/超时只归「无声明」
-  // 不炸请求（8s 硬闸见 lyric-verify.resolveYtDeclared）；trackId 缺席
-  // 或非 yt_ 形态时旧路径逐位不动
   const ytM = YT_TRACK_ID_RE.exec(String(body.trackId || ''));
+  // 外联前置限流闸：防止通过不同随机 yt_ trackId 绕过 aiEnabled/ai-verify 限流扇出 YouTube 请求
+  if (ytM && !rateLimit(c, 'ai-verify-pre', 60)) {
+    return fail(c, 429, '请求过于频繁');
+  }
   const declared = ytM ? await resolveYtDeclared(ytM[1], signal) : null;
   // 源发布日（vkey c1 语境位）：客户端持久快照优先（body.publishedAt），
   // yt_ 缺席回退惰性反解（resolveYtPublishDate 8s/60s memo——与 declared

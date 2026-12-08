@@ -105,18 +105,27 @@ app.post('/settings/ai-test', async (c) => {
       redirect: 'manual',
     });
     if (!res.ok) {
-      await res.arrayBuffer().catch(() => {}); // drain：keep-alive 不消费体会占住 socket
+      await res.body?.cancel().catch(() => {}); // 取消读体释 socket，避免无上限 arrayBuffer 耗尽内存
       return c.json({ code: 200, ok: false, status: res.status, message: `上游 HTTP ${res.status}` });
     }
-    // 上限读体——上游是调用方选的，256KB 防爆
+    // 上限读体（256KB）：使用原生 getReader() 以便超限时通过 reader.cancel() 干净释放流
     const chunks = []; let bytes = 0;
-    for await (const ch of (res.body ? Readable.fromWeb(res.body) : [])) {
-      bytes += ch.length;
-      if (bytes > 256 * 1024) {
-        await res.body.cancel().catch(() => {}); // 断流释 socket——半消费体会占住 keep-alive
-        throw new Error('上游响应超限');
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > 256 * 1024) {
+            await reader.cancel().catch(() => {});
+            throw new Error('上游响应超限');
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock?.();
       }
-      chunks.push(ch);
     }
     const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     const ids = Array.isArray(data?.data) ? data.data.map(m => m?.id).filter(Boolean) : [];

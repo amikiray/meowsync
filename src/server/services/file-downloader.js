@@ -118,9 +118,10 @@ const isBiliCdnHost = (h) => BILI_CDN_HOSTS.some(x => h === x || h.endsWith('.' 
 // （崩溃不留半截最终工件）。.part 写与 streamToFile 同闸 O_NOFOLLOW：
 // 预埋的符号链接不能把拷贝引到下载树外——ELOOP 落下方共享 catch；
 // copyFile 只收路径表达不了 O_NOFOLLOW，FICLONE 瞬时克隆随之放弃
-async function copyCachedFile(src, dest) {
+async function copyCachedFile(src, dest, signal) {
   const partPath = `${dest}.part`;
   try {
+    throwIfAborted(signal);
     const partFd = fs.openSync(partPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW);
     // fd 是裸数字无 GC——createWriteStream 构造期抛错要手动收
@@ -131,9 +132,8 @@ async function copyCachedFile(src, dest) {
       try { fs.closeSync(partFd); } catch { /* already closed */ }
       throw e;
     }
-    // pipeline 任一端出错都销毁两侧——writer autoClose 收 fd；src 读不了
-    // （缓存档被并发清）也走同路径清 .part
-    await pipeline(fs.createReadStream(src), writer);
+    // pipeline 透传 signal：取消/停机时立即中断 GB 级缓存搬运
+    await pipeline(fs.createReadStream(src), writer, signal ? { signal } : {});
     fs.renameSync(partPath, dest);
   } catch (e) {
     removePartial(partPath);
@@ -196,7 +196,7 @@ async function downloadExternalAudio(bvM, ytM, outputPath, bitrate, onProgress, 
         ? 'mp4'
         : (mimeExt && AUDIO_EXTS.has(mimeExt) ? mimeExt : 'm4a');
       const finalPath = pathWithExt(outputPath, ext);
-      await copyCachedFile(hit.binPath, finalPath);
+      await copyCachedFile(hit.binPath, finalPath, signal);
       onProgress && onProgress(100); // 复用无下载进度段——直报满档
       console.info(`[media-cache] 命中缓存 ${hit.meta.key}（${(hit.meta.size / 1048576).toFixed(1)} MB）`);
       return {
@@ -664,7 +664,7 @@ async function downloadExternalVideo(bvM, ytM, outputPath, onProgress, signal, p
     if (vHit && vHit.meta.muxed === true) {
       throwIfAborted(signal);
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      await copyCachedFile(vHit.binPath, outputPath);
+      await copyCachedFile(vHit.binPath, outputPath, signal);
       const size = fs.statSync(outputPath).size;
       onProgress && onProgress(100);
       console.info(`[media-cache] 命中缓存 ${vHit.meta.key}（${(vHit.meta.size / 1048576).toFixed(1)} MB，合流整段直落）`);
@@ -843,7 +843,7 @@ async function downloadExternalVideo(bvM, ytM, outputPath, onProgress, signal, p
             let vcodec;
             let vMeta;
             if (v === null) {
-              await copyCachedFile(cachedSrc.binPath, videoTmp);
+              await copyCachedFile(cachedSrc.binPath, videoTmp, signal);
               console.info(`[media-cache] 命中缓存 ${cachedSrc.meta.key}（作合流视频轨）`);
               onProgress && onProgress(75);
               vcodec = cachedSrc.meta.codec || codecOf(cachedSrc.meta.contentType);
@@ -1075,7 +1075,9 @@ async function downloadNeteaseAudio(neteaseId, outputPath, bitrate, onProgress, 
   // 不经过 HTTP 自调——避免依赖服务端口配置，也省去一圈 loopback 开销
   let result;
   try {
-    result = await callNeteaseApi('song_url', { id: neteaseId, br: bitrate });
+    result = signal
+      ? await callNeteaseApi('song_url', { id: neteaseId, br: bitrate }, { signal })
+      : await callNeteaseApi('song_url', { id: neteaseId, br: bitrate });
   } catch (error) {
     // 上游 song_url 模块对不存在的 songId 会拿到 body.data=undefined 再 .sort() 抛
     // TypeError——这是确定性错误（每次必崩），标 fatal 跳过重试；网络类错误照常重试
@@ -1774,7 +1776,7 @@ async function downloadLyrics(songId, outputPath, signal, providerData) {
     const err = new Error(`下载歌词失败: ${describeError(error)}`);
     err.code = error.code;
     // 取消语义不得被包装吞掉——processTask 靠 aborted 标记区分取消与失败
-    err.aborted = Boolean(error.aborted) || error.code === 'ERR_CANCELED';
+    err.aborted = Boolean(error.aborted) || error.code === 'ERR_CANCELED' || Boolean(signal?.aborted);
     err.fatal = Boolean(error.fatal);
     throw err;
   }
@@ -1827,7 +1829,7 @@ async function downloadCover(coverUrl, outputPath, signal) {
     errnoToFatal(error);
     const err = new Error(`下载封面失败: ${describeError(error)}`);
     err.code = error.code;
-    err.aborted = Boolean(error.aborted) || error.code === 'ERR_CANCELED';
+    err.aborted = Boolean(error.aborted) || error.code === 'ERR_CANCELED' || Boolean(signal?.aborted);
     err.fatal = Boolean(error.fatal);
     throw err;
   }

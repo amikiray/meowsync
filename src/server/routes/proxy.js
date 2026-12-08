@@ -224,10 +224,15 @@ async function fetchCandidate(c, firstUrl, cacheKey, cacheMeta, byteCap) {
     }
     clearTimeout(timeout);
 
+    const closeTempDispatcher = () => {
+      if (!viaYtProxy) dispatcher.close().catch(() => {});
+    };
+
     const location = upstream.headers.get('location');
     if (upstream.status >= 300 && upstream.status < 400 && location) {
       // cancel 释放 keep-alive 连接；流已出错时 cancel 会 reject，吞掉避免 unhandledRejection
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       // 解析相对重定向；每一跳都会重新校验协议/域名/端口
       try {
         targetUrl = new URL(location, targetUrl).toString();
@@ -236,20 +241,39 @@ async function fetchCandidate(c, firstUrl, cacheKey, cacheMeta, byteCap) {
       }
       continue;
     }
+    // 缺 Location 的 3xx（畸形重定向/304）按拒绝处理，不钉死在坏候选上
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const status = upstream.status;
+      upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
+      return { kind: 'reject', send: () => c.json({ code: 502, message: `上游返回无效重定向 ${status}` }, 502) };
+    }
 
     // 上游 ≥400：候选拒绝——调度层还有候选就换档（SABR 闸控的 googlevideo
     // 自适应流即此形态）；body 先 cancel 释放 keep-alive 连接
     if (upstream.status >= 400) {
       const status = upstream.status;
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       return { kind: 'reject', send: () => c.json({ code: status, message: `上游返回 ${status}` }, status) };
     }
 
+    // 跨源部署且请求来自 CORS 白名单 Origin 时回显具体 Origin + ACAC:true，
+    // 兼顾带 credentials:'include' 的流式文件下载（saveStreamAsFile）与匿名 <audio> 播放
+    const reqOrigin = c.req.header('origin');
+    const { corsOrigins } = require('../lib/env');
+    const allowOrigin = reqOrigin && corsOrigins().includes(reqOrigin);
     const resHeaders = {
       'Content-Type': upstream.headers.get('content-type') || 'audio/mp4',
       // Accept-Ranges 只在上游真实声明时透传——上游不支持却还回 'bytes'
       // 会让浏览器误判可断点续传，发出 Range 请求后被上游无视又回 200
-      'Access-Control-Allow-Origin': '*',
+      ...(allowOrigin
+        ? {
+            'Access-Control-Allow-Origin': reqOrigin,
+            'Access-Control-Allow-Credentials': 'true',
+            'Vary': 'Origin',
+          }
+        : { 'Access-Control-Allow-Origin': '*' }),
       // 音频子资源不需要 Referer 链——顺手掐断页面 URL 外溢的通道
       'Referrer-Policy': 'no-referrer',
       // 白名单域回 text/html 时会以本服务 origin 渲染（借可信域钓鱼）——
@@ -270,20 +294,27 @@ async function fetchCandidate(c, firstUrl, cacheKey, cacheMeta, byteCap) {
     const contentLength = upstream.headers.get('content-length');
     if (contentLength && !encoded) resHeaders['Content-Length'] = contentLength;
     const contentRange = upstream.headers.get('content-range');
-    if (contentRange && !encoded && !injectedRange) resHeaders['Content-Range'] = contentRange;
+    // injectedRange 仅在确认上游返回全量范围（0..(total-1)/total）时才降级为 200；
+    // googlevideo 常对 bytes=0- 回局部首段窗（如 0-1MB/10MB），强改 200 会静默截断整曲
+    const rangeMatch = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(String(contentRange || '').trim());
+    const injectedCoversFull = injectedRange && rangeMatch
+      && parseInt(rangeMatch[1], 10) === 0
+      && parseInt(rangeMatch[2], 10) === parseInt(rangeMatch[3], 10) - 1;
+    if (contentRange && !encoded && !injectedCoversFull) resHeaders['Content-Range'] = contentRange;
 
-    // encoded 时 Content-Range 已丢弃——206 无 Content-Range 是畸形响应，
-    // 降级为 200 全量语义（body 已解压为完整流，客户端按 200 消费即正确）。
-    // injectedRange 同理：客户端未请求 Range 却收 206 属协议噪音，body
-    // 是全量流，按 200 透传语义最诚实
-    const status = (encoded || injectedRange) && upstream.status === 206 ? 200 : upstream.status;
+    // encoded 时 Content-Range 已丢弃，降级 200；injectedRange 仅全量窗才降级 200
+    const status = (encoded || injectedCoversFull) && upstream.status === 206 ? 200 : upstream.status;
     return { kind: 'ok', send: () => {
       let body = upstream.body;
       // headAsGet 的 HEAD 翻译探测只要响应头——body 立即 cancel 释放
       // socket，整段音频字节不回拉；body=null 同时天然跳过下方 tee 捕获
       if (headAsGet) {
         body?.cancel().catch(() => {});
+        closeTempDispatcher();
         body = null;
+      } else if (!viaYtProxy) {
+        // close() 在 undici 中优雅等待在途响应流读毕后立即关闭连接池
+        closeTempDispatcher();
       }
       // 旁路捕获：键在位 + 总量可判 + 非编码字节流才 tee——206 从
       // Content-Range `bytes s-e/total` 取偏移与总长（injectedRange 的

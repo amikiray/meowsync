@@ -4,6 +4,18 @@
 // 加密面已退役——本机实测 17 端点明文应答与旧加密通道逐位相同）
 const { request } = require('./request');
 
+// 严格纯数字 ID 解析 + 批量上限，防止原始字符串拼接 JSON 注入与无界批量请求
+const MAX_BATCH_IDS = 500;
+const parseNumericIds = (raw, max = MAX_BATCH_IDS) => String(raw ?? '')
+  .split(/\s*,\s*/)
+  .map(s => s.trim())
+  .filter(s => /^\d{1,20}$/.test(s))
+  .slice(0, max);
+const parseBr = (raw) => {
+  const n = parseInt(String(raw ?? ''), 10);
+  return Number.isFinite(n) && n > 0 ? n : 999000;
+};
+
 const ENDPOINTS = {
   search: {
     handler: (q, ctx) => {
@@ -44,15 +56,17 @@ const ENDPOINTS = {
       const res = await request('/api/v6/playlist/detail', {
         id: q.id, n: 100000, s: q.s || 8,
       }, opts(q, ctx));
-      // 一跳业务失败（400/502/801 等 resolve-200 特殊码）原样透出——
-      // 透下去会被二跳的空 trackIds 洗成空歌单，吞掉真实失败
       if (res.body && Number(res.body.code) !== 200) return res;
-      const limit = parseInt(q.limit) || 1000;
-      const offset = parseInt(q.offset) || 0;
+      const rawLimit = parseInt(String(q.limit ?? ''), 10);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 1000;
+      const rawOffset = parseInt(String(q.offset ?? ''), 10);
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
       const trackIds = res.body?.playlist?.trackIds || [];
+      const slice = trackIds.slice(offset, offset + limit)
+        .map(item => ({ id: Number(item?.id) }))
+        .filter(item => Number.isFinite(item.id) && item.id > 0);
       return request('/api/v3/song/detail', {
-        c: '[' + trackIds.slice(offset, offset + limit)
-          .map(item => '{"id":' + item.id + '}').join(',') + ']',
+        c: JSON.stringify(slice),
       }, opts(q, ctx));
     },
   },
@@ -61,35 +75,32 @@ const ENDPOINTS = {
   },
   song_url: {
     handler: async (q, ctx) => {
-      // 逐段 trim+滤空：'1, 2' 带空格旧形态（JSON.stringify 字符串数组）
-      // 上游拒答；数字元素形态 '[1,2]' 实测被接受（上游 module 同款构造）
-      const ids = String(q.id).split(',').map(s => s.trim()).filter(Boolean);
+      const ids = parseNumericIds(q.id, MAX_BATCH_IDS);
       const res = await request('/api/song/enhance/player/url', {
-        ids: '[' + ids.join(',') + ']', br: parseInt(q.br || 999000),
+        ids: '[' + ids.join(',') + ']', br: parseBr(q.br),
       }, opts(q, ctx));
-      // 上游把结果按请求 id 序重排（res.body.data 顺序不保证）
       const result = res.body?.data;
       if (Array.isArray(result)) {
-        result.sort((a, b) => ids.indexOf(String(a.id)) - ids.indexOf(String(b.id)));
+        result.sort((a, b) => ids.indexOf(String(a?.id ?? '')) - ids.indexOf(String(b?.id ?? '')));
       }
-      // code 不透洗成 200——SPECIAL_BODY_CODES resolve-200 的 400/502/801
-      // 业务码须原样透出（同 playlist_track_all 一跳语义，否则前端把真实
-      // 失败当空 data 渲染）；body 非对象/缺 code/NaN 归 200 保持 envelope 契约
       return { status: 200, body: { code: Number(res.body?.code) || 200, data: result }, cookie: res.cookie };
     },
   },
   song_url_v1: {
     handler: (q, ctx) => {
-      const data = { ids: '[' + q.id + ']', level: q.level, encodeType: 'flac' };
+      const ids = parseNumericIds(q.id, MAX_BATCH_IDS);
+      const data = { ids: '[' + ids.join(',') + ']', level: q.level, encodeType: 'flac' };
       if (data.level === 'sky') data.immerseType = 'c51';
       return request('/api/song/enhance/player/url/v1', data, opts(q, ctx));
     },
   },
   song_detail: {
-    handler: (q, ctx) => request('/api/v3/song/detail', {
-      c: '[' + String(q.ids || '').split(/\s*,\s*/)
-        .filter(Boolean).map(id => '{"id":' + id + '}').join(',') + ']',
-    }, opts(q, ctx)),
+    handler: (q, ctx) => {
+      const ids = parseNumericIds(q.ids, MAX_BATCH_IDS);
+      return request('/api/v3/song/detail', {
+        c: '[' + ids.map(id => `{"id":${id}}`).join(',') + ']',
+      }, opts(q, ctx));
+    },
   },
   lyric: {
     handler: (q, ctx) => request('/api/song/lyric', {
@@ -98,15 +109,14 @@ const ENDPOINTS = {
   },
   lyric_new: {
     handler: (q, ctx) => request('/api/song/lyric/v1', {
-      // rv:-1 放开 romalrc（罗马音滚动词）——0 是显式不回；yv/yTV 系逐字
-      // yrc 字段本轮不消费，仍保持关闭，别把响应体无谓吹大
       id: q.id, cp: false, tv: 0, lv: 0, rv: -1, kv: 0, yv: 0, ytv: 0, yrv: 0,
     }, opts(q, ctx)),
   },
   check_music: {
     handler: async (q, ctx) => {
+      const ids = parseNumericIds(q.id, 1);
       const res = await request('/api/song/enhance/player/url', {
-        ids: '[' + q.id + ']', br: parseInt(q.br || 999000),
+        ids: '[' + ids.join(',') + ']', br: parseBr(q.br),
       }, opts(q, ctx));
       const playable = res.body?.code == 200 && res.body?.data?.[0]?.code == 200;
       res.body = playable

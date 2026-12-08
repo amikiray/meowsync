@@ -9,7 +9,7 @@ const mediaCache = require('../services/media-cache');
 const { rateLimit } = require('../lib/rate-limit');
 const { matchWithBudget, matchTracksPool, toMatchedJson } = require('../services/netease-match');
 const { tokenMatches } = require('../lib/token-eq');
-const { createTtlCache } = require('../lib/stream-resolve-cache');
+const { createTtlCache, awaitWithSignal } = require('../lib/stream-resolve-cache');
 const { BVID_RE } = require('../../shared/predicates.js');
 // 手选媒体源绑定消费步：自有源腿败亡时绑定点名媒体顶替——只闸
 // kind==='audio'（绑定语义是音源顶替，resolveById 只产音频流，视频模式
@@ -572,8 +572,8 @@ app.get('/bilibili/stream', async (c) => {
     let set = null;
     let ownErr = null; // 自有源错误存外侧——绑定腿也空/死时回原分档路径
     try {
-      set = await resolveStreamSetShared({ bvid, cidParam, pageWanted, kind, prefer,
-        skipCache: c.req.query('retry') === '1' });
+      set = await awaitWithSignal(resolveStreamSetShared({ bvid, cidParam, pageWanted, kind, prefer,
+        skipCache: c.req.query('retry') === '1' }), c.req.raw.signal);
     } catch (e) {
       if (e?.aborted || c.req.raw.signal?.aborted) throw e; // 走外层 499
       ownErr = e;

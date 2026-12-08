@@ -39,8 +39,21 @@ function sanitizeMirrorTracks(allTracks) {
       ar: (Array.isArray(t.ar || t.artists) ? (t.ar || t.artists) : [])
         .slice(0, 20)
         .map(a => ({ name: String(typeof a === 'string' ? a : a?.name ?? '').slice(0, 200) })),
-      al: (t.al && typeof t.al === 'object') ? t.al
-        : (t.album && typeof t.album === 'object') ? t.album : {},
+      // al 收窄到实际消费的白名单字段，防任意嵌套大对象直落 album_json / raw_json
+      al: (() => {
+        const rawAl = (t.al && typeof t.al === 'object' && !Array.isArray(t.al))
+          ? t.al
+          : ((t.album && typeof t.album === 'object' && !Array.isArray(t.album)) ? t.album : null);
+        if (!rawAl) return {};
+        const out = {};
+        if (rawAl.id != null && (typeof rawAl.id === 'string' || typeof rawAl.id === 'number')) {
+          out.id = typeof rawAl.id === 'number' ? rawAl.id : String(rawAl.id).slice(0, 64);
+        }
+        if (typeof rawAl.name === 'string') out.name = rawAl.name.slice(0, 200);
+        if (typeof rawAl.picUrl === 'string') out.picUrl = rawAl.picUrl.slice(0, 2000);
+        if (typeof rawAl.pic_str === 'string') out.pic_str = rawAl.pic_str.slice(0, 100);
+        return out;
+      })(),
       dt: Number.isFinite(+t.dt) ? +t.dt : (+t.duration || 0),
       // qq 源私有字段只收 mediaMid（vkey filename 键）+ publishedAt（发行日
       // 证据——与 bv/yt 同轴，providerData/签名域都吃）——其余下载链用不上；

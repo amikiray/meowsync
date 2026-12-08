@@ -54,14 +54,14 @@ function parseJsonContent(content) {
   let start = -1;
   for (let i = 0; i < stripped.length; i++) {
     const ch = stripped[i];
-    if (esc) { esc = false; continue; }
-    if (ch === '\\') { esc = true; continue; }
-    if (ch === '"') { inStr = !inStr; continue; }
-    if (inStr) continue;
     if (depth === 0) {
-      if (ch === '{' || ch === '[') { open = ch; close = ch === '{' ? '}' : ']'; depth = 1; start = i; }
+      if (ch === '{' || ch === '[') { open = ch; close = ch === '{' ? '}' : ']'; depth = 1; start = i; inStr = false; esc = false; }
       continue;
     }
+    if (esc) { esc = false; continue; }
+    if (inStr && ch === '\\') { esc = true; continue; }
+    if (ch === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
     if (ch === open) depth++;
     else if (ch === close) {
       depth--;
@@ -227,25 +227,25 @@ async function askAiJson({ system, user, maxTokens = 1024, timeoutMs, signal = n
       return postChatRetry(rest, chainSignal, tag);
     };
     if (!res.ok && (res.status === 400 || res.status === 404 || res.status === 422)) {
-      // 重试前 drain 响应体——undici keep-alive 下未消费体会占住 socket 到 GC
-      await res.arrayBuffer().catch(() => {});
+      // 重试前 cancel 响应体释 socket，避免无上限 arrayBuffer
+      await res.body?.cancel().catch(() => {});
       res = await retryBare();
     }
     if (!res.ok) {
       console.warn(`[ai] tag=${tag} chat 请求失败 HTTP ${res.status}`);
-      await res.arrayBuffer().catch(() => {}); // drain：同 keep-alive 理由
+      await res.body?.cancel().catch(() => {});
       return null;
     }
     let data = await readJsonCapped(res);
     let content = data?.choices?.[0]?.message?.content;
-    // 聚合网关会把上游失败包成 200 + {error:{...}}（one-api/new-api 常见）——
-    // 但 error 与有效 choices 可共存，拿到内容就不重试；只在 content 为空
-    // 且疑似参数不兼容时按裸请求再试一次
-    if ((content == null || content === '') && !bare) {
+    const finishReason = data?.choices?.[0]?.finish_reason;
+    // finish_reason==='length' 说明是推理/输出吃光 max_tokens，去掉 reasoning_effort:'low'
+    // 只会放大推理消耗；仅在非长度截断（疑似网关参数不兼容）时做裸回退重试
+    if ((content == null || content === '') && !bare && finishReason !== 'length') {
       const res2 = await retryBare();
       if (!res2.ok) {
         console.warn(`[ai] tag=${tag} chat 重试失败 HTTP ${res2.status}`);
-        await res2.arrayBuffer().catch(() => {});
+        await res2.body?.cancel().catch(() => {});
       } else {
         const data2 = await readJsonCapped(res2);
         const content2 = data2?.choices?.[0]?.message?.content;

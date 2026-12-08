@@ -115,13 +115,13 @@ function startProcess(args, name, color) {
     shutdown(1);
   });
 
-  child.on('close', (code) => {
+  child.on('close', (code, signal) => {
     children.delete(child);
-    console.log(`${prefix} 进程退出，退出码: ${code}`);
-    // 非主动关闭时子进程异常退出 → 连带关闭其他服务并传播退出码
-    if (!shuttingDown && code !== 0 && code !== null) {
+    console.log(`${prefix} 进程退出，退出码: ${code}${signal ? ` (signal=${signal})` : ''}`);
+    // 非主动关闭时子进程异常退出（含 SIGKILL/OOM 时 code===null, signal 非空）→ 连带关闭其他服务
+    if (!shuttingDown && (code !== 0 || signal)) {
       console.error('子进程异常退出，正在关闭其他服务...');
-      shutdown(code ?? 1);
+      shutdown(code || 1);
     } else if (shuttingDown && children.size === 0) {
       process.exit(exitCode);
     }

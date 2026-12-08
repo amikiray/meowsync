@@ -27,6 +27,25 @@ const deletingNeteasePlaylists = new Map();
 // 千曲歌单轻松超过 130s，TTL 先到期 → 复查放行 → 已删行被复活。
 // 计数归零才允许 Infinity 墓碑降级为 TTL；归零前的删除登记维持 Infinity
 const inflightNeteaseImports = new Map();
+// 独立的进行中级联删除计数：防止在途导入结束时把尚未完成的级联 Infinity 提前降级为 TTL
+const cascadingNeteasePlaylists = new Map();
+
+function beginNeteasePlaylistCascade(neteaseId) {
+  const key = String(neteaseId);
+  cascadingNeteasePlaylists.set(key, (cascadingNeteasePlaylists.get(key) || 0) + 1);
+  deletingNeteasePlaylists.set(key, Infinity);
+}
+
+function endNeteasePlaylistCascade(neteaseId) {
+  const key = String(neteaseId);
+  const remaining = (cascadingNeteasePlaylists.get(key) || 0) - 1;
+  if (remaining > 0) {
+    cascadingNeteasePlaylists.set(key, remaining);
+    return;
+  }
+  cascadingNeteasePlaylists.delete(key);
+  markNeteasePlaylistDeleted(key);
+}
 
 function isNeteasePlaylistDeleting(neteaseId) {
   const expiresAt = deletingNeteasePlaylists.get(String(neteaseId));
@@ -49,18 +68,16 @@ function endNeteasePlaylistImport(neteaseId) {
     return;
   }
   inflightNeteaseImports.delete(key);
-  // 删除发生在导入在途期间（墓碑被续命为 Infinity）——最后一腿结束的此刻
-  // 起算 TTL：导入方的事务内复查已被 Infinity 拦死，TTL 只兜后续新请求
-  if (deletingNeteasePlaylists.get(key) === Infinity) {
+  // 仅当无在途级联且无在途导入时才把 Infinity 墓碑降级为 TTL
+  if (deletingNeteasePlaylists.get(key) === Infinity && !cascadingNeteasePlaylists.has(key)) {
     deletingNeteasePlaylists.set(key, Date.now() + NETEASE_TOMBSTONE_TTL_MS);
   }
 }
 
 function markNeteasePlaylistDeleted(neteaseId) {
   const key = String(neteaseId);
-  // 在途导入未归零维持 Infinity——固定 TTL 盖不住多腿抓取的总时长；
-  // 计数清空由 endNeteasePlaylistImport 转 TTL（该导入本腿会撞墓碑 409）
-  if ((inflightNeteaseImports.get(key) || 0) > 0) {
+  // 在途导入或进行中级联未归零维持 Infinity——固定 TTL 盖不住多腿抓取的总时长
+  if ((inflightNeteaseImports.get(key) || 0) > 0 || (cascadingNeteasePlaylists.get(key) || 0) > 0) {
     deletingNeteasePlaylists.set(key, Infinity);
     return;
   }
@@ -87,6 +104,8 @@ module.exports = {
   deletingNeteasePlaylists,
   isNeteasePlaylistDeleting,
   markNeteasePlaylistDeleted,
+  beginNeteasePlaylistCascade,
+  endNeteasePlaylistCascade,
   beginNeteasePlaylistImport,
   endNeteasePlaylistImport
 };

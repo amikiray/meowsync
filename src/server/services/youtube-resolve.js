@@ -5,6 +5,7 @@
 const { fetchPlayer, fetchPlayerWith, pickStreamList } = require('../lib/youtube');
 const { fetchStream } = require('./download-io');
 const { normalizeOutboundUrl, isProxyAllowedHost: isAllowedHost } = require('../lib/net-guard');
+const { awaitWithSignal } = require('../lib/stream-resolve-cache');
 
 // 嵌入式看台的解码与缓冲上限；下载走 adaptiveOnly，画质不封顶
 const PLAYBACK_MAX_HEIGHT = 720;
@@ -153,7 +154,7 @@ async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', sig
           return g;
         })().finally(() => probeInflight.delete(gateKey)));
       }
-      gated = await probeInflight.get(gateKey);
+      gated = await awaitWithSignal(probeInflight.get(gateKey), signal);
       if (signal?.aborted) throw new Error('aborted');
     }
   }

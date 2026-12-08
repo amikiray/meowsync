@@ -10,17 +10,34 @@
 // 只产音频流，视频模式恒为自有媒体
 const unlockManualRepo = require('../../repositories/unlockManual');
 const { PROVIDERS } = require('./index');
-const { createTtlCache } = require('../../lib/stream-resolve-cache');
+const { createTtlCache, awaitWithSignal } = require('../../lib/stream-resolve-cache');
+const { normalizeOutboundUrl, isProxyAllowedHost } = require('../../lib/net-guard');
 const { BVID_RE, YT_ID_RE } = require('../../../shared/predicates.js');
 // 持久行严校面与路由 POST 闸同一口径：mediaId 只收源私有 id 净形，
 // 永不接 URL 串（SSRF 口径）
 const MEDIA_ID_RES = { youtube: YT_ID_RE, bilibili: BVID_RE };
 
 // 60s 与 unlockCache 同档：正档复用签名产物（上游签名寿命以小时计），
-// 负档挡「死绑定反复重解」。键带绑定身份（trackId|source|mediaId）——
-// 换绑天然换键，解绑后 repo 读 null 根本不进缓存；唯一洞=同媒体重绑后
-// 60s 内命中旧负档——POST/DELETE 在路由层补 forgetManualStream 收掉
+// 负档挡「死绑定反复重解」。键含 purpose（playback vs download）防
+// download 的 Opus/Hi-Res 串味给 Safari/匿名播放端，也防 playback 降级下载。
 const manualCache = createTtlCache({ max: 256, ttlMs: 60000 });
+const manualInflight = new Map();
+// 按轨道号维护递增代际：forgetManualStream 时递增，阻止在途旧解覆盖新绑定
+const trackGen = new Map();
+const currentGen = (tid) => trackGen.get(tid) || 0;
+
+// 过滤掉非标端口或非代理白名单宿主（如 B 站 mcdn :4483 节点），防直落 vault 致播坏
+function filterProxyableUrls(rawUrls) {
+  const out = [];
+  for (const u of rawUrls) {
+    if (typeof u !== 'string' || !u) continue;
+    const norm = normalizeOutboundUrl(u);
+    if (!norm.ok) continue;
+    if (!isProxyAllowedHost(norm.url.hostname)) continue;
+    out.push(norm.url.toString());
+  }
+  return out;
+}
 
 // → {source, mediaId, urls, br, ext} | null。null 三分支语义归一：未绑/
 // 绑定源无 resolveById 能力/绑定媒体此刻取不出流（含负档命中）——调用方
@@ -39,35 +56,52 @@ async function manualStreamOverride(trackId, { purpose = 'playback', signal = nu
   }
   const provider = PROVIDERS[manual.source];
   if (!provider?.resolveById) return null;
-  const key = `${tid}|${manual.source}|${manual.mediaId}`;
+  const key = `${tid}|${manual.source}|${manual.mediaId}|${purpose}`;
   if (!skipCache) {
     const hit = manualCache.get(key);
     if (hit !== undefined) return hit.neg ? null : hit;
   }
-  try {
-    const r = await provider.resolveById(manual.mediaId, { purpose, signal });
-    // 元素类型过滤：{urls:[null]} 这类脏形态不放进 mint——透传会让
-    // vault 产 't/null' 死链（POST 验流闸下实际不可达，理论面也收掉）；
-    // 空集天然落下方 !urls.length 负档支
-    const urls = (Array.isArray(r?.urls) ? r.urls : (r?.url ? [r.url] : []))
-      .filter(u => typeof u === 'string' && u);
-    if (!urls.length) { manualCache.set(key, { neg: true }); return null; }
-    const out = { source: manual.source, mediaId: manual.mediaId, urls, br: r.br ?? null, ext: r.ext ?? null };
-    manualCache.set(key, out);
-    return out;
-  } catch (e) {
-    if (e?.aborted || signal?.aborted) throw e; // abort 穿透——端点归一 499
-    console.warn(`[manual-stream] ${tid} 绑定媒体 ${manual.source}/${manual.mediaId} 解析失败，原自有源错误照报: ${String(e?.message || e).replace(/[\r\n]+/g, ' ')}`);
-    manualCache.set(key, { neg: true });
-    return null;
+  const gen = currentGen(tid);
+  let gate = !skipCache ? manualInflight.get(key) : null;
+  if (!gate) {
+    const produce = async () => {
+      try {
+        const r = await provider.resolveById(manual.mediaId, { purpose, signal: skipCache ? signal : null });
+        const rawUrls = Array.isArray(r?.urls) ? r.urls : (r?.url ? [r.url] : []);
+        const urls = filterProxyableUrls(rawUrls);
+        if (!urls.length) {
+          if (currentGen(tid) === gen) manualCache.set(key, { neg: true });
+          return null;
+        }
+        const out = { source: manual.source, mediaId: manual.mediaId, urls, br: r.br ?? null, ext: r.ext ?? null };
+        if (currentGen(tid) === gen) manualCache.set(key, out);
+        return out;
+      } catch (e) {
+        if (e?.aborted || (skipCache && signal?.aborted)) throw e;
+        console.warn(`[manual-stream] ${tid} 绑定媒体 ${manual.source}/${manual.mediaId} 解析失败，原自有源错误照报: ${String(e?.message || e).replace(/[\r\n]+/g, ' ')}`);
+        if (currentGen(tid) === gen) manualCache.set(key, { neg: true });
+        return null;
+      }
+    };
+    gate = produce();
+    if (!skipCache) {
+      manualInflight.set(key, gate);
+      gate.finally(() => {
+        if (manualInflight.get(key) === gate) manualInflight.delete(key);
+      });
+    }
   }
+  return awaitWithSignal(gate, signal);
 }
 
-// 绑/解绑即时生效口：清该轨道所有绑定身份的缓存位（负档/旧绑定残档）。
-// 键前缀 `${trackId}|`——| 界符防 id 前缀误配（unlockCache 同款纪律）
+// 绑/解绑即时生效口：递增代际 + 清该轨道所有绑定身份的缓存位与在途单飞
 function forgetManualStream(trackId) {
-  const prefix = `${String(trackId)}|`;
+  const tid = String(trackId);
+  trackGen.set(tid, currentGen(tid) + 1);
+  if (trackGen.size > 1024) trackGen.delete(trackGen.keys().next().value);
+  const prefix = `${tid}|`;
   for (const k of [...manualCache.keys()]) if (k.startsWith(prefix)) manualCache.delete(k);
+  for (const k of [...manualInflight.keys()]) if (k.startsWith(prefix)) manualInflight.delete(k);
 }
 
 module.exports = { manualStreamOverride, forgetManualStream };

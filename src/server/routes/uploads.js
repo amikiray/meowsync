@@ -132,6 +132,8 @@ async function streamRequestBody(c, outputPath, maxBytes) {
   // once 摘除后第二次 error 无监听照样杀进程。errP settle 后再 reject 是 no-op，
   // 监听器常驻只为吸收迟到 error（download-io.js 的 error noop sink 同族先例）
   const errP = new Promise((_, reject) => ws.on('error', reject));
+  // 防止 errP 在 Promise.race 之外 reject 时触发进程级 unhandledRejection
+  errP.catch(() => {});
   const reader = body.getReader();
   let total = 0;
   const cleanup = async () => {
@@ -282,12 +284,8 @@ async function handleUpload(c, { kind, def, ext, filename, songId }) {
     throw httpError(409, '上传区正在清理中，请稍后再试');
   }
 
-  // 新文件就位后再清旧资产：同 kind 换扩展名（.mp3→.flac）会留孤儿；
-  // 删在写后——写失败时旧文件与旧登记行都还是活的有效状态
+  // 记录待清旧资产路径：必须等 DB 更新提交成功后再删，防 DB 异常时新旧资产双失
   const oldPath = existing?.[KIND_PATH_COL[kind]];
-  if (oldPath && oldPath !== outputPath && isUnderDownloadDir(oldPath) && fs.existsSync(oldPath)) {
-    fs.rmSync(oldPath, { force: true });
-  }
 
   const displayName = filename.slice(0, 240).replace(/\.[0-9A-Za-z]{1,8}$/, '') || songId;
   // 曲名/原始文件名/fileSize 只随媒体工件更新——后传的封面/歌词不该把
@@ -302,9 +300,6 @@ async function handleUpload(c, { kind, def, ext, filename, songId }) {
       const updated = downloadTasksRepo.updateTask(existing.id, {
         [KIND_PATH_COL[kind]]: outputPath,
         [KIND_DL_FIELD[kind]]: true,
-        // 接管的不一定是 completed 行（failed/pending 残留也走这路）——不复位
-        // status 会留「文件在盘+flag 置位但 status=failed」的幻影，file 端点
-        // 按 status==='completed' 查直接 404
         status: 'completed',
         progress: 100,
         errorMessage: null,
@@ -312,47 +307,48 @@ async function handleUpload(c, { kind, def, ext, filename, songId }) {
         ...(isMediaKind ? { fileSize: size, songName: displayName } : {}),
         providerData: { ...(existing.providerData || {}), upload: true, ...(isMediaKind ? { originalName: filename.slice(0, 240) } : {}) },
       });
-      // 行在写盘窗口内被并发 DELETE 抹掉：updateTask 对不存在行静默 0 行——
-      // 不校验就 200 假成功+隐形孤儿（外层 catch 统一回收新文件）
       if (!updated) throw httpError(409, '曲目登记行已不存在，请重试');
     } else {
-      let task;
+      // 新建+落路径打包单事务：避免 createTask 成功而 updateTask 抛错遗留 audio_path=NULL 损坏行
+      const { getDb } = require('../db/client');
       try {
-        task = downloadTasksRepo.createTask({
-          playlistId: alive.id,
-          songId,
-          songName: displayName,
-          artist: '',
-          album: null,
-          coverUrl: null,
-          status: 'completed',
-          progress: 100,
-          durationMs: 0,
-          // 资产就位标记：对应 kind 的 download_* 列=1 使行语义=「该工件已在盘」
-          downloadAudio: kind === 'audio',
-          downloadVideo: kind === 'video',
-          downloadCover: kind === 'cover',
-          downloadLyrics: kind === 'lyrics',
-          providerData: { upload: true, originalName: filename.slice(0, 240) },
-        });
+        getDb().transaction(() => {
+          const task = downloadTasksRepo.createTask({
+            playlistId: alive.id,
+            songId,
+            songName: displayName,
+            artist: '',
+            album: null,
+            coverUrl: null,
+            status: 'completed',
+            progress: 100,
+            durationMs: 0,
+            downloadAudio: kind === 'audio',
+            downloadVideo: kind === 'video',
+            downloadCover: kind === 'cover',
+            downloadLyrics: kind === 'lyrics',
+            providerData: { upload: true, originalName: filename.slice(0, 240) },
+          });
+          const stamped = downloadTasksRepo.updateTask(task.id, {
+            [KIND_PATH_COL[kind]]: outputPath, fileSize: size,
+            completedAt: new Date().toISOString(),
+          });
+          if (!stamped) throw httpError(409, '曲目登记行已不存在，请重试');
+        })();
       } catch (e) {
-        // UNIQUE 撞行（窗口内并发插入/墓碑行残留）：回收新文件回落接管
+        if (e?.exposed) throw e;
         if (!/UNIQUE/i.test(e.message || '')) throw e;
         throw httpError(409, '曲目登记冲突，请重试');
       }
-      // stamp 与 createTask 同步相邻——今天撞不上删行窗；仍校验固化不变量
-      //（一旦中间插入 await，行窗口消失假 200 就会复活）
-      const stamped = downloadTasksRepo.updateTask(task.id, {
-        [KIND_PATH_COL[kind]]: outputPath, fileSize: size,
-        // completed_at 参与「最新工件赢」的跨歌单排序——不传则 NULL 沉底，
-        // 同曲多份在盘工件时新上传档会输给旧下载档
-        completedAt: new Date().toISOString(),
-      });
-      if (!stamped) throw httpError(409, '曲目登记行已不存在，请重试');
     }
   } catch (e) {
     fs.rmSync(outputPath, { force: true });
     throw e;
+  }
+
+  // DB 已切向新路径后才清旧扩展名文件（如 .mp3→.flac）
+  if (oldPath && oldPath !== outputPath && isUnderDownloadDir(oldPath) && fs.existsSync(oldPath)) {
+    try { fs.rmSync(oldPath, { force: true }); } catch { /* 留孤儿清扫兜底 */ }
   }
 
   // 不透出服务器绝对路径（toPublicTask 相对化同口径）——客户端只消费 songId。

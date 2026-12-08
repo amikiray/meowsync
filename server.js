@@ -223,7 +223,7 @@ app.onError((err, c) => {
 });
 
 const downloadManager = require('./src/server/services/download-manager');
-const { getDb } = require('./src/server/db/client');
+const { getDb, closeDb } = require('./src/server/db/client');
 
 // 先初始化 DB（迁移 + 崩溃残留状态复位）再开监听——serve() 之后恢复会有一段
 // 窗口期：期间 startQueue 写入的 running 会被 recover 改回 pending，造成状态漂移
@@ -250,6 +250,11 @@ try {
 } catch (error) {
   console.warn('[downloads] 孤儿文件清扫失败:', error?.message || error);
 }
+// 启动 65s 后再补扫一次：崩溃后快速重启（<60s）会因 ORPHAN_GRACE_MS 保护窗
+// 跳过刚留下的多 GB 残片；过窗后带 activePaths 守卫补收一次避免永久占盘
+setTimeout(() => {
+  try { downloadManager.reapOrphanFiles(); } catch { /* 兜底复扫不致命 */ }
+}, 65_000).unref();
 
 // 媒体字节缓存清扫（/audio-proxy 过路落盘档）：启动跑一遍 + 每小时续扫——
 // TTL 过期删、超总量按 lastAccessAt LRU 挤。缓存是优化路径，失败只告警
@@ -283,7 +288,15 @@ const entryFetch = BASE_PATH === '/'
       }
       if (p === BASE_PATH || p.startsWith(`${BASE_PATH}/`)) {
         url.pathname = p.slice(BASE_PATH.length) || '/';
-        return app.fetch(new Request(url, req), ctx);
+        // @hono/node-server 传来的 req 是轻量原型包装器，未覆写 duplex getter；
+        // 直接 new Request(url, req) 会触发 webidl brandCheck 抛 ERR_INVALID_THIS。
+        // 用纯对象构造 RequestInit，仅非 GET/HEAD 携带 body + duplex:'half'
+        const init = { method: req.method, headers: req.headers, signal: req.signal };
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          init.body = req.body;
+          init.duplex = 'half';
+        }
+        return app.fetch(new Request(url, init), ctx);
       }
       return new Response(
         JSON.stringify({ code: 404, message: 'Not Found' }),
@@ -344,7 +357,7 @@ if (!authReady && onAllInterfaces) {
 // access_log/浏览器历史）——字符集判定与 src/composables/useRemoteControl.js
 // 的 tokenSafeForProto 同一份正则需要同步漂移；<20 字符视为强度不足
 // （SETUP_TOKEN 走请求头无字符集约束，只查强度）
-const TOKEN_SAFE_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const { TOKEN_SAFE_RE } = require('./src/shared/limits.js');
 for (const name of ['REMOTE_TOKEN', 'DOWNLOAD_TOKEN']) {
   const v = process.env[name];
   if (v && !TOKEN_SAFE_RE.test(v)) {
@@ -381,7 +394,12 @@ function shutdown(signal) {
     .then(() => downloadManager.shutdownAll())
     .catch(error => console.error('[api] 停止下载队列失败:', error));
 
-  server.close(() => { downloadsDrained.finally(() => process.exit(0)); });
+  server.close(() => {
+    downloadsDrained.finally(() => {
+      closeDb();
+      process.exit(0);
+    });
+  });
   server.closeIdleConnections?.();
   remote?.close?.();
   setTimeout(() => server.closeAllConnections?.(), 3000).unref();

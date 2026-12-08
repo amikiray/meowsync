@@ -9,7 +9,9 @@ const { parseJsonBody } = require('../lib/validate');
 const { authCredentialsBody } = require('../../shared/contracts.js');
 const { rateLimit, rateLimitByKey, refundByKey } = require('../lib/rate-limit');
 const { tokenMatches } = require('../lib/token-eq');
-const { trustProxyEnabled, clientIp } = require('../lib/env');
+const { effectiveProto, clientIp } = require('../lib/env');
+const { basePath } = require('../lib/base-path');
+const { getDb } = require('../db/client');
 // CSRF 判定与 authGate 同一份实现——login/setup/logout 是公开路由，
 // authGate 的写请求 Origin 校验不会覆盖 /auth/*，必须各自显式调用；
 // COOKIE_NAME 同源复用防两处字面量漂移
@@ -25,16 +27,16 @@ const app = new Hono();
 const SESSION_COOKIE_AGE_S = Math.floor(sessionsRepo.ABSOLUTE_TTL_MS / 1000);
 
 function requestIsHttps(c) {
-  if (trustProxyEnabled()) {
-    const fwd = c.req.header('x-forwarded-proto');
-    if (fwd) return fwd.split(',')[0].trim().toLowerCase() === 'https';
-  }
-  return new URL(c.req.url).protocol === 'https:';
+  return effectiveProto(c) === 'https';
+}
+
+function cookiePath() {
+  return basePath();
 }
 
 function setSessionCookie(c, rawToken) {
   setCookie(c, COOKIE_NAME, rawToken, {
-    httpOnly: true, sameSite: 'Lax', path: '/',
+    httpOnly: true, sameSite: 'Lax', path: cookiePath(),
     // Secure 按请求协议动态：自托管常跑 http://局域网，恒 Secure 会让 cookie
     // 根本写不进去；公网经反代 HTTPS 时 TRUST_PROXY 给出真实协议
     secure: requestIsHttps(c),
@@ -83,17 +85,18 @@ app.post('/auth/setup', async (c) => {
     return fail(c, 409, '管理员已存在，请直接登录');
   }
   const passwordHash = await hashPassword(body.password);
-  // 复查必须在 insert 前的同步窗口内——better-sqlite3 调用同步执行，
-  // count→insert 之间不夹 await 才构成真正的原子临界区；
-  // 夹在中间的 hashPassword 是异步的，会让并发 setup 双双越过前置检查
-  if (usersRepo.countUsers() > 0) {
-    return fail(c, 409, '管理员已存在，请直接登录');
-  }
+  // 事务内原子复查+建号（多进程并发 setup 由 SQLite 写锁 + UNIQUE 双重兜底）
   let user;
   try {
-    user = usersRepo.createUser(body.username.trim(), passwordHash, 'admin');
+    user = getDb().transaction(() => {
+      if (usersRepo.countUsers() > 0) return null;
+      return usersRepo.createUser(body.username.trim(), passwordHash, 'admin');
+    })();
   } catch {
     // UNIQUE 冲突——并发 setup 的负方
+    return fail(c, 409, '管理员已存在，请直接登录');
+  }
+  if (!user) {
     return fail(c, 409, '管理员已存在，请直接登录');
   }
   console.log(`[auth] 管理员 '${user.username}' 已创建（首个用户，登录体系启用）`);
@@ -116,7 +119,9 @@ app.post('/auth/login', async (c) => {
   // (ip, 账号) 对上：单 IP 喷错密只会自锁本 IP 对该号的失败预算，
   // 「某账号全局永远无法新登录」的 DoS 不再成立
   const ip = clientIp(c);
-  const acctKey = `auth-login:acct:${ip}:${body.username.trim().toLowerCase()}`;
+  const normUser = body.username.trim().toLowerCase();
+  const acctKey = `auth-login:acct:${ip}:${normUser}`;
+  const globalAcctKey = `auth-login:global-acct:${normUser}`;
   if (!rateLimitByKey(`auth-login:ip:${ip}`, 20, 10 * 60 * 1000)) {
     return fail(c, 429, '尝试太频繁，请 10 分钟后再试');
   }
@@ -135,10 +140,11 @@ app.post('/auth/login', async (c) => {
   const ok = await verifyPassword(body.password, stored);
   if (!user || !ok) {
     console.warn(`[auth] 登录失败 user=${body.username} ip=${ip}`);
-    // 失败才消费 acct+ip 配额（rateLimitByKey 返回 false = 桶已满——
-    // 这次失败不再记账、改答 429）。正确密码永不进本分支：账号锁只闸
-    // 失败路径，对「能验过的人」恒透明——DoS 面被 verify 兜底吃掉
-    return rateLimitByKey(acctKey, 8, 10 * 60 * 1000)
+    // 失败才消费 (ip,acct) 桶与跨 IP 宽松全局账号桶（60/10min 防分布式撞库），
+    // 保持正确密码恒透明不因他人错密自锁
+    const ipAcctOk = rateLimitByKey(acctKey, 8, 10 * 60 * 1000);
+    const globalOk = rateLimitByKey(globalAcctKey, 60, 10 * 60 * 1000);
+    return (ipAcctOk && globalOk)
       ? fail(c, 401, '用户名或密码错误')
       : fail(c, 429, '尝试太频繁，请 10 分钟后再试');
   }
@@ -172,7 +178,7 @@ app.post('/auth/logout', (c) => {
     // 会挂着死会话继续收广播/发控制指令（本端重连时握手自然撞 401 收束）
     revokeConnections({ tokenId: sessionsRepo.tokenId(raw) });
   }
-  deleteCookie(c, COOKIE_NAME, { path: '/' });
+  deleteCookie(c, COOKIE_NAME, { path: cookiePath() });
   c.header('Cache-Control', 'no-store');
   return c.json({ code: 200 });
 });

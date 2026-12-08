@@ -34,10 +34,15 @@ const noteAuthRejected = (source) => {
 // 源一次成功 = 凭据面回春——连败清零。已盖章的不撤销（窗内仍跳过，到期
 // 自然半开）；盖章过期后 streak 未清，复败一次即复盖
 const noteSourceOk = (source) => { streaks.delete(source); };
+// 凭据/代理热改时手动解除对应源的熔断与连败计数，避免新配置仍被旧负缓存挡住 10min
+const resetSource = (source) => {
+  streaks.delete(source);
+  stamped.delete(source);
+};
 // 测试钩：模块级簿跨用例残留会污染断言（_clearOriginalMemo 同款先例）
 const _resetForTest = () => { streaks.clear(); stamped.clear(); };
 
 module.exports = {
-  isOpen, breakerReason, noteAuthRejected, noteSourceOk, _resetForTest,
+  isOpen, breakerReason, noteAuthRejected, noteSourceOk, resetSource, _resetForTest,
   BREAKER_TTL_MS, BREAKER_THRESHOLD, BREAKER_REASON,
 };

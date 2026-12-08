@@ -11,6 +11,7 @@ const { getDb } = require('../../db/client');
 // AI 全否时的标题+时长确定性兜底（./match.js）——期望艺人≠标题署名 +
 // remix/cover 标注的系统性误杀由它接住
 const { pickTitleDurationMatch } = require('./match');
+const { awaitWithSignal } = require('../../lib/stream-resolve-cache');
 
 // 进 prompt 的字段剥换行/方括号/控制符——候选标题/频道名是第三方数据，
 // C0/C1 控制符（ANSI 转义等）原样进日志与 verdict detail 列，一并剥除
@@ -40,6 +41,8 @@ function deleteUnlockVerdictsByPrefix(songId, keyPrefix) {
 //   数组下标，同序才保证搭车者映射回同一个候选
 const DEAD_TTL_MS = 30 * 60 * 1000;
 const REJECT_TTL_MS = 10 * 60 * 1000;
+const DEAD_MAX = 1024;
+const REJECT_MAX = 512;
 
 /**
  * @param {{keyPrefix: string, sourceLabel: string, deleteVerdicts: (sid: string) => any}} opts
@@ -59,14 +62,20 @@ function createAiRank({ keyPrefix, sourceLabel, deleteVerdicts }) {
   const deadCands = new Map();   // deadKey -> {at, n}
   const rejectedAt = new Map();  // String(songId) -> {at, ids: Set<videoId>}
   const inflightRank = new Map();
+  const rankGen = new Map();
+  const getRankGen = (sid) => rankGen.get(sid) || 0;
   const deadKey = (info, cand) => `${info.id}:${cand.videoId}`;
   const isDead = (info, cand) => {
+    if (info?.id == null || !cand?.videoId) return false;
     const d = deadCands.get(deadKey(info, cand));
     return !!d && Date.now() - d.at < DEAD_TTL_MS;
   };
   const markDead = (info, cand) => {
+    if (info?.id == null || !cand?.videoId) return;
     const key = deadKey(info, cand);
     const n = (deadCands.get(key)?.n || 0) + 1;
+    if (deadCands.has(key)) deadCands.delete(key);
+    else if (deadCands.size >= DEAD_MAX) deadCands.delete(deadCands.keys().next().value);
     deadCands.set(key, { at: Date.now(), n });
     if (n >= 2) {
       try {
@@ -150,22 +159,26 @@ function createAiRank({ keyPrefix, sourceLabel, deleteVerdicts }) {
         .finally(() => { if (inflightRank.get(fkey) === p) inflightRank.delete(fkey); });
       inflightRank.set(fkey, p);
     }
-    const ans = await inflightRank.get(fkey);
+    const startGen = getRankGen(sid);
+    let ans = null;
+    try {
+      ans = await awaitWithSignal(inflightRank.get(fkey), signal);
+    } catch {
+      return pass([...approved, ...unjudged, ...dead]);
+    }
     if (signal?.aborted || ans == null) return pass([...approved, ...unjudged, ...dead]);
     if (ans.pick === 0) {
-      // 标题+时长兜底先于全否冷却：AI 在「期望艺人≠标题署名 + remix/cover
-      // 标注」形态上系统性误杀（实锤：aori 原曲 Jeku Remix 配期望艺人 Jeku），
-      // 标题含歌名+时长贴近是确定性证据，与 AI 裁决相左时以规则为准。
-      // 命中不写 rejectedAt——冷却是「AI 拒了别重问」语义，兜底选中说明
-      // AI 判断可疑，下次 resolve 应重评而非冷却吞掉；pickedId 走 resolve
-      // 取流验证成功才落 ok=1 verdict 的既有批准机制
       const fb = pickTitleDurationMatch(unjudged, info);
       if (fb) {
         console.info(`[unlock] ${sid} AI 全否→标题+时长兜底选定 ${cleanField(fb.title)}`);
         return { ordered: [...approved, fb, ...dead], pickedId: fb.videoId };
       }
-      rejectedAt.set(sid, { at: Date.now(), ids: new Set(unjudged.map(c => c.videoId)) });
-      pruneExpired(rejectedAt, REJECT_TTL_MS);
+      if (getRankGen(sid) === startGen) {
+        if (rejectedAt.has(sid)) rejectedAt.delete(sid);
+        else if (rejectedAt.size >= REJECT_MAX) rejectedAt.delete(rejectedAt.keys().next().value);
+        rejectedAt.set(sid, { at: Date.now(), ids: new Set(unjudged.map(c => c.videoId)) });
+        pruneExpired(rejectedAt, REJECT_TTL_MS);
+      }
       console.info(`[unlock] ${sid} AI 判定 ${unjudged.length} 条 ${sourceLabel} 候选均非目标曲`);
       return pass([...approved, ...dead]);
     }
@@ -184,6 +197,8 @@ function createAiRank({ keyPrefix, sourceLabel, deleteVerdicts }) {
   // 代价只是一次 AI 调用。DB 不可用不阻塞重试链。
   function forgetSong(songId) {
     const sid = String(songId);
+    rankGen.set(sid, getRankGen(sid) + 1);
+    if (rankGen.size > 1024) rankGen.delete(rankGen.keys().next().value);
     const prefix = `${sid}:`;
     for (const k of deadCands.keys()) if (k.startsWith(prefix)) deadCands.delete(k);
     rejectedAt.delete(sid);

@@ -83,4 +83,45 @@ function corsOrigins() {
     }).filter(Boolean);
 }
 
-module.exports = { trustProxyEnabled, trustProxyHops, clientIp, clientIpFromHeaders, corsOrigins };
+// 从多值逗号分隔的 X-Forwarded-* 头按 trustProxyHops() 从右定位可信反代写入位：
+// 与 clientIpFromHeaders 严格同源——最左 [0] 可被客户端伪造（如 X-Forwarded-Proto: http），
+// 多跳反代下必须按跳数自右向左取最内层可信代理追加的值；链短于跳数时回落最左（单反代覆写形态）
+function forwardedValueFromHeader(rawHeader) {
+  const hops = trustProxyHops();
+  if (hops <= 0 || !rawHeader) return '';
+  const vals = String(rawHeader).split(',').map(s => s.trim()).filter(Boolean);
+  if (!vals.length) return '';
+  return vals.length >= hops ? vals[vals.length - hops] : vals[0];
+}
+
+function effectiveProto(c) {
+  const fwd = forwardedValueFromHeader(c.req.header('x-forwarded-proto'));
+  if (fwd) return fwd.toLowerCase();
+  try {
+    return new URL(c.req.url).protocol.replace(/:$/, '').toLowerCase();
+  } catch {
+    return 'http';
+  }
+}
+
+function effectiveHostFromHeaders(headers) {
+  const fwd = forwardedValueFromHeader(headers?.['x-forwarded-host']);
+  return fwd || String(headers?.host || '').trim();
+}
+
+function effectiveHost(c) {
+  const fwd = forwardedValueFromHeader(c.req.header('x-forwarded-host'));
+  return fwd || String(c.req.header('host') || '').trim();
+}
+
+module.exports = {
+  trustProxyEnabled,
+  trustProxyHops,
+  clientIp,
+  clientIpFromHeaders,
+  corsOrigins,
+  forwardedValueFromHeader,
+  effectiveProto,
+  effectiveHost,
+  effectiveHostFromHeaders,
+};

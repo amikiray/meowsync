@@ -1,5 +1,5 @@
 const { tokenMatches } = require('../lib/token-eq');
-const { trustProxyEnabled, clientIpFromHeaders } = require('../lib/env');
+const { effectiveHostFromHeaders, clientIpFromHeaders } = require('../lib/env');
 const { rateLimitForIp } = require('../lib/rate-limit');
 const { WebSocketServer } = require('ws');
 // 控制面契约与共享表对齐（src/shared/protocol.js）——controller/host 三端同源
@@ -293,11 +293,7 @@ function attachRemoteControl(server, options = {}) {
     // 可能把 Host 重写为内部地址，此时同源比较应基于 X-Forwarded-Host
     // （浏览器无法设置该头，仅代理想写入，采信是安全的）
     const origin = req.headers.origin;
-    const trustProxy = trustProxyEnabled();
-    const fwdHost = trustProxy
-      ? (req.headers['x-forwarded-host'] || '').split(',')[0].trim()
-      : '';
-    const hostHeader = fwdHost || req.headers.host;
+    const hostHeader = effectiveHostFromHeaders(req.headers);
     // 注意：不能加 allowedOrigins.length > 0 的跳过门——白名单为空时
     // isOriginAllowed 退化为仅同源放行，而不是放开任意站点；否则
     // CORS_ORIGINS 配空（如只有分隔符）会静默关闭整个 Origin 防护，
@@ -455,6 +451,8 @@ function attachRemoteControl(server, options = {}) {
       send(ws, { type: MSG_TYPES.REQUEST_STATE });
 
       ws.on('message', (data) => {
+        // 被顶替或正在 CLOSING 的旧 host 不得再处理消息（防 5s/30s CLOSING 窗覆写 lastState）
+        if (ws !== hostSocket || ws.readyState !== ws.OPEN) return;
         if (!allowMessage(ws, HOST_MSG_PER_SEC)) {
           ws.close(1008, 'rate limited');
           return;
@@ -473,9 +471,10 @@ function attachRemoteControl(server, options = {}) {
           // 客户端照样有画面，不至于全量丢帧静默断更
           let str = JSON.stringify({ type: MSG_TYPES.STATE_UPDATE, payload });
           // 封顶按线上字节量（str.length 把中文按 1 计——UTF-8 实际占 3B，
-          // CJK 歌名队列会钻出 ~3x 上限）
+          // CJK 歌名队列会钻出 ~3x 上限）；必须用 Math.floor，否则 length===1
+          // 时 Math.ceil(1/2)===1 死循环
           while (Buffer.byteLength(str) > MAX_STATE_BYTES && payload.queue?.length) {
-            payload.queue = payload.queue.slice(0, Math.ceil(payload.queue.length / 2));
+            payload.queue = payload.queue.slice(0, Math.floor(payload.queue.length / 2));
             if (payload.queueIndex >= payload.queue.length) payload.queueIndex = -1;
             str = JSON.stringify({ type: MSG_TYPES.STATE_UPDATE, payload });
           }
@@ -519,6 +518,8 @@ function attachRemoteControl(server, options = {}) {
       }
 
       ws.on('message', (data) => {
+        // 已吊销/正在关闭的 controller 在 CLOSING 窗口内不再转发控制指令
+        if (ws.readyState !== ws.OPEN) return;
         if (!allowMessage(ws, CONTROLLER_MSG_PER_SEC)) {
           ws.close(1008, 'rate limited');
           return;
@@ -557,11 +558,19 @@ function attachRemoteControl(server, options = {}) {
  * 仍赖着的半截连接交给心跳 isAlive 兜底 terminate
  */
 function revokeConnections({ userId, tokenId } = {}) {
-  const all = hostSocket ? [hostSocket, ...controllers] : [...controllers];
+  // 覆盖全部活跃/排空中的 hostSockets 与 controllers，避免仅扫单个 hostSocket 漏掉候补连接
+  const all = new Set([...hostSockets, ...controllers]);
+  if (hostSocket) all.add(hostSocket);
   for (const ws of all) {
     if ((tokenId && ws.sessionTokenId === tokenId)
       || (userId != null && ws.sessionUserId === userId)) {
       try { ws.close(1008, 'session revoked'); } catch { /* 已在关闭中 */ }
+      // 对端不回 Close 帧时 ws 内部 closeTimeout 长达 30s；挂 3s 强拆兜底
+      setTimeout(() => {
+        if (ws.readyState !== ws.CLOSED) {
+          try { ws.terminate(); } catch { /* 已断 */ }
+        }
+      }, 3000).unref();
     }
   }
 }

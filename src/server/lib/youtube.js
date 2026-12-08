@@ -13,6 +13,8 @@ const { effectiveValue } = require('./settings');
 // YT 出站代理（YT_PROXY）：ytDispatcher() 懒建共享——配了就把
 // youtube.com/youtubei 出口全部换道，未配挂共享直连兜底 Agent
 const { ytDispatcher } = require('./yt-proxy');
+const { awaitWithSignal } = require('./stream-resolve-cache');
+const sourceHealth = require('../services/unlock/health');
 const YT_TIMEOUT_MS = 15000;
 const INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 const INNERTUBE_CLIENTS = [
@@ -99,12 +101,9 @@ const freshVisitorData = () =>
 // 「必须带凭据」的消费方（VISIONOS/LOGIN_REQUIRED 重试）统一走这里——
 // 新鲜度判断集中在这一个入口，别处裸读缓存会把过期凭据无限期发出去
 async function getVisitorData(extraSignal) {
+  if (extraSignal?.aborted) throw new Error('aborted');
   if (freshVisitorData()) return visitorDataCache;
   if (Date.now() - visitorDataFailAt < VISITOR_FAIL_TTL_MS) return null;
-  // 单飞：冷缓存并发（VISIONOS 升级/LOGIN_REQUIRED 重试各源同时触发）
-  // 共享一次首页抓取。共享 promise 不带调用方 signal——首调用方断连
-  // 不该让搭车者陪绑（unlock.js inflightRank 同款先例）；抓取自身只挂
-  // 内部超时。搭车者用自己 signal 决定吃不吃结果
   if (!visitorDataInflight) {
     visitorDataInflight = (async () => {
       try {
@@ -113,7 +112,10 @@ async function getVisitorData(extraSignal) {
           signal: AbortSignal.timeout(YT_TIMEOUT_MS),
           ...ytFetchOpts(),
         });
-        if (!res.ok) throw new Error(`visitorData 抓取 HTTP ${res.status}`);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          throw new Error(`visitorData 抓取 HTTP ${res.status}`);
+        }
         const html = await res.text();
         const m = html.match(/"VISITOR_DATA":"([^"]+)"/);
         if (!m) throw new Error('visitorData 提取失败');
@@ -121,16 +123,13 @@ async function getVisitorData(extraSignal) {
         visitorDataAt = Date.now();
         return visitorDataCache;
       } catch (e) {
-        // 内部超时/上游失败才盖负缓存章——调用方 abort 根本到不了这里
         visitorDataFailAt = Date.now();
         console.warn('[youtube] visitorData 抓取失败:', e.message, ...(e.cause?.code ? [e.cause.code] : []));
         return null;
       }
     })().finally(() => { visitorDataInflight = null; });
   }
-  const vd = await visitorDataInflight;
-  // 等待期间调用方断连：abort 穿透语义与旧版一致（fetchPlayerWith 上层
-  // 靠 throw 判取消）。已作废的结果照常回填缓存——下一调用方仍受益
+  const vd = await awaitWithSignal(visitorDataInflight, extraSignal);
   if (extraSignal?.aborted) throw new Error('aborted');
   return vd;
 }
@@ -231,11 +230,19 @@ const AUTH_FAIL_THRESHOLD = 3;
 const AUTH_FAIL_TTL_MS = 10 * 60e3;
 let authFailStreak = 0;   // 连续凭据被拒计数——成功即清零（连败语义）
 let authFailUntil = 0;    // 负缓存截止戳
+let authFailCookieSnap = ''; // 绑定对应 cookie 快照：热换新 cookie 立即清零负缓存与源熔断
 
-// 认证档排头、匿名档殿后的轮替链拼装：负缓存窗内跳过认证档——
-// ytAuthForms() 在 cookie 未配时本就回空，匿名口径与旧版逐字节同
-const formsWithAuth = (anonForms) =>
-  (Date.now() < authFailUntil ? anonForms : [...ytAuthForms(), ...anonForms]);
+// 认证档排头、匿名档殿后的轮替链拼装：检测 cookie 变更即清负缓存与源熔断
+const formsWithAuth = (anonForms) => {
+  const curCookie = ytCookie();
+  if (curCookie !== authFailCookieSnap) {
+    authFailCookieSnap = curCookie;
+    authFailStreak = 0;
+    authFailUntil = 0;
+    if (curCookie) sourceHealth.resetSource('youtube');
+  }
+  return Date.now() < authFailUntil ? anonForms : [...ytAuthForms(), ...anonForms];
+};
 
 // 认证档一次成功：cookie 有效——连败清零（恢复期内已转匿名，成功说明
 // 凭据回春/重配，立即撤负缓存语义回认证排头）
@@ -292,6 +299,7 @@ async function fetchPlayerWith(videoId, extraSignal, clientName) {
           ...ytFetchOpts(),
         });
         if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
           const err = new Error(`innertube HTTP ${res.status}`);
           // 401/403 是凭据被拒的明确信号——认证档记账靠它，匿名档挂上无害
           if (res.status === 401 || res.status === 403) err.authRejected = true;
@@ -657,7 +665,9 @@ const videoItemOf = (v) => {
     title: rendererText(v.title),
     owner: rendererText(v.ownerText) || rendererText(v.shortBylineText),
     durationSec: Number.isFinite(ls) && ls > 0 ? ls
-      : (lt ? lt.split(':').reduce((s, p) => s * 60 + (+p || 0), 0) : null),
+      : (lt && /^\d{1,2}(?::\d{2}){1,2}$/.test(lt.trim())
+        ? lt.trim().split(':').reduce((s, p) => s * 60 + parseInt(p, 10), 0)
+        : null),
     ...(channelId ? { channelId } : {}),
     ...(publishedTimeText ? { publishedTimeText } : {}),
   };
@@ -734,6 +744,7 @@ async function innertubePost(endpoint, anonForms, fields, extraSignal, parseBody
         ...ytFetchOpts(),
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         const err = new Error(`innertube ${endpoint} HTTP ${res.status}`);
         // 401/403 是凭据被拒的明确信号——认证档记账靠它，匿名档挂上无害
         if (res.status === 401 || res.status === 403) err.authRejected = true;
@@ -787,8 +798,8 @@ async function innertubeSearch(keyword, opts, legacyLimit) {
     ? opts
     : { signal: opts ?? null, limit: legacyLimit ?? 5, legacy: true };
   const { signal: extraSignal, limit = 5, continuation = null } = o;
-  const seen = new Set(); // 同 videoId 会在主结果与相关推荐栏重复出现——去重防重复打 player
   const parseBody = (body) => {
+    const seen = new Set();
     const items = [];
     let next = null;    // 哨兵槽 token（明确分页语境，优先）
     let nextAlt = null; // 容器槽 token 兜底（哨兵未命中才启用）
@@ -1299,8 +1310,8 @@ async function fetchRdPlaylistPanel({ listId, extraSignal }) {
 // 共用段）
 const WATCH_NEXT_CAP = 40;  // 收集帽：related 常态 ~20 条，病理回包防膨胀
 async function fetchWatchNext(videoId, extraSignal) {
-  const seen = new Set();
   const parseBody = (body) => {
+    const seen = new Set();
     const items = [];
     let mixPlaylistId = null;
     const walk = (node) => {
@@ -1358,12 +1369,10 @@ async function fetchWatchNext(videoId, extraSignal) {
         }
       }
     };
-    findScope(body?.contents);
-    for (const r of scopeRoots) walk(r);
-    // 有效 videoId 恒有相关条——四根全空按空壳轮转（与 search 同口径）；
-    // 结构在位但零条目（私享/下架稿的退化页）按空表交回
     const roots = [body?.contents, body?.onResponseReceivedActions,
       body?.onResponseReceivedEndpoints, body?.continuationContents];
+    for (const root of roots) findScope(root);
+    for (const r of scopeRoots) walk(r);
     if (!items.length && !roots.some(Boolean)) {
       throw new Error('watch next 空壳响应（无相关条目/风控）');
     }
@@ -1389,7 +1398,10 @@ async function ytSuggest(q, extraSignal) {
     signal: timedSignal(extraSignal, 5000), // typeahead 语义：5s 预算
     ...ytFetchOpts(),
   });
-  if (!res.ok) throw new Error(`yt suggest HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`yt suggest HTTP ${res.status}`);
+  }
   const j = await res.json().catch(() => null);
   if (extraSignal?.aborted) throw new Error('aborted');
   // 契约 [q,[suggestions…]]——JSONP 壳/非数组载荷防御性归空

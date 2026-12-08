@@ -49,6 +49,7 @@ COPY --from=frontend /app/dist ./dist
 COPY package.json server.js ./
 COPY src/server ./src/server
 COPY src/shared ./src/shared
+COPY scripts/reset-password.mjs ./scripts/reset-password.mjs
 
 # 非 root 运行；/app/data 存放 SQLite 与下载文件（compose 挂载 ./data 持久化）
 RUN addgroup -g 1001 -S nodejs \

@@ -30,14 +30,21 @@ function promptPassword() {
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
     const origWrite = rl._writeToOutput;
-    rl._writeToOutput = function (s) { if (rl.stdoutMuted) rl.output.write('*'); else origWrite.call(rl, s); };
-    rl.stdoutMuted = true;
+    rl._writeToOutput = function (s) {
+      if (!rl.stdoutMuted) {
+        origWrite.call(rl, s);
+      } else if (s && !/[\r\n\x00-\x1f\x7f]/.test(s)) {
+        rl.output.write('*');
+      }
+    };
     rl.question('新密码: ', (answer) => {
       rl.stdoutMuted = false;
       rl.close();
       process.stdout.write('\n');
       resolve(answer);
     });
+    // 在提示语输出后再开启 mute，避免 '新密码: ' 本身被遮成 '*'
+    rl.stdoutMuted = true;
   });
 }
 

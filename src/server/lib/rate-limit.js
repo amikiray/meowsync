@@ -39,22 +39,37 @@ function rateLimit(c, key, limit) {
   return rateLimitForIp(key, clientIp(c), limit);
 }
 
+// 按命名空间隔离的按键限流表：避免随机用户名（auth-login:acct:*）灌满 5000 槽后
+// 把合法新 IP 的登录桶（auth-login:ip:*）一并满容拒新锁死 10 分钟
+const namespacedKeyBuckets = new Map();
+function getKeyBucketMap(key) {
+  const parts = String(key).split(':');
+  const ns = parts.length >= 2 ? `${parts[0]}:${parts[1]}` : parts[0];
+  let map = namespacedKeyBuckets.get(ns);
+  if (!map) {
+    map = new Map();
+    namespacedKeyBuckets.set(ns, map);
+  }
+  return map;
+}
+
 // 不带 IP 的按键限流：登录接口的 per-account 桶——防「换 IP 轮喷同一账号」
 // 绕过 per-IP 限流。windowMs 可配（登录桶要分钟级窗，不只 60s）。
 // 满容清扫按每桶自身窗口判定存活——绝不用别的路由的窗口套这张表
 function rateLimitByKey(key, limit, windowMs = 60000) {
+  const map = getKeyBucketMap(key);
   const now = Date.now();
-  const entry = keyBuckets.get(key);
+  const entry = map.get(key);
   const hits = (entry ? entry.hits : []).filter(t => now - t < windowMs);
   if (hits.length >= limit) return false;
   hits.push(now);
-  if (!entry && keyBuckets.size >= MAX_BUCKETS) {
-    for (const [k, v] of keyBuckets) {
-      if (!v.hits.some(t => now - t < v.windowMs)) keyBuckets.delete(k);
+  if (!entry && map.size >= MAX_BUCKETS) {
+    for (const [k, v] of map) {
+      if (!v.hits.some(t => now - t < v.windowMs)) map.delete(k);
     }
-    if (keyBuckets.size >= MAX_BUCKETS) return false; // 满容拒新：洪泛的随机 key 全部自限
+    if (map.size >= MAX_BUCKETS) return false; // 满容拒新：洪泛的随机 key 全部自限
   }
-  keyBuckets.set(key, { hits, windowMs });
+  map.set(key, { hits, windowMs });
   return true;
 }
 
@@ -63,7 +78,8 @@ function rateLimitByKey(key, limit, windowMs = 60000) {
 // 合法用户 8 次登录即自锁」；只退 acct 桶，IP 桶保持全量计数（20/10min
 // 对单人是宽上限）
 function refundByKey(key) {
-  const entry = keyBuckets.get(key);
+  const map = getKeyBucketMap(key);
+  const entry = map.get(key);
   if (!entry || !entry.hits.length) return;
   entry.hits.pop();
 }

@@ -108,14 +108,11 @@ async function resolveBiliLink(input, extraSignal) {
   };
   const direct = pick(s);
   if (direct) return direct;
-  // 裸短链补协议头（b23.tv/xxx 无 scheme 时 new URL 抛错直接拒）——
-  // bilibili.com 域名内容 pick 已先行命中，进循环的只有待跳转短链
-  let href = /^https?:\/\//i.test(s) ? s : (/^(?:[a-z0-9-]+\.)?(?:b23\.tv|bili2233\.cn)\//i.test(s) ? `https://${s}` : null);
-  // 包裹文本抽取：B 站 App 分享常态形态「【标题】 https://b23.tv/xxx
-  // 快来围观」整串不是合法 URL——抽内嵌短链段入跳解；[A-Za-z0-9]+
-  // 界内截断防中文尾随截坏链接。可选单子域段捕获（sub.b23.tv/
-  // m.bili2233.cn）——子域经 isBiliLinkHost 白名单照过，保留前缀才解
-  // 的是用户贴的那条路径而非 apex。/bilibili/resolve 顶栏导入同向收益
+  // 优先剥除尾随分享文案（如 "https://b23.tv/abc123 快来围观"）
+  const firstToken = s.split(/\s+/)[0];
+  let href = /^https?:\/\//i.test(firstToken)
+    ? firstToken
+    : (/^(?:[a-z0-9-]+\.)?(?:b23\.tv|bili2233\.cn)\//i.test(firstToken) ? `https://${firstToken}` : null);
   if (!href) {
     const m = s.match(/(https?:\/\/)?(?:[a-z0-9-]+\.)?(?:b23\.tv|bili2233\.cn)\/[A-Za-z0-9]+/i);
     if (m) href = `https://${m[0].replace(/^https?:\/\//i, '')}`;
@@ -159,6 +156,11 @@ async function resolveBiliLink(input, extraSignal) {
       dispatcher.destroy().catch(() => {});
     }
   }
+  // 末跳 302 落地 URL 再判一次 pick，修复 off-by-one 丢弃第 4 跳落地点
+  const finalChecked = normalizeOutboundUrl(href);
+  if (finalChecked.ok && isBiliLinkHost(finalChecked.url.hostname)) {
+    return pick(finalChecked.url.href);
+  }
   return null;
 }
 
@@ -173,13 +175,28 @@ async function parseBvid(input, extraSignal) {
 async function biliFetch(path, extraSignal) {
   const res = await fetch(`https://api.bilibili.com${path}`, {
     headers: biliHeadersFor(Number(path.match(/[?&]fnval=(\d+)/)?.[1]) || 4048),
+    redirect: 'manual',
     signal: extraSignal
       ? AbortSignal.any([AbortSignal.timeout(BILI_TIMEOUT_MS), extraSignal])
       : AbortSignal.timeout(BILI_TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`bilibili ${path.split('?')[0]} HTTP ${res.status}`);
-  const body = await res.json();
-  if (body.code !== 0) throw new Error(`bilibili ${path.split('?')[0]} code=${body.code} ${body.message || ''}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    const err = new Error(`bilibili ${path.split('?')[0]} HTTP ${res.status}`);
+    err.httpStatus = res.status;
+    throw err;
+  }
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error(`bilibili ${path.split('?')[0]} 非 JSON 响应`);
+  }
+  if (body.code !== 0) {
+    const err = new Error(`bilibili ${path.split('?')[0]} code=${body.code} ${body.message || ''}`);
+    err.bizCode = body.code;
+    throw err;
+  }
   return body.data;
 }
 
@@ -220,10 +237,15 @@ async function biliFetch(path, extraSignal) {
 // 「解析失败」抛
 function evalPiniaIsland(html, { timeoutMs = 3000 } = {}) {
   const s = String(html || '');
-  const anchor = 'window.__pinia';
-  const i = s.indexOf(anchor);
-  if (i < 0) return null;
-  const eq = s.indexOf('=', i + anchor.length);
+  // 优先匹配 <script> 内赋值，防搜索词包含 "window.__pinia" 反射在 <title>/<meta> 里打坏定位
+  const sm = /<script[^>]*>\s*window\.__pinia\s*=/i.exec(s);
+  let eq = sm ? sm.index + sm[0].length - 1 : -1;
+  if (eq < 0) {
+    const anchor = 'window.__pinia';
+    const i = s.indexOf(anchor);
+    if (i < 0) return null;
+    eq = s.indexOf('=', i + anchor.length);
+  }
   const end = eq < 0 ? -1 : s.indexOf('</script>', eq);
   if (eq < 0 || end < 0) return null;
   // 尾分号剥掉再包圆括号——裸对象字面量会被当块语句误解析（{a:1} 读成
@@ -567,11 +589,15 @@ async function resolveBiliPlayurl({ bvid, cid, page = 1, signal, fnval = 4048, q
   try {
     return await playurlOf(useCid);
   } catch (e) {
-    // cid 过期自愈：只对「调用方传了合法数字 cid」自愈——本来就没有 cid 的
-    // 输入重查 view 也只会得到同一个值，再试是浪费一跳
-    if (!/^\d+$/.test(String(cid || ''))) throw e;
+    // 已取消、风控墙（-352/-412/-799）或调用方本未传显式 cid 时不放大 2× 请求
+    if (signal?.aborted || e?.aborted || [-352, -412, -799].includes(e?.bizCode)
+      || !/^\d+$/.test(String(cid || ''))) {
+      throw e;
+    }
     const view = await biliFetch(`/x/web-interface/view?bvid=${bvid}`, signal);
-    return await playurlOf(pickCidFromView(view, page));
+    const freshCid = pickCidFromView(view, page);
+    if (String(freshCid) === String(useCid)) throw e;
+    return await playurlOf(freshCid);
   }
 }
 

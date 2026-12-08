@@ -17,11 +17,12 @@ const app = new Hono();
 // 重定向手工跟随上限：每跳重跑「归一化→白名单→公网 IP」全链，落非白名单域
 // 即 403——本端点永不充当开放重定向器/通用 fetch
 const MAX_REDIRECTS = 3;
-// 图片是小对象：双层体积闸（头侧早拒 + 流侧兜底）卡住即断，8MiB 对封面宽裕
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-// 超时仅覆盖连接+响应头阶段（与 proxy.js 同姿态）：拿到响应头即 clear，
-// body 传输停滞由体积闸上界 + undici bodyTimeout + 客户端 abort 兜底
 const UPSTREAM_TIMEOUT_MS = 10000;
+// 读体总时长上限 + 全局在飞缓冲并发上限：防慢速滴流长占连接与 8MiB×N 并发内存尖峰
+const BODY_READ_TIMEOUT_MS = 25000;
+const MAX_CONCURRENT_IMG_READS = 32;
+let activeImgReads = 0;
 // 成功响应显式声明可缓存：内容对 URL 唯一确定、不含会话私有数据——
 // 压住 authGate 会话态缺省补的 no-store（它只在 header 缺席时补）
 const CACHE_POLICY = 'public, max-age=86400';
@@ -39,11 +40,17 @@ const failJson = (c, status, message) =>
 // 有界读体：头侧 content-length 可谎报/缺省（chunked），流侧逐块累计超界即
 // cancel 断流。全量缓冲换「响应头发出后不再翻供」的确定性——不边下边发。
 // 返回 {state:'ok',buffer} / {state:'too-large'} / {state:'interrupted'}
-async function readBoundedBody(stream, max) {
+async function readBoundedBody(stream, max, timeoutMs = BODY_READ_TIMEOUT_MS) {
   if (!stream) return { state: 'ok', buffer: new Uint8Array(0) };
   const reader = stream.getReader();
   const chunks = [];
   let total = 0;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    reader.cancel().catch(() => {});
+  }, timeoutMs);
+  timer.unref?.();
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -55,8 +62,12 @@ async function readBoundedBody(stream, max) {
       }
       chunks.push(value);
     }
+    if (timedOut) return { state: 'timeout' };
   } catch {
-    return { state: 'interrupted' };
+    return { state: timedOut ? 'timeout' : 'interrupted' };
+  } finally {
+    clearTimeout(timer);
+    reader.releaseLock?.();
   }
   const buffer = new Uint8Array(total);
   let offset = 0;
@@ -141,11 +152,19 @@ app.get('/img-proxy', async (c) => {
     // 代理是一次性转发，空闲 socket 1s 后自关，pin 表随 agent GC。
     // viaProxy = 共享 ProxyAgent（跨请求缓存资产，错误路径不 destroy）；
     // null = 直连道：本跳自建一次性 guarded Agent，fetch 抛错即毁
+    let tempDispatcher = null;
+    const closeTempDispatcher = () => {
+      if (!tempDispatcher) return;
+      const d = tempDispatcher;
+      tempDispatcher = null;
+      d.close().catch(() => {});
+    };
     const fetchOnce = async (viaProxy) => {
       const dispatcher = viaProxy || new Agent({
         connect: { lookup: makeGuardedLookup() },
         keepAliveTimeout: 1000,
       });
+      if (!viaProxy) tempDispatcher = dispatcher;
       try {
         return await fetch(targetUrl, {
           method: 'GET',
@@ -155,7 +174,10 @@ app.get('/img-proxy', async (c) => {
           dispatcher,
         });
       } catch (e) {
-        if (!viaProxy) dispatcher.destroy().catch(() => {});
+        if (!viaProxy) {
+          tempDispatcher = null;
+          dispatcher.destroy().catch(() => {});
+        }
         throw e;
       }
     };
@@ -193,6 +215,7 @@ app.get('/img-proxy', async (c) => {
     // 304 直通：空体 + 同款 Cache-Control——条件请求的校验结果原样回客户端
     if (upstream.status === 304) {
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       return c.body(null, 304, { 'Cache-Control': CACHE_POLICY });
     }
 
@@ -200,6 +223,7 @@ app.get('/img-proxy', async (c) => {
     if (upstream.status >= 300 && upstream.status < 400) {
       // cancel 释放 keep-alive 连接；流已出错时 cancel 会 reject，吞掉
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       if (!location) {
         return failJson(c, 502, 'upstream redirect without location');
       }
@@ -217,6 +241,7 @@ app.get('/img-proxy', async (c) => {
     if (upstream.status >= 400) {
       const status = upstream.status;
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       return c.body(null, status, { 'Cache-Control': 'no-store' });
     }
 
@@ -227,6 +252,7 @@ app.get('/img-proxy', async (c) => {
     const mime = (contentType || '').split(';', 1)[0].trim().toLowerCase();
     if (!mime.startsWith('image/') || mime === 'image/svg+xml') {
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       return failJson(c, 502, 'upstream not an image');
     }
 
@@ -234,13 +260,29 @@ app.get('/img-proxy', async (c) => {
     const declared = Number(upstream.headers.get('content-length'));
     if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
       upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
       return failJson(c, 502, 'image too large');
     }
 
-    // 体积闸·流侧：无 content-length 或谎报小值时兜底，超界断流
-    const result = await readBoundedBody(upstream.body, MAX_IMAGE_BYTES);
+    if (activeImgReads >= MAX_CONCURRENT_IMG_READS) {
+      upstream.body?.cancel().catch(() => {});
+      closeTempDispatcher();
+      return failJson(c, 503, 'server busy');
+    }
+    activeImgReads++;
+    let result;
+    try {
+      // 体积闸·流侧：无 content-length 或谎报小值时兜底，超界或超时断流
+      result = await readBoundedBody(upstream.body, MAX_IMAGE_BYTES);
+    } finally {
+      activeImgReads--;
+      closeTempDispatcher();
+    }
     if (result.state === 'too-large') {
       return failJson(c, 502, 'image too large');
+    }
+    if (result.state === 'timeout') {
+      return failJson(c, 504, 'upstream timeout');
     }
     if (result.state === 'interrupted') {
       if (c.req.raw.signal?.aborted) return c.body(null, 499);

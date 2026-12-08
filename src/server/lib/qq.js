@@ -21,7 +21,7 @@ const QQ_TIMEOUT_MS = 15000;
 const { qqCookieOverride, persistRenewedQqCookie } = require('./settings');
 // 按值去重——覆盖热改后新坏值要重新告警，同一坏值不重复刷日志
 let cookieWarned = '';
-function qqCookie() {
+function readQqCookieRaw() {
   const raw = (qqCookieOverride() || process.env.NEW_QQ_COOKIE || process.env.QQ_COOKIE || '').trim();
   if (!raw) return '';
   const ascii = raw.replace(/[^\x20-\x7e]/g, '');
@@ -29,9 +29,14 @@ function qqCookie() {
     cookieWarned = raw;
     console.warn('[qq] QQ_COOKIE 含控制字符/非 ASCII，已剔除——cookie 值应为纯 ASCII');
   }
-  maybeRenewQqCookie(ascii);
   return ascii;
 }
+function qqCookie() {
+  const ascii = readQqCookieRaw();
+  if (ascii) maybeRenewQqCookie(ascii);
+  return ascii;
+}
+// 懒触发续期（10min 同 cookie 冷却防频控）
 const hasQqCookie = () => Boolean(qqCookie());
 
 // musickey_createtime + 3d（秒）是 qm_keyst 生命周期（unm 同款口径）；
@@ -43,6 +48,7 @@ const QQ_RENEW_WINDOW_SEC = 600;
 const QQ_RENEW_COOLDOWN_MS = 10 * 60 * 1000;
 let renewalInflight = null;
 let lastRenewAttemptAt = 0;
+let lastRenewCookie = '';
 
 // LoginServer/Login 用 refresh_token 换新 musickey，回写 NEW_QQ_COOKIE。
 // 只在 qqCookie() 里惰性触发——读 cookie 的请求自然带上续期检查。
@@ -135,7 +141,8 @@ async function renewQqCookie(cookie) {
 // cookie 视为「需要续期」，直接发起
 function maybeRenewQqCookie(cookie) {
   if (renewalInflight || !cookie) return;
-  if (Date.now() - lastRenewAttemptAt < QQ_RENEW_COOLDOWN_MS) return;
+  // 冷却按 cookie 值绑定：热粘贴新 cookie 时立即解锁续期，不吃旧 cookie 的 10min 冷却
+  if (cookie === lastRenewCookie && Date.now() - lastRenewAttemptAt < QQ_RENEW_COOLDOWN_MS) return;
   const created = parseInt(cookieVal(cookie, 'musickey_createtime'), 10)
     || parseInt(cookieVal(cookie, 'psrf_musickey_createtime'), 10);
   const hasRefresh = cookieVal(cookie, 'psrf_qqrefresh_token')
@@ -143,6 +150,7 @@ function maybeRenewQqCookie(cookie) {
   if (!created && !hasRefresh) return;
   if (created && created + QQ_KEY_LIFETIME_SEC - Date.now() / 1000 >= QQ_RENEW_WINDOW_SEC) return;
   lastRenewAttemptAt = Date.now();
+  lastRenewCookie = cookie;
   // .catch 兜住提取段理论上的同步抛——finally 链保留 rejection 会成 unhandled
   renewalInflight = renewQqCookie(cookie)
     .catch(() => {})
@@ -158,9 +166,15 @@ function cookieVal(cookie, name) {
   try { return decodeURIComponent(m[1]); } catch { return m[1]; }  // 残缺 %xx 不崩进程
 }
 const qqUin = (cookie) => {
-  const raw = cookieVal(cookie, 'uin') || cookieVal(cookie, 'wxuin') || cookieVal(cookie, 'p_luin');
-  const digits = raw.replace(/^o0*/, '');
-  return /^\d+$/.test(digits) ? digits : '';
+  // 依次检查 uin / wxuin / p_luin：浏览器微信登录 Cookie 常残留匿名占位 uin=o0 或 uin=0，
+  // 不可被占位值短路跳过真实 wxuin
+  for (const key of ['uin', 'wxuin', 'p_luin']) {
+    const raw = cookieVal(cookie, key);
+    if (!raw) continue;
+    const digits = raw.replace(/^o0*/, '');
+    if (/^[1-9]\d*$/.test(digits)) return digits;
+  }
+  return '';
 };
 const qqKey = (cookie) => cookieVal(cookie, 'qm_keyst') || cookieVal(cookie, 'qqmusic_key');
 
@@ -230,7 +244,10 @@ async function musicu(module, method, param, extraSignal, reqKey = 'req_0', cook
     body: bodyStr,
     signal: timedSignal(extraSignal),
   });
-  if (!res.ok) throw new Error(`qq musicu ${module} HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`qq musicu ${module} HTTP ${res.status}`);
+  }
   const body = await res.json();
   const node = body?.[reqKey];
   // 风控信号：code=2001 + feedbackURL 要求登录——同一 body 换签名通道重试。
@@ -256,13 +273,16 @@ async function musicu(module, method, param, extraSignal, reqKey = 'req_0', cook
 // 旧式 fcg GET（歌单/歌词/单曲详情仍走这批端点，Referer 是硬门槛）；
 // 调用方 URL 里的 g_tk= 占位统一按本次 cookie 快照重写（登录态校验一致性）。
 // host/headers 可覆写：shc.y.qq.com 是移动端 H5 口径兜底宿主（配移动 UA）
-async function fcg(path, extraSignal, { host = 'c.y.qq.com', headers } = {}) {
-  const cookie = qqCookie();
+async function fcg(path, extraSignal, { host = 'c.y.qq.com', headers, cookie: cookieOverride } = {}) {
+  const cookie = cookieOverride !== undefined ? cookieOverride : qqCookie();
   const res = await fetch(`https://${host}${path.replace(/g_tk=\d+/, `g_tk=${gtkOf(qqKey(cookie))}`)}`, {
     headers: headers || qqHeaders(cookie),
     signal: timedSignal(extraSignal),
   });
-  if (!res.ok) throw new Error(`qq fcg ${path.split('?')[0]} HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`qq fcg ${path.split('?')[0]} HTTP ${res.status}`);
+  }
   return res.json();
 }
 
@@ -328,18 +348,19 @@ async function getStreamCandidates(mid, mediaMid, ladder, extraSignal) {
   const sipPool = [...sips, ...QQ_FIXED_SIPS];
   const infos = Array.isArray(data?.midurlinfo) ? data.midurlinfo : [];
   return infos.map((info, i) => {
-    const filename = info?.filename || names[i];
-    // tier 按返回 filename 的前缀反查——上游若重排/丢档，位置映射会标错档
-    // （影响下游扩展名选择：mp3 字节落 .flac）
+    const filename = String(info?.filename || names[i] || '');
     const tier = Object.keys(QUALITY_TIERS).find(t => filename.startsWith(QUALITY_TIERS[t].prefix)) || ladder[i];
-    // purl 的 uin 参数不参与鉴权（vkey 已绑 uin+IP；UNM 多年写死 uin=0 实证）——
-    // 脱敏掉登录态 uin，防它经代理 URL/日志外泄
     const purl = (info?.purl || info?.wifiurl || '').replace(/([?&])uin=\d+/g, '$1uin=0');
+    const urls = purl
+      ? sipPool.map(s => {
+          try { return new URL(purl, s.endsWith('/') ? s : `${s}/`).toString(); }
+          catch { return ''; }
+        }).filter(Boolean)
+      : [];
     return {
       tier, purl, filename,
       result: info?.result ?? data?.retcode,
-      // purl 已含 filename+vkey+guid 完整 query，直接拼 sip
-      urls: purl ? sipPool.map(s => s + purl) : [],
+      urls,
     };
   });
 }
@@ -566,10 +587,13 @@ async function getPlaylist(disstid, extraSignal, maxTracks = 1000) {
       throw e;  // 路由层据此回 499——客户端断连不该被报成 404「歌单不存在」
     }
     const cookie = qqCookie();
-    const body = await fcg(`/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=${encodeURIComponent(disstid)}&song_begin=${begin}&song_num=${Math.min(PAGE, maxTracks - begin)}&g_tk=5381&loginUin=${qqUin(cookie) || 0}&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`, extraSignal);
+    const body = await fcg(`/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=${encodeURIComponent(disstid)}&song_begin=${begin}&song_num=${Math.min(PAGE, maxTracks - begin)}&g_tk=5381&loginUin=${qqUin(cookie) || 0}&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`, extraSignal, { cookie });
     const cd = body?.cdlist?.[0];
     if (!cd) {
-      // begin==0 无 cdlist = 歌单不存在/无权限——回 null 让路由出 404 而非 502
+      // 上游返回非 0 非「不存在/无权」业务码（如风控/500）按上游错误上抛，不误映射 404
+      if (body && typeof body.code === 'number' && body.code !== 0 && body.code !== 4000 && body.code !== 1000) {
+        throw new Error(`qq 歌单接口异常 code=${body.code}`);
+      }
       if (begin === 0) return null;
       break;
     }
@@ -710,6 +734,11 @@ async function resolveQqInput(input, extraSignal) {
     } finally {
       dispatcher.destroy().catch(() => {});
     }
+  }
+  // 末跳 302 落地 URL 再执行一次解析，修复 off-by-one 丢弃第 4 跳落地点
+  const finalChecked = normalizeOutboundUrl(href);
+  if (finalChecked.ok && isQqLinkHost(finalChecked.url.hostname)) {
+    return pickQqFromUrl(finalChecked.url.href);
   }
   return null;
 }

@@ -1,7 +1,7 @@
 // 安全响应头：手写而非 hono/secure-headers——后者默认 CORP: same-origin 会掐死
 // /audio-proxy 的中继语义（proxy.js 故意发 ACAO:*），全局 CSP 也会覆盖回源
 // HTML 的 sandbox 防线。/audio-proxy 响应整条跳过（它自己的头已就位）。
-const { trustProxyEnabled } = require('./env');
+const { effectiveProto } = require('./env');
 
 function secureHeaders() {
   return async (c, next) => {
@@ -14,9 +14,7 @@ function secureHeaders() {
     if (!h.has('X-Frame-Options')) h.set('X-Frame-Options', 'DENY'); // 与 CSP frame-ancestors 'none' 同口径
     if (!h.has('Permissions-Policy')) h.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     // HSTS 只在 https 请求上下发——http 局域网部署下发会粘住域名
-    const isHttps = c.req.url.startsWith('https:')
-      || (trustProxyEnabled()
-        && c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase() === 'https');
+    const isHttps = effectiveProto(c) === 'https';
     if (isHttps && !h.has('Strict-Transport-Security')) {
       h.set('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
     }

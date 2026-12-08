@@ -51,7 +51,8 @@ const SONG_ID_RES = [
   NETEASE_ID_RE, FILE_TRACK_ID_RE, QQ_SONG_ID_RE,
   BV_TRACK_ID_RE, YT_TRACK_ID_RE,
 ];
-const songIdOk = (id) => SONG_ID_RES.some(re => re.test(id));
+const songIdOk = (id) => typeof id === 'string' && id.length <= 120
+  && SONG_ID_RES.some(re => re.test(id));
 
 // 落库词文体量闸（字符数）：pick 是「上游取啥存啥」的整存面——上游被劫/
 // 畸形回包吐出超大载荷时，落库行与 GET 回包都得吞它（上游响应体 2MB

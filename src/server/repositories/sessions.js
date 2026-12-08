@@ -75,18 +75,31 @@ function peekSession(rawToken) {
   return { userId: row.user_id, username: row.username, role: row.role };
 }
 
+// 会话吊销观察者（WS / SSE 等长连接面注册回收钩子，避免 repo 反向硬依赖路由/WS）
+const revokeListeners = new Set();
+function onRevoke(cb) {
+  if (typeof cb !== 'function') return () => {};
+  revokeListeners.add(cb);
+  return () => revokeListeners.delete(cb);
+}
+function notifyRevoke(scope) {
+  for (const cb of revokeListeners) {
+    try { cb(scope); } catch { /* 单个订阅者异常不阻塞其余吊销 */ }
+  }
+}
+
 function deleteSession(rawToken) {
   if (!rawToken) return;
-  getDb().prepare('DELETE FROM sessions WHERE id = ?').run(tokenId(rawToken));
+  const tid = tokenId(rawToken);
+  getDb().prepare('DELETE FROM sessions WHERE id = ?').run(tid);
+  notifyRevoke({ tokenId: tid });
 }
 
 // 改密/「登出所有设备」用
 function deleteAllForUser(userId) {
   getDb().prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  // 已建 WS 连接同步收掉：remote 持有连接集，repo→ws 是反向依赖——
-  // 必须惰性 require（remote→auth-gate→sessions 构成静态环，顶层
-  // require 会拿到半成品模块）；remote 未装配的上下文（纯 repo 用
-  // 例/工具脚本）不阻塞吊销本身
+  notifyRevoke({ userId });
+  // 向后兼容未显式注册钩子的测试/独立挂载场景
   try {
     require('../ws/remote').revokeConnections({ userId });
   } catch { /* remote 未加载/未装配——吊销已完成，连接面无对象可收 */ }
@@ -100,7 +113,7 @@ function sweepExpired() {
 
 module.exports = {
   createSession, resolveSession, peekSession, deleteSession, deleteAllForUser,
-  sweepExpired, IDLE_TTL_MS, ABSOLUTE_TTL_MS,
+  onRevoke, sweepExpired, IDLE_TTL_MS, ABSOLUTE_TTL_MS,
   // WS 侧按它给连接钉会话身份（remote.js 的 revokeConnections 对照键）
   tokenId
 };

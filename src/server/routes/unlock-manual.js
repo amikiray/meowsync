@@ -340,7 +340,7 @@ app.post('/unlock/manual', async (c) => {
   if (error) return error;
   const id = canonManualTrackId(body.id);
   const source = String(body.source ?? '').trim();
-  const mediaId = String(body.mediaId ?? '').trim();
+  let mediaId = String(body.mediaId ?? '').trim();
   if (!id) return c.json({ code: 400, message: '非法 songId' }, 400);
   // source 枚举已被 schema 收窄到 youtube/bilibili；再断言 provider 真
   // 具备 resolveById 能力（能力面未部署的源不许绑）
@@ -351,6 +351,8 @@ app.post('/unlock/manual', async (c) => {
   if (!mediaIdOk(source, mediaId)) {
     return c.json({ code: 400, message: '非法 mediaId' }, 400);
   }
+  // B 站 bvid 统一归一成标准前缀 'BV'，避免小写 bv1... 验流/落库/缓存键失配
+  if (source === 'bilibili') mediaId = canonBvid(mediaId);
   try {
     // 先验证后落库：resolveById 真取流——30s 子预算与请求 signal 合流
     // （客户端断连即弃验）。验流产物（签名 url/urls/br）用完即弃——

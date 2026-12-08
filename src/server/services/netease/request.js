@@ -67,7 +67,8 @@ function buildCookie(cookie) {
   // 指纹长度在风控眼里是异常信号（同函数 NMTID hex(16) 已与上游一致）。
   // _ntes_nnid 拼接 nuid 一并继承正确长度
   const nuid = hex(16);
-  const os = OS_MAP[cookie.os] || OS_MAP.iphone;
+  // hasOwn 防止 cookie.os='toString'/'constructor' 命中 Object.prototype 污染指纹头
+  const os = Object.hasOwn(OS_MAP, cookie.os) ? OS_MAP[cookie.os] : OS_MAP.iphone;
   const map = {
     ...cookie,
     __remember_me: 'true',
@@ -132,7 +133,7 @@ async function request(uri, data, { cookie, timeoutMs = DEFAULT_TIMEOUT_MS, sign
       ]),
     });
     answer.cookie = res.headers.getSetCookie()
-      .map(x => x.replace(/\s*Domain=[^(;|$)]+;*/g, ''));
+      .map(x => x.replace(/\s*Domain=[^;]+;?/gi, ''));
     const raw = await res.text();
     let body;
     try {

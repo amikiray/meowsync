@@ -74,42 +74,32 @@ app.get('/cover', async (c) => {
     return c.json({ code: 400, message: '封面惰性解析只支持 qq_<mid> 曲目 id' }, 400);
   }
   const mid = m[1];
-  const cached = coverMemo.get(mid);
+  const rawHint = String(c.req.query('ne') || '').trim();
+  const hinted = NETEASE_ID_BOUNDED_RE.test(rawHint) ? rawHint : '';
+  // 带未背书 ?ne= hint 的请求走独立缓存键，防止客户端任意 ?ne= 投毒全局 mid 缓存，
+  // 也不让此前不带 ?ne= 的负缓存锁死后续带合法 ?ne= 的请求
+  const memoKey = hinted ? `${mid}:ne:${hinted}` : mid;
+  const cached = coverMemo.get(memoKey);
   if (cached) return c.json(cached);
-  // 终态回包统一走 done——正（cover 串）/负（null）同键 memo；
-  // 非终态（502/499）不落 memo，下轮照常重试。
-  // album 非空串才随包附键——官封/直构伴随的专辑名供客户端同补
-  // 「未知专辑」展示；负包与无名专不落键（键在有义）
   const done = (cover, album = '') => {
     const body = { code: 200, cover };
     if (typeof album === 'string' && album) body.album = album;
-    coverMemo.set(mid, body);
+    coverMemo.set(memoKey, body);
     return c.json(body);
   };
   try {
     const t = await getSongDetail(mid, c.req.raw.signal, 'mid');
     if (c.req.raw.signal?.aborted) return c.body(null, 499);
-    // 专辑曲防御支：albummid 在手直构——不走外源挑选池（上游自家图床
-    // 比第三方缩略图权威；构造形态与 lib/qq.js normalizeTrack 同款）。
-    // t.album 名有 albummid 时大概率在场，顺带随包供客户端补 al.name
-    if (t?.albummid) {
+    // 专辑曲防御支：校验 albummid 字符集后直构 y.gtimg.cn URL
+    if (t?.albummid && /^[A-Za-z0-9]+$/.test(String(t.albummid))) {
       return done(`https://y.gtimg.cn/music/photo_new/T002R300x300M000${t.albummid}.jpg`, t.album);
     }
-    // 网易词源绑定腿（机会腿，位在 name/时长免扇出闸之前：id 直查
-    // 不依赖检索词，QQ 元数据稀薄的绑定曲不该被闸错杀）：候选按序
-    // 为 ?ne= hint → song_match 正向行——绑定是「同作品」权威证据，
-    // 官封比外源缩略图可靠。任一环节失败只降级本腿——网易云挂/库读
-    // 坏不连坐下方 yt/bv 兜底
     try {
       const trackId = `qq_${mid}`;
       const neIds = [];
-      // ne 查询参：客户端自有绑定 hint（曲对象 neteaseId 缺席——如
-      // 镜像行——时下方 song_match 行仍兜）。数值形态校验，非法静默
-      // 丢不 400——hint 是增强不是契约
-      const hinted = String(c.req.query('ne') || '').trim();
-      if (NETEASE_ID_BOUNDED_RE.test(hinted)) neIds.push(hinted);
-      // getMatchRow 直读（非 getMatch）：无 freshness/模型键闸——
-      // 绑定存在即「同作品」证据，封面语义不受负行 TTL/换模作废约束
+      // hint 优先于库行（与既有单测/客户端本地重匹配口径对齐），
+      // 上方 memoKey 已按 `${mid}:ne:${hinted}` 隔离，不污染全局 mid 缓存
+      if (hinted) neIds.push(hinted);
       const bound = getMatchRow(trackId)?.netease_id;
       if (bound != null) neIds.push(String(bound));
       // 生效否决集按当前 AI 模型键控（与 /match/state 读侧同口径

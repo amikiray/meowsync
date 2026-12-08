@@ -18,7 +18,33 @@ const CACHE_DIR = path.join(dataDir, 'media-cache');
 // TTL 滑动基准是 lastAccessAt（命中/捕获都会刷新）：热播内容不该在
 // 「签名寿命后 + 固定写时点」上被误删；LRU 挤兑与过期共用这一个时钟域
 const TTL_MS = Math.max(1, Number(process.env.MEDIA_CACHE_TTL_HOURS) || 72) * 3600e3;
-const MAX_BYTES = Math.max(0, Number(process.env.MEDIA_CACHE_MAX_MB) || 4096) * 1024 * 1024;
+// MEDIA_CACHE_MAX_MB=0 显式表示禁用缓存——不可用 `|| 4096`（0 为 falsy 会静默回落 4GiB）
+const MAX_BYTES = (() => {
+  const raw = process.env.MEDIA_CACHE_MAX_MB;
+  if (raw === undefined || String(raw).trim() === '') return 4096 * 1024 * 1024;
+  const n = Number(raw);
+  return (Number.isFinite(n) && n >= 0 ? n : 4096) * 1024 * 1024;
+})();
+// 活跃捕获计数：sweep() 跳过正在捕获的键，防止慢暂停超过 ORPHAN_GRACE_MS 时误删在写 .bin
+const activeCaptureKeys = new Map();
+const incCaptureKey = (key) => activeCaptureKeys.set(key, (activeCaptureKeys.get(key) || 0) + 1);
+const decCaptureKey = (key) => {
+  const next = (activeCaptureKeys.get(key) || 0) - 1;
+  if (next <= 0) activeCaptureKeys.delete(key);
+  else activeCaptureKeys.set(key, next);
+};
+// 原子写 meta：先写同目录临时档再 rename，避免崩溃/ENOSPC 留截断 .json 拖累整档被 sweep 误杀
+function writeMetaAtomic(key, meta) {
+  const target = metaPath(key);
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(meta));
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* 无碍 */ }
+    throw e;
+  }
+}
 // 在途捕获的 .bin 可能暂时没有 meta（meta 只在 close 时落）——孤儿清扫
 // 给新鲜文件留宽限，别把正在写的档扫掉（unlinked fd 不受 unlink 伤，
 // 但文件没了 meta 落盘也成孤儿，纯浪费一次捕获）
@@ -132,7 +158,7 @@ function touchAccess(key, meta) {
       const fresh = readMeta(key);
       if (!fresh) return;
       fresh.lastAccessAt = Date.now();
-      fs.writeFileSync(metaPath(key), JSON.stringify(fresh));
+      writeMetaAtomic(key, fresh);
     } catch { /* 无碍 */ }
   }).catch(() => {});
 }
@@ -143,21 +169,20 @@ function touchAccess(key, meta) {
 function beginCapture(key, opts = {}) {
   const { contentType = '', size = 0, startOffset = 0 } = opts;
   if (!key || !(size > 0) || startOffset < 0) return null;
+  // 禁用缓存（MAX_BYTES===0）或单文件超过缓存总量上限时直接跳过落盘
+  if (MAX_BYTES === 0 || size > MAX_BYTES) return null;
   // 生产侧 mint 时已知的档形态快照原样入 meta——下载复用侧按它们决策
   // （muxed 决定直用还是走合流、codec 决定 ffmpeg tag、h/w/br 进 videoMeta）
   const extra = {};
   for (const k of ['muxed', 'br', 'codec', 'h', 'w']) {
     if (opts[k] !== undefined && opts[k] !== null) extra[k] = opts[k];
   }
-  let fd;
-  // isFresh：本次新建档（非续旧档）——close 合并 meta 时旧 meta.ranges
-  // 描述的是已消失 inode 的字节，必须整段丢弃
-  let isFresh = false;
+  let fd = -1;
   // 排他创建环：ENOENT → 'wx' 独占新建；EEXIST 说明并发捕获者抢先建好
   // ——回落 'r+' 续它的 inode。若用裸 'w'，后到者会 truncate 前者已写
   // 字节：文件变零洞但 pos/ranges 继续推进，close 把没写的字节记成已写，
   // 产出 complete 毒档被永久喂出。有限次重试吸掉 ENOENT/EEXIST 抖动
-  for (let attempt = 0; attempt < 3 && !fd; attempt++) {
+  for (let attempt = 0; attempt < 3 && fd < 0; attempt++) {
     try {
       // 'r+' 保已有分片不截断——续补旧档是常态（上轮断连留下的半截区间）
       fd = fs.openSync(binPath(key), 'r+');
@@ -169,7 +194,6 @@ function beginCapture(key, opts = {}) {
       try {
         fs.mkdirSync(CACHE_DIR, { recursive: true });
         fd = fs.openSync(binPath(key), 'wx');
-        isFresh = true;
       } catch (e2) {
         if (e2?.code === 'EEXIST') continue; // 竞争者已建——下轮换 'r+' 续上
         console.warn(`[media-cache] 落盘文件创建失败，放弃捕获 ${key}:`, e2?.message || e2);
@@ -177,10 +201,24 @@ function beginCapture(key, opts = {}) {
       }
     }
   }
-  if (!fd) {
+  if (fd < 0) {
     console.warn(`[media-cache] 落盘文件反复被重建/删除，放弃捕获 ${key}`);
     return null;
   }
+  // 幂等关闭助手：防止 tap 写失败关一次、close 再关一次裸 FD（OS 复用 FD 后误关其他活跃句柄）
+  const closeFd = () => {
+    if (fd < 0) return;
+    const cur = fd;
+    fd = -1;
+    try { fs.closeSync(cur); } catch { /* 已关 */ }
+  };
+  incCaptureKey(key);
+  let releasedCapture = false;
+  const releaseCapture = () => {
+    if (releasedCapture) return;
+    releasedCapture = true;
+    decCaptureKey(key);
+  };
   // 捕获到的 inode——close 时与盘上活档对账：fd 指向的 inode 被换掉
   // （sweep 删 bin 后他人重建）说明本次字节喂给了死文件，不能落账
   let ino = 0;
@@ -188,35 +226,23 @@ function beginCapture(key, opts = {}) {
   let pos = startOffset;
   let dead = false;
   let closed = false;
-  // tap 写链：与 metaChains 同构的串行异步链——块在入队瞬间序记账 pos、
-  // 带着占位偏移排进链尾，链上写序 == 入队序，并发 tap 永不交叠错位
-  // （与旧 writeSync 严格同序）。时序语义钉死：
-  //   - tap 返回链尾 promise：调用方 await 即获「本块及之前各块已落盘」
-  //     的确定性；teeStream 的 pull 全程 await 顺带拿到慢盘背压——写不动
-  //     就不再读上游，内存不会因写盘追不上而膨胀
-  //   - 链内一步写失败置 dead + 就地关 fd，后续排队块直接跳写
-  //   - close() 先 drain 整条写链再做 inode 对账/落 meta——ranges 记账的
-  //     字节必须已在盘上可读，否则 meta 会指向截断档（flush 语义）
-  //   链内函数全 try 包裹保链永不 reject——断链会把后续 tap 的写静默吞
-  //   掉而 pos 照推进，close 就把没写的字节记成已写（complete 毒档）
   let writeChain = Promise.resolve();
   const tap = (buf) => {
     if (dead || closed || !buf || !buf.length) return writeChain;
     const at = pos;
     pos += buf.length;
-    // 存进链尾的是吞错后的 promise——链上任何一环意外 reject 都会让后续
-    // tap 的写静默跳过而 pos 照推进（close 据此记账即毒档）；与
-    // withKeyLock 的吞错存链同构
     const step = writeChain.then(async () => {
-      if (dead) return;
+      if (dead || fd < 0) return;
       try {
         let off = 0;
         while (off < buf.length) {
-          off += await writeAt(fd, buf, off, buf.length - off, at + off);
+          const written = await writeAt(fd, buf, off, buf.length - off, at + off);
+          if (!(written > 0)) throw new Error('short write');
+          off += written;
         }
       } catch (e) {
         dead = true;
-        try { fs.closeSync(fd); } catch { /* 已关 */ }
+        closeFd();
         console.warn(`[media-cache] 捕获写失败，弃档 ${key}:`, e?.message || e);
       }
     });
@@ -230,36 +256,42 @@ function beginCapture(key, opts = {}) {
     // 先等写链 drain 再落 meta——serveComplete/findComplete 只能经 meta 命中，
     // drain 后才写的 meta 天然保证「记账区间 = 盘上可读字节」
     closePromise = writeChain.then(() => withKeyLock(key, () => {
-      try { fs.closeSync(fd); } catch { /* 已关 */ }
-      // 弃档/零字节捕获不落 meta——空段无信息量还白占键位
-      if (dead || pos <= startOffset) return;
-      // 活档 inode 对账：盘上 bin 可能已不是捕获开头打开的 inode
-      // （sweep/外力删档后被新捕获重建——unlinked fd 照写不误，字节全进
-      // 死文件）。本 fd ≠ 活档时本次区间绝不能入账：把没写的字节记成
-      // 已写就产出 complete 毒档
-      let liveIno = 0;
-      try { liveIno = fs.statSync(binPath(key)).ino; } catch { /* 活档缺席 */ }
-      if (ino && ino !== liveIno) return;
-      const meta = readMeta(key) || { key, ranges: [], createdAt: Date.now() };
-      // meta.ranges 必须描述活档 inode 的字节：本次新建（isFresh——旧文件
-      // 在我们 open 前就已消失，例如 sweep 删 bin 后 meta 还短暂在位）或
-      // meta 记档 inode 与活档不符时，旧区间整段重基
-      if (isFresh || (meta.ino !== undefined && meta.ino !== liveIno)) {
-        meta.ranges = [];
-      }
-      meta.contentType = meta.contentType || contentType;
-      meta.size = meta.size || size;
-      meta.ino = liveIno || meta.ino;
-      Object.assign(meta, extra);
-      meta.ranges = mergeRanges([...meta.ranges, [startOffset, pos - 1]]);
-      meta.complete = meta.size > 0 && meta.ranges.length === 1
-        && meta.ranges[0][0] === 0 && meta.ranges[0][1] >= meta.size - 1;
-      meta.updatedAt = Date.now();
-      meta.lastAccessAt = meta.updatedAt;
       try {
-        fs.writeFileSync(metaPath(key), JSON.stringify(meta));
-      } catch (e) {
-        console.warn(`[media-cache] meta 写失败 ${key}:`, e?.message || e);
+        closeFd();
+        // 弃档/零字节捕获不落 meta——空段无信息量还白占键位
+        if (dead || pos <= startOffset) return;
+        // 活档 inode 对账：盘上 bin 不存在或已被换档重建时绝不落账
+        let liveIno = 0;
+        try { liveIno = fs.statSync(binPath(key)).ino; } catch { /* 活档缺席 */ }
+        if (!liveIno || (ino && ino !== liveIno)) return;
+        const meta = readMeta(key) || { key, ranges: [], createdAt: Date.now() };
+        // 仅当 meta 记档 inode 与活档不同（旧文件消失后重建）时清空旧区间；
+        // 同 inode 并发兄弟（A 用 wx 建档、B 用 r+ 续写并先落账）必须保留兄弟 ranges
+        if (meta.ino !== liveIno) {
+          meta.ranges = [];
+          meta.size = 0;
+        }
+        // 上游同键 size 漂移时拒合并，避免混写不同长度字节产出毒档
+        if (meta.size > 0 && size > 0 && meta.size !== size) {
+          console.warn(`[media-cache] 捕获 size 不一致（${meta.size} vs ${size}），放弃合并 ${key}`);
+          return;
+        }
+        meta.contentType = meta.contentType || contentType;
+        meta.size = meta.size || size;
+        meta.ino = liveIno;
+        Object.assign(meta, extra);
+        meta.ranges = mergeRanges([...meta.ranges, [startOffset, pos - 1]]);
+        meta.complete = meta.size > 0 && meta.ranges.length === 1
+          && meta.ranges[0][0] === 0 && meta.ranges[0][1] >= meta.size - 1;
+        meta.updatedAt = Date.now();
+        meta.lastAccessAt = meta.updatedAt;
+        try {
+          writeMetaAtomic(key, meta);
+        } catch (e) {
+          console.warn(`[media-cache] meta 写失败 ${key}:`, e?.message || e);
+        }
+      } finally {
+        releaseCapture();
       }
     }));
     return closePromise;
@@ -350,11 +382,20 @@ async function serveComplete(c, key) {
       }
       status = 206;
     }
+    const origin = c.req.header('origin');
+    const { corsOrigins } = require('../lib/env');
+    const allowOrigin = origin && corsOrigins().includes(origin);
     headers = {
       'Content-Type': meta.contentType || 'application/octet-stream',
       'Accept-Ranges': 'bytes',
       'Content-Length': String(end - start + 1),
-      'Access-Control-Allow-Origin': '*',
+      ...(allowOrigin
+        ? {
+            'Access-Control-Allow-Origin': origin,
+            'Access-Control-Allow-Credentials': 'true',
+            'Vary': 'Origin',
+          }
+        : { 'Access-Control-Allow-Origin': '*' }),
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': 'sandbox',
@@ -471,16 +512,27 @@ function sweep() {
     liveKeys.add(key);
     live.push({ key, meta, bytes: binSize });
   }
-  // 无 meta 的孤儿 .bin（写盘崩/进程死的产物）；mtime 新鲜的留给在途捕获
+  // 无 meta 的孤儿 .bin（写盘崩/进程死的产物）；活跃捕获或 mtime 新鲜的跳过
   for (const name of names) {
     if (!name.endsWith('.bin')) continue;
     const key = name.slice(0, -'.bin'.length);
-    if (liveKeys.has(key)) continue;
+    if (liveKeys.has(key) || activeCaptureKeys.has(key)) continue;
     try {
       const st = fs.statSync(binPath(key));
       if (now - st.mtimeMs < ORPHAN_GRACE_MS) continue;
       fs.unlinkSync(binPath(key));
       orphans++;
+    } catch { /* 已不在 */ }
+  }
+  // 清理遗留的 .json.*.tmp 临时档（超宽限即删）
+  for (const name of names) {
+    if (!name.endsWith('.tmp')) continue;
+    try {
+      const p = path.join(CACHE_DIR, name);
+      if (now - fs.statSync(p).mtimeMs >= ORPHAN_GRACE_MS) {
+        fs.unlinkSync(p);
+        orphans++;
+      }
     } catch { /* 已不在 */ }
   }
   let evicted = 0;

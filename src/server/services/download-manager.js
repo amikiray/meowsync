@@ -20,7 +20,11 @@ const { httpError } = require('../lib/http-error');
 const { FILE_TRACK_ID_RE, NETEASE_ID_RE } = require('../../shared/predicates.js');
 // 封面 URL 宿主白名单：与 img-proxy 回源闸共用同一张图床表（CJS require(ESM)）
 const { isImgProxyHost } = require('../../shared/img-proxy-hosts.js');
-const { deletingPlaylists, deletingQueues, deletingNeteasePlaylists, isNeteasePlaylistDeleting, markNeteasePlaylistDeleted } = require('../lib/deletion-locks');
+const {
+  deletingPlaylists, deletingQueues, deletingNeteasePlaylists,
+  isNeteasePlaylistDeleting, markNeteasePlaylistDeleted,
+  beginNeteasePlaylistCascade, endNeteasePlaylistCascade
+} = require('../lib/deletion-locks');
 // 路径/fs/纯计算助手已抽到 download-fs.js（DOWNLOAD_BASE_DIR 唯一来源也在那）
 const {
   DOWNLOAD_BASE_DIR, isExternalSongId, durationLooksTruncated,
@@ -2054,51 +2058,53 @@ async function deletePlaylistDownloadedFiles(playlistId) {
     throw httpError(400, '本地上传资产库不可批量清空');
   }
   // 删除窗口锁（理由同 deleteTask）：cascade/队列排空期间控制器已移出 Map，
-  // 窗口内下载中的任务会被错判为"未在跑"而删行——协程继续写盘成孤儿
+  // 窗口内下载中的任务会被错判为"未在跑"而删行——协程继续写盘成孤儿。
+  // 并在整个异步 unlink 期间持续持锁，防止并发新下载写入同路径后被在途 deleteFilesAsync 误删
   if (deletingPlaylists.has(resolvedPlaylistId)) {
     throw httpError(409, '该歌单正在删除中');
   }
-  const tasks = downloadTasksRepo.listTasksByPlaylist(resolvedPlaylistId);
-  if (tasks.some(t => t.queueId && deletingQueues.has(t.queueId))) {
-    throw httpError(409, '该歌单下有队列正在删除中');
+  deletingPlaylists.add(resolvedPlaylistId);
+  try {
+    const tasks = downloadTasksRepo.listTasksByPlaylist(resolvedPlaylistId);
+    if (tasks.some(t => t.queueId && deletingQueues.has(t.queueId))) {
+      throw httpError(409, '该歌单下有队列正在删除中');
+    }
+    const downloadedTasks = tasks.filter(
+      task => !standaloneRunning.has(task.id)
+        && !(task.status === 'downloading' && task.queueId
+            && queueHasLiveController(task.queueId))
+        // pending 行可能携已完成分段的路径（abort/重试复位不清路径字段）——
+        // 那些文件属于待续跑的任务，删了会缺歌；只收终态行
+        && (task.status === 'completed' || task.status === 'failed')
+    );
+
+    // 行先删、文件后删（理由同 deleteTask）；行删+计数重算+终态自洽同事务
+    getDb().transaction(() => {
+      const affectedQueues = new Set();
+      for (const task of downloadedTasks) {
+        downloadTasksRepo.deleteTask(task.id);
+        if (task.queueId) affectedQueues.add(task.queueId);
+      }
+      for (const qid of affectedQueues) {
+        recountQueueCounters(qid);
+        reconcileTerminalQueue(qid);
+      }
+    })();
+    for (const task of downloadedTasks) retryAfter.delete(task.id);
+    const allPaths = [...new Set(
+      downloadedTasks.flatMap(t => [t.audioPath, t.lyricsPath, t.coverPath, t.videoPath])
+    )];
+    const deletedFiles = await deleteFilesAsync(allPaths);
+    pruneEmptyPlaylistDirs(resolvedPlaylistId); // 与 deleteTask 同口径剪空骨架
+
+    return {
+      success: true,
+      deletedSongs: downloadedTasks.length,
+      deletedFiles
+    };
+  } finally {
+    deletingPlaylists.delete(resolvedPlaylistId);
   }
-  const downloadedTasks = tasks.filter(
-    task => !standaloneRunning.has(task.id)
-      && !(task.status === 'downloading' && task.queueId
-          && queueHasLiveController(task.queueId))
-      // pending 行可能携已完成分段的路径（abort/重试复位不清路径字段）——
-      // 那些文件属于待续跑的任务，删了会缺歌；只收终态行
-      && (task.status === 'completed' || task.status === 'failed')
-  );
-
-  // 行先删、文件后删（理由同 deleteTask）；行删+计数重算+终态自洽同事务
-  getDb().transaction(() => {
-    const affectedQueues = new Set();
-    for (const task of downloadedTasks) {
-      downloadTasksRepo.deleteTask(task.id);
-      if (task.queueId) affectedQueues.add(task.queueId);
-    }
-    for (const qid of affectedQueues) {
-      recountQueueCounters(qid);
-      reconcileTerminalQueue(qid);
-    }
-  })();
-  for (const task of downloadedTasks) retryAfter.delete(task.id);
-  const allPaths = [...new Set(
-    downloadedTasks.flatMap(t => [t.audioPath, t.lyricsPath, t.coverPath, t.videoPath])
-  )];
-  // 批删走 fs.promises + 有界并发（deleteFilesAsync）：N 首歌 ~4N 次串行同步
-  // unlink 在挂载卷上每 op 一个 RTT，会把事件循环摁死在请求路径（级联清扫
-  // 同型同量级）。与级联的 detached 不同——deletedFiles 是本端点响应载荷，
-  // 必须 await 拿真实计数；目录剪枝仍同步（个位数 op）
-  const deletedFiles = await deleteFilesAsync(allPaths);
-  pruneEmptyPlaylistDirs(resolvedPlaylistId); // 与 deleteTask 同口径剪空骨架
-
-  return {
-    success: true,
-    deletedSongs: downloadedTasks.length,
-    deletedFiles
-  };
 }
 
 // 删除歌单前清理：中止该歌单的活跃队列与 standalone 任务、排空后收集待删文件路径
@@ -2267,8 +2273,8 @@ async function deletePlaylistCascade(playlistId) {
     if (tombstoneRow?.neteasePlaylistId
         && NETEASE_ID_RE.test(String(tombstoneRow.neteasePlaylistId))) {
       tombstoneNeteaseId = String(tombstoneRow.neteasePlaylistId);
-      // 级联进行中 = Infinity（在途墓碑），见 deletion-locks.js 生命周期说明
-      deletingNeteasePlaylists.set(tombstoneNeteaseId, Infinity);
+      // 独立级联计数 + Infinity 墓碑：防止在途导入先结束时把进行中的级联提前降级为 TTL
+      beginNeteasePlaylistCascade(tombstoneNeteaseId);
     }
     const pendingFiles = await deletePlaylistFiles(playlistId);
     // 排空快照与删行事务之间隔着一次 microtask 跳变——漏网协程在此窗内写完
@@ -2305,10 +2311,7 @@ async function deletePlaylistCascade(playlistId) {
   } finally {
     deletingPlaylists.delete(playlistId);
     if (tombstoneNeteaseId) {
-      // 不立即删墓碑：级联毫秒级完成而导入的 upstream fetch 最长 ~120s——
-      // 立即释放会让"删除先于在途 fetch 返回"的导入照样复活行。
-      // TTL 化成短期墓碑，窗口内再导入收到可重试的 409
-      markNeteasePlaylistDeleted(tombstoneNeteaseId);
+      endNeteasePlaylistCascade(tombstoneNeteaseId);
     }
   }
 }
@@ -2349,6 +2352,11 @@ async function retryTask(taskId) {
   }
 
   const queue = task.queueId ? downloadQueuesRepo.findQueueById(task.queueId) : null;
+  // 活控守卫（与 retryQueue 对齐）：draining/zombie/running 收尾窗内复位任务会
+  // 撞 startQueue 409 并把任务永久搁浅在 pending，必须在写库前拦截
+  if (queue && (queueHasLiveController(queue.id) || ['running', 'paused'].includes(queue.status))) {
+    throw httpError(409, '所在队列正在运行或收尾中，请稍后重试');
+  }
 
   // queueId 指向已不存在的队列（孤儿行）时一并归位 standalone——
   // 否则任务永远绑着死队列。复位+计数重算+队列状态回 pending 同事务：
@@ -2667,10 +2675,13 @@ function reapOrphanFiles() {
           for (const f of fs.readdirSync(subDir)) {
             const fp = path.join(subDir, f);
             try {
-              if (referenced.has(normalizePath(fp)) || !fs.lstatSync(fp).isFile()) continue;
-              // 新鲜文件不删：共享 DATA_DIR 的多实例/重叠拉起场景下，另一进程
-              // 可能正在写这个 .part 或刚 rename 未登记——mtime 在 60s 内的
-              // 文件留给下一轮启动清扫（单实例下该护栏不生效：启动时没有在写者）
+              const normFp = normalizePath(fp);
+              // 运行期延迟补扫时跳过当前正在写入的 activePaths（含 .part/.mux 等临时后缀对应的基路径）
+              if (referenced.has(normFp) || activePaths.has(normFp)
+                || [...activePaths].some(ap => normFp.startsWith(`${ap}.`) || normFp === ap)
+                || !fs.lstatSync(fp).isFile()) {
+                continue;
+              }
               const st = fs.statSync(fp);
               if (Date.now() - st.mtimeMs < 60000) continue;
               fs.rmSync(fp, { force: true });

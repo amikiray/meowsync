@@ -208,6 +208,7 @@ async function fetchStream(rawUrl, { timeout, signal, headers, allowedHost }) {
         // 回 400——故走 lib/yt-proxy.js 的隧道 agent 对，proxy:false
         // 显式挡住 env 代理变量叠加
         ...(yp || {
+          proxy: false,
           httpAgent: agents.httpAgent,
           httpsAgent: agents.httpsAgent,
         }),

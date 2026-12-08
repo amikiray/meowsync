@@ -321,11 +321,23 @@ function countTasksByQueueAndStatus(queueId) {
   return result;
 }
 
+// 轻量名称投影：taskLockKeys 仅需同歌单的 (id, artist, song_name) 做碰撞判定，
+// 避免每条任务全量反序列化 album_json / provider_data（消除 O(N²) 热路径）
+function listTaskNamesByPlaylist(playlistId) {
+  const db = getDb();
+  return db.prepare(`
+    SELECT id, artist, song_name AS songName
+    FROM download_tasks
+    WHERE playlist_id = ?
+  `).all(playlistId);
+}
+
 module.exports = {
   createTask,
   updateTask,
   findTaskById,
   listTasksByPlaylist,
+  listTaskNamesByPlaylist,
   listStandaloneTasksByPlaylist,
   listTasksByQueue,
   listTasksByStatus,

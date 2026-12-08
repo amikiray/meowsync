@@ -8,7 +8,7 @@ const { fail } = require('../lib/http-error');
 const { rateLimit } = require('../lib/rate-limit');
 const { csrfOriginOk } = require('../lib/auth-gate');
 const { alignAudioToLrc } = require('../services/lyric-align');
-const { isUnderDownloadDir, pathPresent } = require('../services/download-fs');
+const { DOWNLOAD_BASE_DIR, isUnderDownloadDir, pathPresent } = require('../services/download-fs');
 const downloadTasksRepo = require('../repositories/downloadTasks');
 const { parseLrcLines, plainTextLines } = require('../services/lyric-verify');
 const { neteaseLyricBody } = require('../../shared/lrc.js');
@@ -100,12 +100,18 @@ app.post('/lyric-align', async (c) => {
     const p = path.resolve(String(body.audioPath));
     if (!isUnderDownloadDir(p)) return fail(c, 400, 'audioPath 必须在下载目录内');
     if (!pathPresent(p)) return fail(c, 404, '音频文件不存在');
-    // 叶子符号链接按不存在拒供（同 getTaskArtifactPath 口径——
-    // isUnderDownloadDir 只验链接路径自身，跟链会把下载根外的文件
-    // 喂给 ffmpeg）；lstat 竞态消失/不可读同归 404
+    // 校验 realpath 仍在下载目录内（封堵中间符号链接目录穿越）且目标必须是普通文件
+    let real;
     try {
-      if (fs.lstatSync(p).isSymbolicLink()) return fail(c, 404, '音频文件不存在');
+      const lst = fs.lstatSync(p);
+      if (lst.isSymbolicLink() || !lst.isFile()) return fail(c, 404, '音频文件不存在');
+      real = fs.realpathSync(p);
     } catch { return fail(c, 404, '音频文件不存在'); }
+    // 兼容 macOS /var → /private/var 符号链接：同时对 DOWNLOAD_BASE_DIR 取 realpath 后再校验包含关系
+    let realBase = DOWNLOAD_BASE_DIR;
+    try { realBase = fs.realpathSync(DOWNLOAD_BASE_DIR); } catch { /* 基目录未建 */ }
+    const rel = path.relative(realBase, real);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return fail(c, 404, '音频文件不存在');
     audioPath = p;
   } else if (songId) {
     audioPath = resolveDownloadedAudio(songId);
@@ -170,6 +176,8 @@ app.post('/lyric-align', async (c) => {
   try {
     if (signal?.aborted) return c.body(null, 499);
     const r = await alignAudioToLrc({ audioPath, lines, signal });
+    // 中止检查先于 payload 赋值：确保中止时不把脏/降级结果广播给 inflightAlign 并发搭车者
+    if (signal?.aborted) return c.body(null, 499);
     payload = {
       code: 200,
       lrc: r.lrc,
@@ -180,7 +188,6 @@ app.post('/lyric-align', async (c) => {
       lineCount: lines.length,
       ...(truncated ? { truncated: true } : {}),
     };
-    if (signal?.aborted) return c.body(null, 499);
     return c.json(payload);
   } catch (e) {
     if (e?.aborted || signal?.aborted) return c.body(null, 499);

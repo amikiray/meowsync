@@ -155,14 +155,17 @@ const DIRTY_NEG_TTL_MS = 90 * 1000;
 const resultCache = new Map();   // key -> {res: result|null, at}
 const inflight = new Map();      // key -> Promise<result|null>
 
-function cacheKeyOf({ songId, title, artist, durationSec }) {
-  // 全部检索输入都进键：同 id 无检索词的一次空跑（LRCLIB/酷狗无米下锅
-  // 快返 null）不能把随后「同 id + title」本可命中的查询钉成 10min
-  // 假阴性。键不带 source——缓存的是级联终态而非单源结果。
-  // durationSec 归一成整秒：前端传整秒、下载链传探测浮点（200.497）——
-  // 不 round 同一首歌会劈叉成两个键各烧一次级联
+function cacheKeyOf({ songId, title, artist, durationSec, videoId }) {
   const dur = Number.isFinite(durationSec) && durationSec > 0 ? Math.round(durationSec) : '';
-  return [String(songId ?? '').trim(), normKey(title), normKey(artist), dur].join('|');
+  // 纳入 aiEnabled() 与 videoId 并用 \0 分隔：切换 AI 开关即时失效旧缓存，标题含 '|' 不撞键
+  return [
+    String(songId ?? '').trim(),
+    normKey(title),
+    normKey(artist),
+    dur,
+    String(videoId ?? '').trim(),
+    aiEnabled() ? '1' : '0',
+  ].join('\0');
 }
 
 function cacheRead(key) {
@@ -955,19 +958,23 @@ async function cascade({ songId, title, artist, durationSec, videoId, signal, de
   let declaredNow = null;
   const resolveDeclared = () => {
     if (declaredP) return declaredP;
-    const remaining = Math.max(1, deadline - Date.now());
+    // 独立 8s 上限（对齐 lyric-verify.DECLARED_RESOLVE_MS），防止 YouTube 慢/受阻时
+    // 单跳反解吃满整条 45s 级联预算导致三源零发包
+    const capMs = Math.min(8000, Math.max(1, deadline - Date.now()));
     const TIMEOUT = {};
+    let timer;
     declaredP = Promise.race([
       Promise.resolve().then(() => ytLib.resolveOriginalInfo?.({
-        videoId: ytVid, signal: timedSignal(signal, remaining),
+        videoId: ytVid, signal: timedSignal(signal, capMs),
       })),
       new Promise((res) => {
-        const t = setTimeout(() => res(TIMEOUT), remaining);
-        t.unref?.();
+        timer = setTimeout(() => res(TIMEOUT), capMs);
+        timer.unref?.();
       }),
-    ]).then((r) => (r && r !== TIMEOUT && String(r.title || '').trim()
-      ? { title: String(r.title).trim(), author: String(r.author || '').trim() }
-      : null))
+    ]).finally(() => { if (timer) clearTimeout(timer); })
+      .then((r) => (r && r !== TIMEOUT && String(r.title || '').trim()
+        ? { title: String(r.title).trim(), author: String(r.author || '').trim() }
+        : null))
       .catch((e) => {
         if (e?.aborted || signal?.aborted) throw abortErr();
         return null;
@@ -1763,7 +1770,8 @@ async function fetchExternalLyric(args) {
   // aborted 拒绝。搭车者自身仍存活时不陪绑：自行重走入口（先吃缓存/新
   // gate，级联不重复打穿上游）；自身已 abort 或非 abort 失败原样上抛
   if (gate) {
-    return gate.catch(e => (
+    const { awaitWithSignal } = require('../lib/stream-resolve-cache');
+    return awaitWithSignal(gate, args.signal).catch(e => (
       e?.aborted && !args.signal?.aborted
         ? fetchExternalLyric(args)
         : Promise.reject(e)

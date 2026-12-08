@@ -89,6 +89,19 @@ function broadcastChanged(userId, seq) {
   if (subs.size === 0) sseSubscribers.delete(userId);
 }
 
+// 会话吊销时关闭关联的常驻 SSE 连接（与 WS revokeConnections 对齐）
+function revokeSseConnections({ userId, tokenId } = {}) {
+  for (const [uid, subs] of sseSubscribers) {
+    for (const s of [...subs]) {
+      if ((tokenId && s._msSessionTokenId === tokenId)
+        || (userId != null && String(userId) === uid && s._msSessionUserId != null)) {
+        try { s._msRevoke?.(); } catch { /* 已关闭 */ }
+      }
+    }
+  }
+}
+sessionsRepo.onRevoke(revokeSseConnections);
+
 // user_id 取值链：authGate 已验会话挂 c.get('user')（登录态主路径）；
 // cookie 兜底解析覆盖路由直挂（不经 authGate）与 DOWNLOAD_TOKEN 旁路
 // （无 cookie → 'default' 单桶）。
@@ -156,7 +169,11 @@ app.get('/sync/events', (c) => {
   if (!rateLimit(c, 'sync-events', 30)) {
     return fail(c, 429, '请求太频繁，稍后再试');
   }
-  const uid = syncUserId(c, sessionsRepo.peekSession);
+  const rawToken = sessionTokenFromCookie(c.req.header('cookie'));
+  const sess = c.get('user') || sessionsRepo.peekSession(rawToken);
+  const uid = sess ? String(sess.userId) : 'default';
+  const sessTokenId = (sess && rawToken) ? sessionsRepo.tokenId(rawToken) : null;
+  const sessUserId = sess ? sess.userId : null;
   c.header('X-Accel-Buffering', 'no');
   return streamSSE(c, async (stream) => {
     // 桶满软拒：此处连接已 200 建立（不能走 fail()——非 2xx 会 fail
@@ -176,18 +193,15 @@ app.get('/sync/events', (c) => {
       set = new Set();
       sseSubscribers.set(uid, set);
     }
+    stream._msSessionTokenId = sessTokenId;
+    stream._msSessionUserId = sessUserId;
     set.add(stream);
     // timer 声明提前到 finally 可见处——配合下面「onAbort 先注册、
     // clearInterval 收口 finally」的加固（注释见 promise 内）
     let timer;
     try {
-      // 挂起即保活：Promise 在 abort 时 resolve 收尾；心跳帧单独走
-      // 裸 write（注释帧，非 SSE 事件——writeSSE 只会发 data 行）。
-      // onAbort 先于 setInterval 注册：将来若在两行之间插入可抛
-      // 语句，promise reject 也能走 finally 的 clearInterval 收尾
-      // ——unref 只解「悬挂定时器挡进程退出」（测试/热停场景），
-      // 不摘定时器对 stream 的引用，清理义务只能靠 finally 兜底
       await new Promise((resolve) => {
+        stream._msRevoke = () => resolve();
         stream.onAbort(() => resolve());
         timer = setInterval(() => {
           void stream.write(': ping\n\n');
@@ -195,10 +209,13 @@ app.get('/sync/events', (c) => {
         timer.unref?.();
       });
     } finally {
-      // 双保险：abort-resolve/异常/将来新增 return 路殊途同归
+      // 双保险：abort-resolve/revoke/异常/将来新增 return 路殊途同归
       clearInterval(timer);
+      stream._msRevoke = null;
       set.delete(stream);
-      if (set.size === 0) sseSubscribers.delete(uid); // 空桶摘键——Map 不随时间漏
+      // 跨 await 后仅当 Map 中仍是本 set 时才删键——防 broadcastChanged 摘空后
+      // 新建的 SetB 被本旧连接的 finally 误删导致活跃订阅者永久失联
+      if (set.size === 0 && sseSubscribers.get(uid) === set) sseSubscribers.delete(uid);
     }
   });
 });
@@ -269,7 +286,8 @@ app.post('/sync/push', async (c) => {
   }
   try {
     const userId = syncUserId(c, sessionsRepo.resolveSession);
-    const { applied, conflicts } = syncItems.applyChanges(userId, valid);
+    const { applied: rawApplied, conflicts } = syncItems.applyChanges(userId, valid);
+    const applied = [...new Set(rawApplied)];
     // ≥1 条落库即向本桶广播 changed——同桶其它端收帧即增量 pull 收敛。
     // 广播水位线=本批最大 seq：repo 按 changes 数组序逐条发号
     // （applyChanges 内 takeSeq v+1），末条 applied 即本批峰值——

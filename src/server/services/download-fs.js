@@ -253,9 +253,12 @@ const pathPresent = (p) => {
 // 这一信号的探测延迟上限
 const INTACT_CACHE_TTL_MS = 3000;
 const intactCache = new Map(); // taskId -> { fp, result, at }
+const intactFingerprint = (task) =>
+  `${task.downloadAudio ? 1 : 0}|${task.audioPath}|${task.lyricsPath}|${task.coverPath}|${task.videoPath}`;
+
 function taskFilesIntact(task) {
   if (!task || task.status !== 'completed') return false;
-  const fp = `${task.audioPath}|${task.lyricsPath}|${task.coverPath}|${task.videoPath}`;
+  const fp = intactFingerprint(task);
   const hit = intactCache.get(task.id);
   if (hit && hit.fp === fp && Date.now() - hit.at < INTACT_CACHE_TTL_MS) {
     return hit.result;
@@ -323,16 +326,19 @@ function enqueueIntactProbe(task, fp) {
         && !(t.lyricsPath && !await pathPresentAsync(t.lyricsPath))
         && !(t.coverPath && !await pathPresentAsync(t.coverPath))
         && !(t.videoPath && !await pathPresentAsync(t.videoPath));
-      if (intactCache.size > 4096) intactCache.clear();
-      intactCache.set(task.id, { fp, result, at: Date.now() });
+      // 仅当本探针仍是该 task 最新指纹时才回写缓存与摘 inflight，防旧探针覆盖新指纹
+      if (intactInflight.get(task.id) === fp) {
+        if (intactCache.size > 4096) intactCache.clear();
+        intactCache.set(task.id, { fp, result, at: Date.now() });
+      }
     } finally {
-      intactInflight.delete(task.id);
+      if (intactInflight.get(task.id) === fp) intactInflight.delete(task.id);
     }
   });
   pumpIntactQueue();
 }
 function filesIntactCached(task) {
-  const fp = `${task.audioPath}|${task.lyricsPath}|${task.coverPath}|${task.videoPath}`;
+  const fp = intactFingerprint(task);
   const hit = intactCache.get(task.id);
   if (hit && hit.fp === fp) {
     if (Date.now() - hit.at < INTACT_CACHE_TTL_MS) return hit.result;
@@ -361,16 +367,16 @@ const memoSanitize = (name, maxBytes) => {
 // 锁是否仍被持有（续期 vs 判失败）。两处必须用同一套逻辑，否则判定不一致
 const taskLockKeys = (task) => {
   const outputDir = path.join(DOWNLOAD_BASE_DIR, task.playlistId.toString());
-  // 每段各留预算：文件名总长（含 ' - '/songId 后缀/扩展名）不得超 ext4 的 255B
-  const sanitizedArtist = memoSanitize(task.artist, 90);
-  const sanitizedSongName = memoSanitize(task.songName, 110);
-  // 同歌单内不同 songId 可能消毒后撞名：原始名不同（如 "x?" vs "x<"、"x." vs "x"）
-  // 会被 sanitizeFilename 坍缩成同一文件名互相覆盖——碰撞检测必须比较消毒后的名字
-  const siblings = downloadTasksRepo.listTasksByPlaylist(task.playlistId);
+  // 每段预算留足 ≥30B 给最长中间后缀（.relay.mp3.part / .prog.mp4.part 等），
+  // 保证 75 + 3 + 95 + 43 + 19 = 235B < POSIX 255B NAME_MAX，永不触发 ENAMETOOLONG
+  const sanitizedArtist = memoSanitize(task.artist, 75);
+  const sanitizedSongName = memoSanitize(task.songName, 95);
+  // 轻量名称投影（不反序列化全行 JSON）检测同歌单碰撞
+  const siblings = downloadTasksRepo.listTaskNamesByPlaylist(task.playlistId);
   const nameCollision = siblings.some(
     t => t.id !== task.id
-      && memoSanitize(t.artist, 90) === sanitizedArtist
-      && memoSanitize(t.songName, 110) === sanitizedSongName
+      && memoSanitize(t.artist, 75) === sanitizedArtist
+      && memoSanitize(t.songName, 95) === sanitizedSongName
   );
   const safeSongId = getSafeSongId(task);
   const baseFilename = nameCollision

@@ -19,6 +19,7 @@ const { HttpsProxyAgent } = require('https-proxy-agent');
 // 懒读而非启动快照：app_settings 覆盖/env 经 lib/settings 解析——设置页
 // 热改即刻生效，重启不追陈值（ytCookie 同口径）
 const { effectiveValue } = require('./settings');
+const sourceHealth = require('../services/unlock/health');
 
 // YouTube 系域名族：Innertube 端点（*.youtube.com / youtubei.googleapis.com）、
 // YouTube Music 歌词页（music.youtube.com——'youtube.com' 后缀判定本就覆盖，
@@ -45,7 +46,7 @@ function youtubeProxy() {
   let u = null;
   try {
     const p = new URL(ascii);
-    if (p.protocol === 'http:' || p.protocol === 'https:') u = p;
+    if ((p.protocol === 'http:' || p.protocol === 'https:') && p.port !== '0') u = p;
     // userinfo percent 形态验真：undici/axios 两侧都靠 decodeURIComponent
     // 拆 Basic——'%zz' 类裸百分号能过 URL parser（原样保留），到拨号/
     // config 期才炸 URIError；验不过按非法值降级
@@ -77,18 +78,17 @@ function ytDispatcher() {
   // key=''（未配置）时 cachedAgent 必为 null——快路径不重建也不误命中
   if (cachedAgent && cachedKey === key) return cachedAgent;
   const prev = cachedAgent;
+  const prevKey = cachedKey;
   cachedAgent = null;
   cachedKey = '';
   if (u) {
-    // maxHeaderSize=65536（64KB）：YouTube 首页响应头实测超 16KB（undici 默认）
-    // 导致 visitorData 抓取必现 UND_ERR_HEADERS_OVERFLOW——64KB 与 Node.js
-    // http parser 可选上限对齐。本 dispatcher 作用于 ytFetchOpts 覆盖的全部
-    // 出站（含 suggestqueries.google.com——非 YT 域亦同通道）；isYoutubeHost
-    // 闸只存在于 routes/proxy.js 与 routes/img-proxy.js 两个消费方
     cachedAgent = new ProxyAgent({ uri: u, maxHeaderSize: 65536 });
     cachedKey = key;
   }
-  prev?.destroy().catch(() => {}); // 旧池异步关——吞错防 unhandledRejection
+  // 代理变更时重置 youtube 源健康熔断（新出口 IP 立即可试，不白等 10min）
+  if (prevKey !== key) sourceHealth.resetSource('youtube');
+  // 优雅关闭旧池：等待在途音视频流自然完成后关闭连接，不粗暴 destroy 斩断活跃流
+  prev?.close().catch(() => {});
   return cachedAgent;
 }
 

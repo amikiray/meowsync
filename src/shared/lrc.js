@@ -70,7 +70,7 @@ export function parseLrc(text, fallbackOffsetSec = null) {
 // （判定必须在剥戳后——\w 含数字，先判会把 [0:05] 短戳词行误杀）
 export function plainLyricLines(text) {
   return String(text ?? '').split('\n')
-    .map((l) => l.replace(/^\s*(?:\[\d+:[^\]]*\]\s*)+/, '').trim())
+    .map((l) => l.replace(/^\uFEFF/, '').replace(INLINE_TAG_RE, '').replace(/^\s*(?:\[\d+:[^\]]*\]\s*)+/, '').trim())
     .filter((l) => l && !/^\[[\w-]+:/.test(l))
     .map((t) => ({ time: Infinity, text: t }));
 }
@@ -104,20 +104,30 @@ const nearestText = (rows, t, srcText) => {
   return (best && bd < MERGE_WINDOW_SEC && best.text.trim() !== srcText) ? best.text : null;
 };
 
-// 主 LRC + 附属层（译文/罗马音…）→ 合并 LRC 文本（落盘形态）。附属层
-// 无自身 [offset:] 时继承主层 offset（与播放面同口径）；主行戳原样
-// 回贴（保主层毫秒精度），附属行跟在主行后同戳落
+// 主 LRC + 附属层（译文/罗马音…）→ 合并 LRC 文本（落盘形态）。
+// 支持行首多时间戳（如 [00:10.00][01:20.00]Chorus）、UTF-8 BOM 与 \r\n；
+// 空文本时间戳行不附译文，避免把相邻行译文误贴到空白间奏行
 export function mergeLrcText(lrc, ...layers) {
   const mainOff = lrcOffsetSec(lrc) ?? 0;
   const layerRows = layers.map((l) => parseLrc(l, mainOff)).filter((r) => r.length);
   if (!layerRows.length) return String(lrc || '');
-  return String(lrc || '').split('\n').map((line) => {
-    const m = line.match(/^\[(\d+:\d{1,2}(?:[.:]\d{1,3})?)\]/);
+  const LEAD_TAGS_RE = /^\uFEFF?\s*((?:\[\d+:\d{1,2}(?:[.:]\d{1,3})?\]\s*)+)/;
+  return String(lrc || '').replace(/\r\n?/g, '\n').split('\n').map((line) => {
+    const m = line.match(LEAD_TAGS_RE);
     if (!m) return line;
-    const t = Math.max(0, tagSec(m[1]) - mainOff);
-    const srcText = line.slice(m[0].length).trim();
-    const extras = layerRows.map((rows) => nearestText(rows, t, srcText)).filter(Boolean);
-    return extras.length ? `${line}\n${extras.map((x) => `${m[0]}${x}`).join('\n')}` : line;
+    const srcText = line.slice(m[0].length).replace(INLINE_TAG_RE, '').trim();
+    if (!srcText) return line;
+    const tags = [...m[1].matchAll(/\[(\d+:\d{1,2}(?:[.:]\d{1,3})?)\]/g)];
+    if (!tags.length) return line;
+    const extraLines = [];
+    for (const tm of tags) {
+      const t = Math.max(0, tagSec(tm[1]) - mainOff);
+      for (const rows of layerRows) {
+        const hit = nearestText(rows, t, srcText);
+        if (hit) extraLines.push(`${tm[0]}${hit}`);
+      }
+    }
+    return extraLines.length ? `${line}\n${extraLines.join('\n')}` : line;
   }).join('\n');
 }
 
@@ -139,7 +149,7 @@ export const cleanLrcLineText = (s) => String(s ?? '')
 // 多（'此歌曲为纯音乐，请您欣赏'/'純音樂，請欣賞'/'纯音乐，敬请欣赏'），
 // 关键词+短行钉住的是「整份词没有真词文」而非某个固定模板；正文夹带
 // 关键词不算（≥3 行或任一行无关键词直接出局）——真实词不误伤
-const CREDIT_LINE_RE = /^(?:作?词|作?曲|编曲|演唱|制作|监制|出品|录入|歌词?制作|词|曲|op|sp|music)\s*[:：]/i;
+const CREDIT_LINE_RE = /^(?:作?[词詞]|作?曲|[编編]曲|演唱|[制製]作|[监監]制|出品|[录錄]入|歌[词詞]?[制製]作|[词詞]|曲|op|sp|music)\s*[:：]/i;
 const PLACEHOLDER_KW_RE = /纯音乐|純音樂|没有填词|沒有填詞|instrumental/i;
 export function isInstrumentalPlaceholder(text) {
   const body = plainLyricLines(text).map((l) => l.text).filter((t) => !CREDIT_LINE_RE.test(t));

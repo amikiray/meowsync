@@ -381,7 +381,7 @@ app.get('/qq/search-playlists', async (c) => {
   }
   const q = (c.req.query('q') || '').trim();
   if (!q || q.length > 100) return c.json({ code: 400, message: 'invalid query' }, 400);
-  const page = Math.max(1, Math.floor(+c.req.query('p')) || 1);
+  const page = Math.min(Math.max(1, Math.floor(+c.req.query('p')) || 1), 1000);
   const limit = Math.min(Math.max(1, Math.floor(+c.req.query('limit')) || 20), 50);
   try {
     const { playlists, total } = await searchPlaylists(q, { page, limit }, c.req.raw.signal);

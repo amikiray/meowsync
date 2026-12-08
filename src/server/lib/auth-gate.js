@@ -3,7 +3,7 @@
 // 「未配即开放」同口径；公网部署请完成 /auth/setup）。
 // 注册顺序见 server.js：cors → 本中间件 → compress → 静态 → 路由。
 const { isApiPath } = require('./api-path');
-const { corsOrigins, trustProxyEnabled } = require('./env');
+const { corsOrigins, effectiveHost } = require('./env');
 const { fail } = require('./http-error');
 const { rateLimit } = require('./rate-limit');
 const usersRepo = require('../repositories/users');
@@ -99,9 +99,7 @@ function csrfOriginOk(c) {
   try {
     const o = new URL(origin);
     const proto = o.protocol === 'http:' || o.protocol === 'https:';
-    const host = (trustProxyEnabled()
-      && (c.req.header('x-forwarded-host') || '').split(',')[0].trim())
-      || c.req.header('host') || '';
+    const host = effectiveHost(c);
     return (proto && host && o.host.toLowerCase() === host.toLowerCase())
       || corsOrigins().includes(o.origin);
   } catch {

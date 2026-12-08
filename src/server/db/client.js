@@ -270,9 +270,12 @@ function migrateLegacyTables(database) {
   `);
 
   // track_count 展示计数与实际行数可能漂移（历史截断导入/崩溃窗口）——
-  // 启动时收敛为真实行数，前端"已下载 x/y"分母才可信
+  // 仅对存在漂移的行执行写操作，避免每次 getDb()（含工具脚本）无条件全表写 WAL
   database.exec(`
     UPDATE playlists SET track_count = (
+      SELECT COUNT(*) FROM playlist_tracks WHERE playlist_tracks.playlist_id = playlists.id
+    )
+    WHERE track_count != (
       SELECT COUNT(*) FROM playlist_tracks WHERE playlist_tracks.playlist_id = playlists.id
     )
   `);
@@ -301,8 +304,9 @@ function migrateSyncItems(database) {
 }
 
 function initSchema(database) {
-  database.pragma('journal_mode = WAL');
+  // busy_timeout 必须在 journal_mode = WAL 之前生效，防多进程并发开库瞬间 SQLITE_BUSY
   database.pragma('busy_timeout = 5000');
+  database.pragma('journal_mode = WAL');
   database.pragma('foreign_keys = ON');
   database.exec(`
     CREATE TABLE IF NOT EXISTS playlists (
@@ -579,9 +583,22 @@ function initSchema(database) {
 function getDb() {
   if (db) return db;
   ensureDataDir();
-  db = new Database(dbPath);
-  initSchema(db);
+  const instance = new Database(dbPath);
+  try {
+    initSchema(instance);
+  } catch (e) {
+    try { instance.close(); } catch { /* 清理失败句柄 */ }
+    throw e;
+  }
+  db = instance;
   return db;
 }
 
-module.exports = { getDb, dbPath, dataDir };
+function closeDb() {
+  if (!db) return;
+  const cur = db;
+  db = null;
+  try { cur.close(); } catch { /* 停机忽略 */ }
+}
+
+module.exports = { getDb, closeDb, dbPath, dataDir };

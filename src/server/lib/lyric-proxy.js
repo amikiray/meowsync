@@ -60,10 +60,12 @@ function lyricDispatcher() {
   cachedAgent = null;
   cachedKey = '';
   if (u) {
-    cachedAgent = new ProxyAgent(u);
+    // 拨号级 3s 超时（connect.timeout）：黑洞代理触发 UND_ERR_CONNECT_TIMEOUT 精准走回退，
+    // 不影响响应头/读体阶段，避免慢上游 TTFB >3s 被误判为死代理而静默泄露本机 IP
+    cachedAgent = new ProxyAgent({ uri: u, connect: { timeout: PROXY_DIAL_PROBE_MS } });
     cachedKey = key;
   }
-  prev?.destroy().catch(() => {}); // 旧池异步关——吞错防 unhandledRejection
+  prev?.close().catch(() => {}); // 优雅关闭旧池，等待在途请求完成
   return cachedAgent;
 }
 
@@ -125,20 +127,28 @@ let fallbackWarnedKey = '';
 async function lyricFetch(url, opts) {
   const d = lyricDispatcher();
   if (!d) return fetch(url, opts);
-  // 探针只挂首发跳（带 dispatcher 那发）：直连重发与未配置形态都不加预算
-  const probeSignal = opts?.signal
-    ? AbortSignal.any([opts.signal, AbortSignal.timeout(PROXY_DIAL_PROBE_MS)])
-    : AbortSignal.timeout(PROXY_DIAL_PROBE_MS);
+  // 拨号/响应头探针：用可控 AbortController 包装 AbortSignal.timeout(3s)，
+  // 一旦响应头落地即解除监听（settled=true），避免 3s 探针在后续读体阶段误杀慢响应
+  const probe = AbortSignal.timeout(PROXY_DIAL_PROBE_MS);
+  const probeAc = new AbortController();
+  let settled = false;
+  const onProbeAbort = () => { if (!settled) probeAc.abort(probe.reason); };
+  if (probe.aborted) probeAc.abort(probe.reason);
+  else probe.addEventListener('abort', onProbeAbort, { once: true });
+  const sig = opts?.signal ? AbortSignal.any([opts.signal, probeAc.signal]) : probeAc.signal;
   try {
-    return await fetch(url, { ...opts, dispatcher: d, signal: probeSignal });
+    const res = await fetch(url, { ...opts, dispatcher: d, signal: sig });
+    settled = true;
+    probe.removeEventListener('abort', onProbeAbort);
+    return res;
   } catch (e) {
-    // 谁掐谁的责：opts.signal 已 aborted = 调用方伞超时/取消——真时限，
-    // 回退会穿透预算，原样上抛
+    settled = true;
+    probe.removeEventListener('abort', onProbeAbort);
+    // 调用方伞超时/取消：真时限，绝不回退
     if (opts?.signal?.aborted) throw e;
-    // 走到这 opts.signal 无恙：合成信号已 aborted ⇒ 是 3s 探针掐的（拨号
-    // 无应答的黑洞面）→ 回退；否则按连接级码族判——族外（对端行为/
-    // AbortError/族外 TypeError）上抛
-    if (!probeSignal.aborted && !isProxyConnFail(e)) throw e;
+    // 连接级失败或 3s 拨号黑洞探针触发才回退直连；对端拒绝/族外错误原样上抛
+    const probeFired = probeAc.signal.aborted && (e?.name === 'TimeoutError' || e === probeAc.signal.reason);
+    if (!isProxyConnFail(e) && !probeFired) throw e;
     if (fallbackWarnedKey !== cachedKey) {
       fallbackWarnedKey = cachedKey;
       console.warn('[lyric-proxy] LYRIC_PROXY 代理连接级失败——本请求起剥代理直连重试');
