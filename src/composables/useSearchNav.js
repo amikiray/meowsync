@@ -698,6 +698,7 @@ export function useSearchNav({
       // 接口对不存在的歌单返回无 id 的空壳对象（{ tracks: [] }），须校验后再打开
       if (playlist && playlist.id != null) {
         previewOwnsLoading = false
+        loadingSongs.value = false
         await openSearchPlaylist(playlist, { prefetched: playlist })
         // 只在确有提交输入且框里仍是本次输入时才清——popstate/深链（rawQuery 空）
         // 或预览途中用户新敲的字不抹

@@ -295,7 +295,9 @@ export function useRemoteControl(deps) {
     if (remoteMode.value === 'host') sendRemoteState()
   })
 
-  let hostStopped = false
+  // 初始为停机态（connectRemoteHost 显式开启后置 false）：防冷启 /auth/status 未落定时
+  // window online 事件抢跑建连；AuthGate 弹门/卸载调 disconnectRemoteHost 重新置 true
+  let hostStopped = true
   // 网络恢复时自愈重连：断网期间用尽重连次数后，恢复在线即可重新连回；
   // 主动断开（AuthGate 弹门/卸载）后置 hostStopped=true，禁止 online 偷偷门后重连
   const onOnline = () => {

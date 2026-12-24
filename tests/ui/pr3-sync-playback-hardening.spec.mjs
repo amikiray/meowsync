@@ -196,6 +196,26 @@ describe('PR3: frontend sync durability, bootstrap safety, tombstone atomicity &
     resolveDetail({ id: 999888, name: 'Late', tracks: [] })
     await p
     expect(loadingSongs.value).toBe(false)
+
+    // 回归：重新预览已选中的非库歌单（selectPlaylist 早退）也不得把 loadingSongs 卡死在 true
+    const alreadySelected = ref({ id: 777666, name: 'Same' })
+    const nav2 = useSearchNav({
+      gates,
+      searchQuery: ref(''),
+      currentSong: ref(null),
+      watchTab: ref('queue'),
+      isFullscreenPlayerOpen: ref(false),
+      userPlaylists: ref([]),
+      selectedPlaylist: alreadySelected,
+      loadingSongs,
+      selectPlaylist: vi.fn().mockResolvedValue(true),
+      savePlaylistsToStorage: vi.fn(),
+      playSong: vi.fn(),
+    })
+    getPlaylistDetailMock.mockResolvedValueOnce({ id: 777666, name: 'Same', tracks: [] })
+    await nav2.previewPlaylistById('777666', '777666')
+    expect(loadingSongs.value).toBe(false)
+
     wrapper.unmount()
   })
 
