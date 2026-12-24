@@ -17,7 +17,7 @@ const { BVID_RE, sanePublishMs } = require('../../shared/predicates.js');
 const { manualStreamOverride } = require('../services/unlock/manual-stream');
 // 上游交互原语（cookie 头/biliFetch/选流/分P/bvid 解析）在 lib/bilibili.js——
 // file-downloader 的 bv_* 分发共用同一实现，不维护两份客户端
-const { biliFetch, pickStreamList, playbackHeightTier, pickStreams, pickPageParam, pickCidFromView, flatUrls, viewQuery, resolveBiliLink, hasBiliCookie, QN_HEIGHT,
+const { biliFetch, pickStreamList, playbackHeightTier, pickStreams, pickPageParam, pickCidFromView, flatUrls, viewQuery, resolveBiliLink, hasBiliCookie, biliCookieFingerprint, QN_HEIGHT,
   biliSearchVideos, biliSuggest, biliRelated, musicZoneOf } = require('../lib/bilibili');
 
 const app = new Hono();
@@ -400,10 +400,9 @@ const resolveStreamSetShared = ({ bvid, cidParam, pageWanted, kind, prefer, skip
   // 决定（?p 是死参数）——?cid=X 与 ?cid=X&p=9 产物本就相同理应共键，
   // 裸双段拆键会让复访永不命中。prefer 用令牌门之后的终值——best 与
   // 常规档是不同字节实体，绝不共键
-  // 纳入当前 cookie 登录态位：设置页热更新 BILI_COOKIE 后立即切换缓存分片，
-  // 避免匿名 480p 缓存档遮蔽刚配置的 VIP/登录高画质档 10 分钟
-  const authBit = hasBiliCookie() ? 1 : 0;
-  const fold = `${bvid}|${cidParam ? `c${cidParam}` : `p${pageWanted}`}|${kind}|${prefer || ''}|a${authBit}`;
+  // 纳入当前 cookie 指纹：区分匿名、旧/过期 Cookie 与新换 VIP Cookie，热更新即时切分片
+  const authFp = biliCookieFingerprint ? biliCookieFingerprint() : (hasBiliCookie() ? '1' : '0');
+  const fold = `${bvid}|${cidParam ? `c${cidParam}` : `p${pageWanted}`}|${kind}|${prefer || ''}|a${authFp}`;
   // retry 位进 inflight 键尾保键面语义（重试不搭常规链便车——yt 同构），
   // 不进 cacheKey：写钉死常规段治愈写——重试解出的新产物落在常规键上
   // 才能治好可能已死的旧档；写进 |1 段是死写（retry 永不读缓存）
@@ -565,6 +564,7 @@ app.get('/bilibili/stream', async (c) => {
     // skipCache（?retry=1）：前端 _streamRetried 重试旁路正缓存读——缓存的
     // 死档（形态合法但上游 403/吊销）不再把重试钉在同一份产物上；写仍落
     // 常规键治愈旧档（yt/qq 同口径）
+    if (c.req.raw.signal?.aborted) return c.body(null, 499);
     let set = null;
     let ownErr = null; // 自有源错误存外侧——绑定腿也空/死时回原分档路径
     try {

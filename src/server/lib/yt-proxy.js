@@ -16,6 +16,7 @@
 const { ProxyAgent } = require('undici');
 const { HttpProxyAgent } = require('http-proxy-agent');
 const { HttpsProxyAgent } = require('https-proxy-agent');
+const { createHash } = require('crypto');
 // 懒读而非启动快照：app_settings 覆盖/env 经 lib/settings 解析——设置页
 // 热改即刻生效，重启不追陈值（ytCookie 同口径）
 const { effectiveValue } = require('./settings');
@@ -118,4 +119,17 @@ function ytAxiosProxyFor(hostname) {
   };
 }
 
-module.exports = { isYoutubeHost, youtubeProxy, ytDispatcher, ytAxiosProxyFor };
+// 代理变更指纹（短哈希，绝不泄露凭据本体）：供上游 IP 绑定流缓存、SABR 闸控缓存、
+// visitorData 缓存感知 yt_proxy 热更新并即时失效旧出口 IP 产物
+let fpCachedRaw = '';
+let fpCachedHash = '0';
+function ytProxyFingerprint() {
+  const u = youtubeProxy();
+  const raw = u ? u.href : '';
+  if (raw === fpCachedRaw) return fpCachedHash;
+  fpCachedRaw = raw;
+  fpCachedHash = raw ? createHash('sha256').update(raw).digest('hex').slice(0, 12) : '0';
+  return fpCachedHash;
+}
+
+module.exports = { isYoutubeHost, youtubeProxy, ytDispatcher, ytAxiosProxyFor, ytProxyFingerprint };

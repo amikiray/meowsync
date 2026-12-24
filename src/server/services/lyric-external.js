@@ -355,7 +355,10 @@ async function ytmPost(endpoint, body, signal) {
     ...EXT_FETCH_GUARD,
     ...ytmOpts(),
   });
-  if (!res.ok) throw new Error(`ytm ${endpoint} HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`ytm ${endpoint} HTTP ${res.status}`);
+  }
   return readJsonCapped(res);
 }
 
@@ -468,6 +471,7 @@ async function lrclibSearchList(q, signal) {
   let res = await doFetch();
   if (res.status === 429) {
     const waitSec = Number(res.headers.get('retry-after'));
+    await res.body?.cancel().catch(() => {});
     // Retry-After 过长/缺省不硬等——判失败换下一源，比堵调用方强
     if (!Number.isFinite(waitSec) || waitSec <= 0 || waitSec > RETRY_AFTER_MAX_SEC) {
       throw new Error('lrclib 限流');
@@ -478,10 +482,14 @@ async function lrclibSearchList(q, signal) {
   // 5xx 单点重试：观测过真实 503 抖动——800ms 后原样重发一次再判死。
   // 429 分支语义不动（Retry-After 已尊重过）；重发仍走 doFetch 同防御面
   if (!res.ok && res.status >= 500) {
+    await res.body?.cancel().catch(() => {});
     await abortableSleep(RETRY_5XX_DELAY_MS, signal);
     res = await doFetch();
   }
-  if (!res.ok) throw new Error(`lrclib HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`lrclib HTTP ${res.status}`);
+  }
   return readJsonCapped(res);
 }
 
@@ -617,8 +625,14 @@ async function lrclibGetById(id, signal) {
     signal: timedSignal(signal, SRC_REQ_TIMEOUT_MS),
     ...EXT_FETCH_GUARD,
   });
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`lrclib get HTTP ${res.status}`);
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`lrclib get HTTP ${res.status}`);
+  }
   const it = await readJsonCapped(res);
   if (!it || typeof it !== 'object' || it.id == null) return null;
   const syncedText = String(it.syncedLyrics || '').trim();
@@ -651,7 +665,10 @@ async function kugouSearchList(kw, durationSec, signal) {
     signal: timedSignal(signal, SRC_REQ_TIMEOUT_MS),
     ...EXT_FETCH_GUARD,
   });
-  if (!sres.ok) throw new Error(`kugou search HTTP ${sres.status}`);
+  if (!sres.ok) {
+    await sres.body?.cancel().catch(() => {});
+    throw new Error(`kugou search HTTP ${sres.status}`);
+  }
   return readJsonCapped(sres);
 }
 
@@ -666,7 +683,10 @@ async function kugouDownloadLrc(id, accesskey, signal) {
     signal: timedSignal(signal, SRC_REQ_TIMEOUT_MS),
     ...EXT_FETCH_GUARD,
   });
-  if (!dres.ok) return null;
+  if (!dres.ok) {
+    await dres.body?.cancel().catch(() => {});
+    return null;
+  }
   const dbody = await readJsonCapped(dres);
   // 非 LRC 载荷拒收（换条不恋战）：fmt 协商失败回 'krc' 等其它格式
   if (dbody?.fmt != null && String(dbody.fmt).toLowerCase() !== 'lrc') return null;
@@ -1541,7 +1561,7 @@ const candProbeTop = (pool) => pool.slice()
 // miss 归队列），miss 队列按 CAND_PROBE_BATCH 分片顺序探测（批内
 // Promise.all——瞬时并发面压到 5 而非 15 齐发）；out 槽保收顶序即
 // 出池序（合并层仍按 _form→_diff 重排，此序只兜同键稳定位）
-async function probeCandLyrics(pool, probe) {
+async function probeCandLyrics(pool, probe, signal = null) {
   const out = new Array(pool.length);
   const queue = [];
   for (const [i, cand] of pool.entries()) {
@@ -1565,12 +1585,15 @@ async function probeCandLyrics(pool, probe) {
     queue.push({ i, cand, key, ck: cand.extId });
   }
   for (let b = 0; b < queue.length; b += CAND_PROBE_BATCH) {
+    // 伞信号（15s 单源预算）或调用方中止时提前收批次，保留前序已命中缓存与已探出的候选
+    if (signal?.aborted) break;
     await Promise.all(queue.slice(b, b + CAND_PROBE_BATCH).map(async (s) => {
       // 词文后处理与缓存写全收进 try——parseLrcLines/candPreview/
       // cacheWrite 的同步抛与异步拒包同归「故障保留」，不再灭整源
       // （旧面在 try 外，一条畸形词文让 Promise.all 整池判死）
       try {
         const lrc = await probe(s.key);
+        if (signal?.aborted) return;
         if (!lrc) {
           candProbeWrite(s.ck, null);    // 确定无词——走独立负窗 TTL 固化
           return;
@@ -1583,8 +1606,9 @@ async function probeCandLyrics(pool, probe) {
         });
         out[s.i] = s.cand;
       } catch (e) {
+        if (signal?.aborted) return;
         // bizCode===-1901 是 QQ 实测「该曲无词」码——确定无词滤出+负窗
-        // 固化；其余 bizCode（风控/权限/未知码）、传输错、伞 abort 全归
+        // 固化；其余 bizCode（风控/权限/未知码）、传输错全归
         // 传输故障——保留条目不写缓存（故障不固化）
         if (e?.bizCode === -1901) {
           try { candProbeWrite(s.ck, null); } catch { /* 负窗写入尽力而为 */ }
@@ -1641,7 +1665,7 @@ async function neteaseCandidates({ songId, title, artist, durationSec, signal })
   return probeCandLyrics(candProbeTop(pool), async (key) => {
     const res = await neteaseCall('lyric', { id: key }, signal);
     return neteaseLyricBody(res?.body).lrc;
-  });
+  }, signal);
 }
 
 // 候选池曲库源·QQ：searchSongs 三层兜底收口在 lib/qq 内（soso→shc→
@@ -1687,7 +1711,7 @@ async function qqCandidates({ songId, title, artist, durationSec, signal }) {
   return probeCandLyrics(candProbeTop(pool), async (key) => {
     const r = await qq.getLyric(key, signal);
     return String(r?.lyric || '');
-  });
+  }, signal);
 }
 
 // ytm 支路限 yt_ 曲（videoId 直达）：候选存在的前提是词真拿得到——
@@ -1739,16 +1763,13 @@ async function searchLyricCandidates({ songId, title, artist, durationSec, signa
     try {
       return await p;
     } catch (e) {
-      // 穿透判定只凭调用方信号——不看 e.aborted：源内部走的是伞信号
-      // （timedSignal 合成），伞时限自裁或源内 Retry-After 睡眠被伞掐醒
-      // 都产带 .aborted 的 abortErr；误穿透会让路由对仍连接的客户端回
-      // 499。调用方断连才穿透（整池响应已无人接收）；源自身故障/伞超时
-      // 都只灭自己一角——warn 留痕可回放
       if (signal?.aborted) throw abortErr();
       console.warn(`[lyric-ext] 候选池 ${name} 源失败：${e?.message || e}`);
       return [];
     }
   }));
+  // 各源退化收口返回部分池时，若调用方自身已断连仍须按 abort 穿透（路由回 499）
+  if (signal?.aborted) throw abortErr();
   const all = pools.flat();
   // 形态序 _form 先决（0=最严形态——降轮命中是不同曲的可能性高，时长差
   // 贴近不翻案特异性）→ 时长差升序（null 殿后）→ 源序；同键内保上游

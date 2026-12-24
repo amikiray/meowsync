@@ -52,8 +52,7 @@ const {
 const { unlockManualPickBody } = require('../../shared/contracts.js');
 const {
   NETEASE_ID_BOUNDED_RE, YT_ID_RE, BVID_RE,
-  QQ_SONG_ID_RE, BV_TRACK_ID_RE, YT_TRACK_ID_RE,
-  isBiliDirectBindInput,
+  isBiliDirectBindInput, canonicalizeTrackId,
 } = require('../../shared/predicates.js');
 const { forgetManualStream } = require('../services/unlock/manual-stream');
 // 直绑行远端解析的上游原语：resolveBiliLink 逐跳白名单跳解（SSRF 防线
@@ -73,21 +72,7 @@ const app = new Hono();
 // 行 bv.replace(/^bv/i,'BV') 同法先例）。qq_/yt_ RE 无 /i，原样即规范形。
 // file_/mix_/ext_ 词源命名空间不收（同型撞名区见 predicates L37-61）——
 // 返 null=非法形态；必须在过闸后调，Number('')=0 会洗出假 '0'
-const canonManualTrackId = (id) => {
-  const s = String(id ?? '').trim();
-  if (NETEASE_ID_BOUNDED_RE.test(s)) return String(Number(s));
-  const bvM = s.match(BV_TRACK_ID_RE);
-  if (bvM) {
-    // _p 尾段同归一：/bilibili/stream 只在 pageWanted>1 时产 _pN 轨道键
-    //（?p=0/1→裸 bv_X、?p=03→_p3；与 buildBilibiliSong id 编码及端点
-    // trackKey 同构公式）。_p0/_p1/_p01 原样落库=端点永不命中的僵尸
-    // 绑定族；parseInt 一并收掉 RE /i 放行的大写 '_P03' 与前导零
-    const p = bvM[2] ? parseInt(bvM[2], 10) : 0;
-    return `bv_${'BV' + bvM[1].slice(2)}${p > 1 ? `_p${p}` : ''}`;
-  }
-  if (QQ_SONG_ID_RE.test(s) || YT_TRACK_ID_RE.test(s)) return s;
-  return null;
-};
+const canonManualTrackId = (id) => canonicalizeTrackId(id, { allowFile: false });
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 // mediaId 严校（SSRF 口径）：服务端永不接 URL 串——b23.tv/bili2233.cn
 // 短链与 av 号经 GET /unlock/resolve-media 远端解析归一成净形 BV 后

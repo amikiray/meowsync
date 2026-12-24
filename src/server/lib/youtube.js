@@ -12,7 +12,7 @@ const { createHash } = require('crypto');
 const { effectiveValue } = require('./settings');
 // YT 出站代理（YT_PROXY）：ytDispatcher() 懒建共享——配了就把
 // youtube.com/youtubei 出口全部换道，未配挂共享直连兜底 Agent
-const { ytDispatcher } = require('./yt-proxy');
+const { ytDispatcher, ytProxyFingerprint } = require('./yt-proxy');
 const { awaitWithSignal } = require('./stream-resolve-cache');
 const sourceHealth = require('../services/unlock/health');
 const YT_TIMEOUT_MS = 15000;
@@ -60,8 +60,21 @@ let visitorDataCache = null;
 let visitorDataAt = 0;
 let visitorDataFailAt = 0;          // 抓取失败负缓存——首页不可达时别每请求白打
 let visitorDataInflight = null;     // 冷缓存并发单飞：在途抓取共享同一 promise
+let visitorDataProxyFp = null;      // 绑定对应 yt_proxy 指纹：热切代理立即失效正/负缓存
 const VISITOR_TTL_MS = 30 * 60e3;
 const VISITOR_FAIL_TTL_MS = 2 * 60e3;
+
+const syncVisitorProxyEpoch = () => {
+  const fp = ytProxyFingerprint();
+  if (visitorDataProxyFp !== fp) {
+    visitorDataProxyFp = fp;
+    visitorDataCache = null;
+    visitorDataAt = 0;
+    visitorDataFailAt = 0;
+    visitorDataInflight = null;
+  }
+  return fp;
+};
 const DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
 // 代理附加位：代理在位 → dispatcher 全部 youtube.com 系请求共享同一个
@@ -93,19 +106,22 @@ const WEB_CLIENT = {
 
 // 只读取用：新鲜才给、过期/null 都回 null——不发请求。给「有则带上、
 // 无则匿名」的消费方（innertubeSearch/各形态首试）用，不触发网络
-const freshVisitorData = () =>
-  (visitorDataCache && Date.now() - visitorDataAt < VISITOR_TTL_MS)
+const freshVisitorData = () => {
+  syncVisitorProxyEpoch();
+  return (visitorDataCache && Date.now() - visitorDataAt < VISITOR_TTL_MS)
     ? visitorDataCache : null;
+};
 
 // 主动取用：新鲜直返、过期重抓、失败冷却期直接 null（不抛）。
 // 「必须带凭据」的消费方（VISIONOS/LOGIN_REQUIRED 重试）统一走这里——
 // 新鲜度判断集中在这一个入口，别处裸读缓存会把过期凭据无限期发出去
 async function getVisitorData(extraSignal) {
   if (extraSignal?.aborted) throw new Error('aborted');
+  const startFp = syncVisitorProxyEpoch();
   if (freshVisitorData()) return visitorDataCache;
   if (Date.now() - visitorDataFailAt < VISITOR_FAIL_TTL_MS) return null;
   if (!visitorDataInflight) {
-    visitorDataInflight = (async () => {
+    const flight = (async () => {
       try {
         const res = await fetch('https://www.youtube.com', {
           headers: { 'User-Agent': DESKTOP_UA },
@@ -119,15 +135,18 @@ async function getVisitorData(extraSignal) {
         const html = await res.text();
         const m = html.match(/"VISITOR_DATA":"([^"]+)"/);
         if (!m) throw new Error('visitorData 提取失败');
-        visitorDataCache = m[1];
-        visitorDataAt = Date.now();
-        return visitorDataCache;
+        if (visitorDataProxyFp === startFp) {
+          visitorDataCache = m[1];
+          visitorDataAt = Date.now();
+        }
+        return m[1];
       } catch (e) {
-        visitorDataFailAt = Date.now();
+        if (visitorDataProxyFp === startFp) visitorDataFailAt = Date.now();
         console.warn('[youtube] visitorData 抓取失败:', e.message, ...(e.cause?.code ? [e.cause.code] : []));
         return null;
       }
-    })().finally(() => { visitorDataInflight = null; });
+    })().finally(() => { if (visitorDataInflight === flight) visitorDataInflight = null; });
+    visitorDataInflight = flight;
   }
   const vd = await awaitWithSignal(visitorDataInflight, extraSignal);
   if (extraSignal?.aborted) throw new Error('aborted');
@@ -1402,4 +1421,15 @@ async function ytSuggest(q, extraSignal) {
   };
 }
 
-module.exports = { fetchPlayer, fetchPlayerWith, innertubeSearch, fetchWatchNext, ytSuggest, fetchYtPlaylistPage, pickStreamList, hasYtCookie, parseOriginalRef, resolveOriginalInfo, _clearOriginalMemo, resolvePublishedAt, _clearBasicsMemo, YT_TIMEOUT_MS };
+// Cookie 指纹（短哈希，绝不泄露 Cookie 本体）：供流/闸控缓存感知 YT_COOKIE 热换
+let ytCookieFpRaw = '';
+let ytCookieFpHash = '0';
+function ytCookieFingerprint() {
+  const c = ytCookie();
+  if (c === ytCookieFpRaw) return ytCookieFpHash;
+  ytCookieFpRaw = c;
+  ytCookieFpHash = c ? createHash('sha256').update(c).digest('hex').slice(0, 12) : '0';
+  return ytCookieFpHash;
+}
+
+module.exports = { fetchPlayer, fetchPlayerWith, innertubeSearch, fetchWatchNext, ytSuggest, fetchYtPlaylistPage, pickStreamList, hasYtCookie, ytCookieFingerprint, parseOriginalRef, resolveOriginalInfo, _clearOriginalMemo, resolvePublishedAt, _clearBasicsMemo, YT_TIMEOUT_MS };
