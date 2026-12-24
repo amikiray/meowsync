@@ -153,6 +153,10 @@ const NEG_TTL_MS = 10 * 60 * 1000;
 // 全级联重跑会吃满级联上限——短窗把「局部故障」与「真无词」分开固化
 const DIRTY_NEG_TTL_MS = 90 * 1000;
 const resultCache = new Map();   // key -> {res: result|null, at}
+// 候选池探针独立缓存（与 fetchExternalLyric 级联结果分池）：
+// 防止打开几次 LyricPicker 的上百条原始候选探针挤爆 500 槽共享 resultCache
+const CAND_PROBE_CACHE_CAP = 500;
+const candProbeCache = new Map(); // extId -> {res: result|null, at}
 const inflight = new Map();      // key -> Promise<result|null>
 
 function cacheKeyOf({ songId, title, artist, durationSec, videoId }) {
@@ -182,13 +186,35 @@ function cacheRead(key) {
 }
 
 // ttl 覆写只用于混合故障的短负窗（DIRTY_NEG_TTL_MS）——正负结果仍走
-// 默认窗
+// 默认窗；更新已有键时先 delete 再 set 保持 LRU 刷尾语义
 function cacheWrite(key, res, ttl) {
-  // 满容挤最旧（队首）——FIFO 挤出与路由层会话缓存同口径
-  if (resultCache.size >= CACHE_CAP && !resultCache.has(key)) {
+  if (resultCache.has(key)) {
+    resultCache.delete(key);
+  } else if (resultCache.size >= CACHE_CAP) {
     resultCache.delete(resultCache.keys().next().value);
   }
   resultCache.set(key, { res, at: Date.now(), ttl });
+}
+
+function candProbeRead(extId) {
+  const e = candProbeCache.get(extId);
+  if (!e) return { hit: false };
+  if (Date.now() - e.at > (e.res ? POS_TTL_MS : NEG_TTL_MS)) {
+    candProbeCache.delete(extId);
+    return { hit: false };
+  }
+  candProbeCache.delete(extId);
+  candProbeCache.set(extId, e);
+  return { hit: true, res: e.res };
+}
+
+function candProbeWrite(extId, res) {
+  if (candProbeCache.has(extId)) {
+    candProbeCache.delete(extId);
+  } else if (candProbeCache.size >= CAND_PROBE_CACHE_CAP) {
+    candProbeCache.delete(candProbeCache.keys().next().value);
+  }
+  candProbeCache.set(extId, { res, at: Date.now() });
 }
 
 // ── 公共小件 ──
@@ -292,25 +318,9 @@ const markVerified = (hit) => Object.defineProperty(hit, 'verified', { value: tr
 // follow 到被劫持的落点
 const EXT_FETCH_GUARD = { redirect: 'manual' };
 // 响应体量闸：歌词 JSON 合理上限远低于 2MB——上游异常/被劫持回大体积
-// 响应时不让它整坨进内存。无 stream 面（测试桩/特殊实现）退 res.json()
+const { readJsonCapped: readJsonCappedShared } = require('../lib/http-body');
 const MAX_EXT_BODY_BYTES = 2 * 1024 * 1024;
-async function readJsonCapped(res) {
-  const reader = res.body?.getReader?.();
-  if (!reader) return res.json();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value?.byteLength || 0;
-    if (size > MAX_EXT_BODY_BYTES) {
-      try { await reader.cancel(); } catch { /* 拒收尽力而为 */ }
-      throw new Error('外源响应体超限');
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8'));
-}
+const readJsonCapped = (res) => readJsonCappedShared(res, MAX_EXT_BODY_BYTES, '外源响应体超限');
 
 // 可中止 sleep——429 Retry-After 等待期间调用方断连要即时醒
 const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -319,6 +329,7 @@ const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
     signal?.removeEventListener('abort', onAbort);
     resolve();
   }, ms);
+  t.unref?.();
   const onAbort = () => { clearTimeout(t); reject(abortErr()); };
   signal?.addEventListener('abort', onAbort, { once: true });
 });
@@ -1213,10 +1224,9 @@ async function fetchByExtId(extId, { signal, token } = {}) {
   const m = EXT_LYRIC_ID_STRICT_RE.exec(id);
   if (!m) return null;
   const [, src, key] = m;
-  // 进程内 LRU 先扫：下载相位几分钟前级联出的词，与手选候选池
-  // cand_probe: 条目（netease/qq 探针探中、lrclib 检索内嵌词、ytm 已取
-  // 词——POST /lyric/manual 选定免二次上游往返）都走这层免一跳；比对
-  // 用 trim 后的 id——入参带空白时原串比对必漏
+  // 先 O(1) 查独立候选探针缓存，再扫级联结果 LRU：免二次上游往返且不互相挤占
+  const probed = candProbeRead(id);
+  if (probed.hit && probed.res) return probed.res;
   for (const e of resultCache.values()) {
     if (e.res && e.res.extId === id && Date.now() - e.at <= POS_TTL_MS) {
       return e.res;
@@ -1425,10 +1435,8 @@ async function lrclibCandidates({ songId, title, artist, durationSec, signal }) 
           const syncedText = String(it.syncedLyrics || '').trim();
           const plainText = String(it.plainLyrics || '').trim();
           const extId = `lrclib_${it.id}`;
-          // 检索回包内嵌词文——顺带落 cand_probe: 正缓存（与 netease/qq
-          // 探针同键位、与 lrclibGetById 同形状）：用户点选这条时
-          // fetchByExtId 的 LRU 扫描直接命中，免 /api/get 二次上游往返
-          cacheWrite(`cand_probe:${extId}`, {
+          // 检索回包内嵌词文——顺带落独立 candProbeCache（不挤占 resultCache）
+          candProbeWrite(extId, {
             lrc: syncedText || plainText,
             plain: syncedText && plainText ? plainText : undefined,
             source: 'lrclib', extId, synced: Boolean(syncedText),
@@ -1541,8 +1549,7 @@ async function probeCandLyrics(pool, probe) {
     // 键形预滤层已兜住脏条（netease/qq 各自 re），此判是双保险——
     // 键形对不上的 extId 连探针都不配吃
     if (!key) continue;
-    const ck = `cand_probe:${cand.extId}`;
-    const hit = cacheRead(ck);
+    const hit = candProbeRead(cand.extId);
     if (hit.hit) {
       // 负命中（res:null 在 NEG_TTL 窗内）=确定无词——直接滤出不重探
       if (!hit.res) continue;
@@ -1555,7 +1562,7 @@ async function probeCandLyrics(pool, probe) {
         continue;
       } catch { /* 落回探测队列 */ }
     }
-    queue.push({ i, cand, key, ck });
+    queue.push({ i, cand, key, ck: cand.extId });
   }
   for (let b = 0; b < queue.length; b += CAND_PROBE_BATCH) {
     await Promise.all(queue.slice(b, b + CAND_PROBE_BATCH).map(async (s) => {
@@ -1565,13 +1572,13 @@ async function probeCandLyrics(pool, probe) {
       try {
         const lrc = await probe(s.key);
         if (!lrc) {
-          cacheWrite(s.ck, null);        // 确定无词——走现成负窗 TTL 固化
+          candProbeWrite(s.ck, null);    // 确定无词——走独立负窗 TTL 固化
           return;
         }
         const synced = parseLrcLines(lrc).length > 0;
         s.cand.preview = candPreview(lrc);
         s.cand.synced = synced;
-        cacheWrite(s.ck, {
+        candProbeWrite(s.ck, {
           lrc, source: s.cand.source, extId: s.cand.extId, synced,
         });
         out[s.i] = s.cand;
@@ -1580,7 +1587,7 @@ async function probeCandLyrics(pool, probe) {
         // 固化；其余 bizCode（风控/权限/未知码）、传输错、伞 abort 全归
         // 传输故障——保留条目不写缓存（故障不固化）
         if (e?.bizCode === -1901) {
-          try { cacheWrite(s.ck, null); } catch { /* 负窗写入尽力而为 */ }
+          try { candProbeWrite(s.ck, null); } catch { /* 负窗写入尽力而为 */ }
           return;
         }
         s.cand.synced = null;            // 漏网条如实「未知」——非纯文本占位
@@ -1692,9 +1699,8 @@ async function ytmCandidate({ songId, title, artist, signal }) {
   if (!vid) return [];
   const hit = await ytmFetchLyric(vid, signal);
   if (!hit) return [];
-  // 词已取过（next+browse 两跳）——落 cand_probe: 正缓存（与探针同键位）：
-  // 用户点选时 fetchByExtId 的 LRU 扫描命中它，免重走 YTM 两跳
-  cacheWrite(`cand_probe:${hit.extId}`, hit);
+  // 词已取过（next+browse 两跳）——落独立 candProbeCache（不挤占 resultCache）
+  candProbeWrite(hit.extId, hit);
   return [{
     extId: `ytm_${vid}`, source: 'ytm',
     title: String(title || ''), artist: String(artist || ''),
@@ -1802,7 +1808,7 @@ module.exports = {
   artistHit, normName, DIRTY_NEG_TTL_MS,
   // 测试钩子：清空进程内缓存 / 探最新缓存条目（key 计算是内部细节——
   // 测试只需要「刚才那次级联落了什么」，取队尾即可；不改生产语义）
-  _clearCache: () => { resultCache.clear(); inflight.clear(); },
+  _clearCache: () => { resultCache.clear(); candProbeCache.clear(); inflight.clear(); },
   _cachePeek: () => {
     const e = [...resultCache.values()].at(-1);
     return e ? { res: e.res, at: e.at, ttl: e.ttl ?? null } : null;

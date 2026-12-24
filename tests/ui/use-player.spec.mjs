@@ -1863,7 +1863,8 @@ describe('usePlayer：外源歌词兜底与自动重匹配', () => {
     await vi.waitFor(() => expect(musicApi.getExternalLyric).toHaveBeenCalled()) // 走完外源支再断言
     await new Promise(r => setTimeout(r, 0))
     expect(bv.neteaseId).toBeNull() // 否决闸拦下——不被水合复活
-    expect(bv.name).toBe('歌bv_BV1xx411c7mD') // applyMatchResult 未跑——name 不被覆写
+    // 解绑已经 applyMatchResult(null) 洗回 provider 标题，且水合否决未将其覆写成「错配歌」
+    expect(bv.name).toBe('视频标题')
     // 唯一一次落盘是 onLyricRematch 的解绑写——水合否决不另写持久化
     expect(deps.savePlaylistsToStorage).toHaveBeenCalledTimes(1)
   })

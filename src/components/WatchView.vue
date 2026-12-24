@@ -875,6 +875,8 @@ export default {
     let activeDragEnd = null
     const startDrag = (index, event) => {
       event.preventDefault()
+      // 多指/重入防泄漏：先收尾已有拖拽并摘除旧 window 监听，再起新拖拽
+      activeDragEnd?.()
       const container = queueContainer.value
       if (!container) return
       const pid = event.pointerId
@@ -931,19 +933,23 @@ export default {
           dragIndex.value = target
         }
       }
-      const onEnd = () => {
+      const finishDrag = () => {
         activeDragEnd = null
         dragIndex.value = -1
         window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onEnd)
-        window.removeEventListener('pointercancel', onEnd)
-        window.removeEventListener('blur', onEnd)
+        window.removeEventListener('pointerup', onPointerEnd)
+        window.removeEventListener('pointercancel', onPointerEnd)
+        window.removeEventListener('blur', finishDrag)
       }
-      activeDragEnd = onEnd
+      const onPointerEnd = (e) => {
+        if (e.pointerId !== pid) return
+        finishDrag()
+      }
+      activeDragEnd = finishDrag
       window.addEventListener('pointermove', onMove)
-      window.addEventListener('pointerup', onEnd)
-      window.addEventListener('pointercancel', onEnd)
-      window.addEventListener('blur', onEnd)
+      window.addEventListener('pointerup', onPointerEnd)
+      window.addEventListener('pointercancel', onPointerEnd)
+      window.addEventListener('blur', finishDrag)
     }
 
     // ── 相关歌曲：按曲源分派拉取，切歌后重载（懒加载+序号防乱序）──

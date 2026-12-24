@@ -6,8 +6,7 @@
 // 边界归一（youtube 候选天然此形；bilibili 搜索行映射 bvid→videoId、
 // author→owner）。
 const { aiEnabled, askAiJson, aiModel } = require('../../lib/ai');
-const { getVerdict, upsertVerdict } = require('../../repositories/lyricAi');
-const { getDb } = require('../../db/client');
+const { getVerdict, upsertVerdict, deleteUnlockVerdicts } = require('../../repositories/lyricAi');
 // AI 全否时的标题+时长确定性兜底（./match.js）——期望艺人≠标题署名 +
 // remix/cover 标注的系统性误杀由它接住
 const { pickTitleDurationMatch } = require('./match');
@@ -18,15 +17,8 @@ const { awaitWithSignal } = require('../../lib/stream-resolve-cache');
 const cleanField = (s) => String(s ?? '')
   .replace(/[\x00-\x1f\x7f-\x9f\r\n\[\]]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
 
-// song_ai_verdict 的 unlock 行按 vkey 前缀整删（hard retry）。repo 的
-// deleteUnlockVerdicts 把 GLOB 前缀钉死 '@yt_*'——bv_/后续源由此参数化
-// 同款删除。SQL 与 repo 逐字一致（GLOB 只 '*' 通配、LIKE '_' 单字宽匹
-// 不适用、值全量绑定），长期该下沉成 repo 形参；当前受文件域约束落这里
-function deleteUnlockVerdictsByPrefix(songId, keyPrefix) {
-  return getDb().prepare(
-    `DELETE FROM song_ai_verdict WHERE kind = 'unlock' AND song_id GLOB ?`
-  ).run(`${String(songId)}@${keyPrefix}*`).changes;
-}
+const deleteUnlockVerdictsByPrefix = (songId, keyPrefix) =>
+  deleteUnlockVerdicts(songId, keyPrefix);
 
 // 进程内冷却（非持久 verdict——瞬时态不该进库）：
 // - deadCands：取流失败的候选进死簿 30min 押尾——死视频每次 resolve 都被

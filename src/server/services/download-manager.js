@@ -283,7 +283,7 @@ async function createDownloadQueue(playlistId, options = {}) {
         downloadLyrics: options.downloadLyrics !== false,
         downloadCover: options.downloadCover !== false,
         downloadVideo: options.downloadVideo === true,
-        concurrentLimit: options.concurrentLimit || 3
+        concurrentLimit: options.concurrentLimit || 1
       })
       : downloadQueuesRepo.createQueue({
         playlistId: resolvedPlaylistId,
@@ -294,7 +294,7 @@ async function createDownloadQueue(playlistId, options = {}) {
         downloadLyrics: options.downloadLyrics !== false,
         downloadCover: options.downloadCover !== false,
         downloadVideo: options.downloadVideo === true,
-        concurrentLimit: options.concurrentLimit || 3
+        concurrentLimit: options.concurrentLimit || 1
       });
 
     // 歌单内可能重复含同一首歌：按 songId 去重；计数在末尾由任务行重算
@@ -2676,9 +2676,16 @@ function reapOrphanFiles() {
             const fp = path.join(subDir, f);
             try {
               const normFp = normalizePath(fp);
-              // 运行期延迟补扫时跳过当前正在写入的 activePaths（含 .part/.mux 等临时后缀对应的基路径）
-              if (referenced.has(normFp) || activePaths.has(normFp)
-                || [...activePaths].some(ap => normFp.startsWith(`${ap}.`) || normFp === ap)
+              // 运行期延迟补扫时跳过当前正在写入的 activePaths：taskLockKeys 写入的是
+              // .mp3/.jpg 占位扩展名，实际写入可为 .m4a/.flac/.png/.webp 及 .part/.mux
+              // 等临时后缀，且 win32 需统一 normalizePath 后按剥后缀主名比对
+              const protectedByActive = [...activePaths].some((ap) => {
+                const normAp = normalizePath(ap);
+                const apStem = normAp.replace(/\.[a-z0-9]+$/i, '');
+                return normFp === normAp || normFp.startsWith(`${normAp}.`)
+                  || normFp === apStem || normFp.startsWith(`${apStem}.`);
+              });
+              if (referenced.has(normFp) || protectedByActive
                 || !fs.lstatSync(fp).isFile()) {
                 continue;
               }

@@ -74,27 +74,11 @@ function parseJsonContent(content) {
   return null;
 }
 
+const { readJsonCapped: readJsonCappedShared } = require('./http-body');
 // 响应体量闸：chat 回包合理上限远低于 256KB——上游异常/被劫持回大体积
-// 响应时不让它整坨进内存（readJsonCapped 与 lyric-external 同款形态，
-// 本地复刻保持依赖单向）。无 stream 面（测试桩/特殊实现）退 res.json()
+// 响应时不让它整坨进内存
 const MAX_AI_BODY_BYTES = 256 * 1024;
-async function readJsonCapped(res) {
-  const reader = res.body?.getReader?.();
-  if (!reader) return res.json();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value?.byteLength || 0;
-    if (size > MAX_AI_BODY_BYTES) {
-      try { await reader.cancel(); } catch { /* 拒收尽力而为 */ }
-      throw new Error('AI 响应体超限');
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8'));
-}
+const readJsonCapped = (res) => readJsonCappedShared(res, MAX_AI_BODY_BYTES, 'AI 响应体超限');
 
 // 可中止 sleep——退避等待期间调用方断连/链预算烧完要即时醒；reject
 // 带 signal.reason（TimeoutError/AbortError）让上层日志留得出真因
@@ -105,6 +89,7 @@ const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
     signal?.removeEventListener('abort', onAbort);
     resolve();
   }, ms);
+  t.unref?.();
   const onAbort = () => { clearTimeout(t); bail(); };
   signal?.addEventListener('abort', onAbort, { once: true });
 });
@@ -182,7 +167,8 @@ async function postChatRetry(body, chainSignal, tag) {
     if (!RETRYABLE_STATUS.has(res.status) || attempt >= RETRY_DELAYS.length) return res;
     const wait = retryDelayMs(res, attempt);
     console.warn(`[ai] tag=${tag} chat HTTP ${res.status}，${wait}ms 后重试 ${attempt + 1}/${RETRY_DELAYS.length}`);
-    await res.arrayBuffer().catch(() => {}); // drain：同 keep-alive 理由
+    // cancel 释 socket 而非无上限 arrayBuffer（防异常网关回巨型 502/503 体 OOM）
+    await res.body?.cancel().catch(() => {});
     await abortableSleep(wait, chainSignal);
   }
 }

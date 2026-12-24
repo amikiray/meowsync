@@ -20,20 +20,24 @@ function createSession(userId, { ip = '', userAgent = '' } = {}) {
   const db = getDb();
   const now = Date.now();
   const raw = crypto.randomBytes(32).toString('base64url');
+  let evicted = [];
   // 驱逐+插入同事务：半途失败不留"旧会话被逐、新会话没建上"的窗口
   db.transaction(() => {
-    db.prepare(`
+    evicted = db.prepare(`
       DELETE FROM sessions WHERE id IN (
         SELECT id FROM sessions WHERE user_id = ?
         ORDER BY created_at DESC LIMIT -1 OFFSET ?
       )
-    `).run(userId, MAX_SESSIONS_PER_USER - 1);
+      RETURNING id
+    `).all(userId, MAX_SESSIONS_PER_USER - 1);
     db.prepare(`
       INSERT INTO sessions (id, user_id, created_at, last_seen_at, expires_at, not_after, ip, user_agent)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(tokenId(raw), userId, now, now, now + IDLE_TTL_MS, now + ABSOLUTE_TTL_MS,
       String(ip).slice(0, 64), String(userAgent).slice(0, 256));
   })();
+  // 事务提交后再吊销被逐旧会话挂载的长连接（WS / SSE），避免已逐会话继续在线
+  for (const row of evicted) notifyRevoke({ tokenId: row.id });
   return raw;
 }
 
@@ -51,6 +55,7 @@ function resolveSession(rawToken) {
   if (!row) return null;
   if (row.expires_at <= now || row.not_after <= now) {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(row.id);
+    notifyRevoke({ tokenId: row.id });
     return null;
   }
   if (now - row.last_seen_at > TOUCH_MIN_INTERVAL_MS) {
@@ -99,16 +104,15 @@ function deleteSession(rawToken) {
 function deleteAllForUser(userId) {
   getDb().prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
   notifyRevoke({ userId });
-  // 向后兼容未显式注册钩子的测试/独立挂载场景
-  try {
-    require('../ws/remote').revokeConnections({ userId });
-  } catch { /* remote 未加载/未装配——吊销已完成，连接面无对象可收 */ }
 }
 
-// 过期行清扫（启动即跑 + 每小时，定时器 unref 不拦退出）
+// 过期行清扫（启动即跑 + 每小时，定时器 unref 不拦退出）；同步吊销仍挂着的 WS/SSE
 function sweepExpired() {
-  getDb().prepare('DELETE FROM sessions WHERE expires_at <= ? OR not_after <= ?')
-    .run(Date.now(), Date.now());
+  const now = Date.now();
+  const removed = getDb().prepare(
+    'DELETE FROM sessions WHERE expires_at <= ? OR not_after <= ? RETURNING id'
+  ).all(now, now);
+  for (const row of removed) notifyRevoke({ tokenId: row.id });
 }
 
 module.exports = {

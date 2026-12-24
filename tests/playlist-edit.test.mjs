@@ -2,7 +2,10 @@ import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { songCoverUrl } from '../src/lib/song.js'
 import {
-  isEditableLocalPlaylistId,
+  isBlankLocalPlaylistId,
+  isEditablePlaylistId,
+  validateCoverUploadFile,
+  COVER_UPLOAD_MAX_BYTES,
   normalizePlaylistName,
   playlistNameTaken,
   acceptCoverUrl,
@@ -11,13 +14,10 @@ import {
   playlistDisplayCover,
 } from '../src/lib/playlist-edit.js'
 
-describe('isEditableLocalPlaylistId', () => {
-  test('local_pl_ 加十进制毫秒为真', () => {
-    assert.equal(isEditableLocalPlaylistId('local_pl_1733390000000'), true)
-    assert.equal(isEditableLocalPlaylistId('local_pl_1733390000001'), true)
-  })
-
-  test('导入壳、mix、队列快照、单曲壳、上传锚与其它形态为假', () => {
+describe('isBlankLocalPlaylistId', () => {
+  test('仅 local_pl_ 加十进制毫秒为真', () => {
+    assert.equal(isBlankLocalPlaylistId('local_pl_1733390000000'), true)
+    assert.equal(isBlankLocalPlaylistId('local_pl_1733390000001'), true)
     const no = [
       'local_pl_yt_PLabc', 'local_pl_bili_123', 'local_pl_qq_7097197259',
       'local_pl_mix_k3j',
@@ -25,8 +25,56 @@ describe('isEditableLocalPlaylistId', () => {
       'local_uploads', 123, '123', '', null, undefined, 'local_pl_', 'local_pl_12a',
     ]
     for (const id of no) {
-      assert.equal(isEditableLocalPlaylistId(id), false, `expected false: ${String(id)}`)
+      assert.equal(isBlankLocalPlaylistId(id), false, `expected false: ${String(id)}`)
     }
+  })
+})
+
+describe('isEditablePlaylistId', () => {
+  test('自建空白单、外部导入壳、mix 分享单与网易云数字单为真', () => {
+    const yes = [
+      'local_pl_1733390000000',
+      'local_pl_yt_PLabc_123-x',
+      'local_pl_bili_123456',
+      'local_pl_qq_7097197259',
+      'local_pl_mix_k3j9ab',
+      123,
+      '123456789',
+    ]
+    for (const id of yes) {
+      assert.equal(isEditablePlaylistId(id), true, `expected true: ${String(id)}`)
+    }
+  })
+
+  test('队列快照、单曲壳、上传锚、零与非法形态为假', () => {
+    const no = [
+      'saved_queue_1733390000000', 'single_song_123', 'single_song_bv_BV1GJ411x7h7',
+      'local_uploads', 0, '0', '000', '', null, undefined, 'local_pl_', 'local_pl_12a', 'local_pl_mix_',
+    ]
+    for (const id of no) {
+      assert.equal(isEditablePlaylistId(id), false, `expected false: ${String(id)}`)
+    }
+  })
+})
+
+describe('validateCoverUploadFile', () => {
+  test('合法扩展名与大小通过，忽略大小写', () => {
+    for (const name of ['a.jpg', 'b.JPEG', 'c.png', 'd.WebP']) {
+      const r = validateCoverUploadFile({ name, size: 1024 })
+      assert.equal(r.ok, true, name)
+    }
+    assert.equal(validateCoverUploadFile({ name: 'max.png', size: COVER_UPLOAD_MAX_BYTES }).ok, true)
+  })
+
+  test('非法扩展名、空文件、超限拒绝', () => {
+    assert.deepEqual(validateCoverUploadFile(null), { ok: false, reason: 'empty' })
+    assert.deepEqual(validateCoverUploadFile({ name: 'a.gif', size: 100 }), { ok: false, reason: 'bad-ext' })
+    assert.deepEqual(validateCoverUploadFile({ name: 'noext', size: 100 }), { ok: false, reason: 'bad-ext' })
+    assert.deepEqual(validateCoverUploadFile({ name: 'empty.jpg', size: 0 }), { ok: false, reason: 'empty' })
+    assert.deepEqual(
+      validateCoverUploadFile({ name: 'huge.png', size: COVER_UPLOAD_MAX_BYTES + 1 }),
+      { ok: false, reason: 'too-large' }
+    )
   })
 })
 

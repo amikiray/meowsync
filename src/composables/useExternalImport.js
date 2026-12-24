@@ -418,10 +418,17 @@ export function useExternalImport({
     const mixId = `local_pl_mix_${h.toString(36)}`
     const existing = userPlaylists.value.find(p => String(p.id) === mixId)
     if (existing?.tracks?.length) {
-      // 同 ids 改名重分享：壳 id 锚内容，名字跟随最新链接自愈
-      if (name !== '分享歌单' && existing.name !== name) {
-        existing.name = name
-        savePlaylistsToStorage()
+      // 同 ids 改名重分享：壳 id 锚内容，名字跟随最新链接自愈；用户自定义过歌单名则只更新 originName
+      if (name !== '分享歌单') {
+        if (existing.nameCustom === true) {
+          if (existing.originName !== name) {
+            existing.originName = name
+            savePlaylistsToStorage()
+          }
+        } else if (existing.name !== name) {
+          existing.name = name
+          savePlaylistsToStorage()
+        }
       }
       selectPlaylistAndShow(existing)
       toast(`歌单「${existing.name}」已在库中`, 'info')
@@ -492,8 +499,16 @@ export function useExternalImport({
       }
       pl.tracks = tracks
       pl.trackCount = tracks.length
-      if (name !== '分享歌单') pl.name = name
-      if (!pl.coverImgUrl) pl.coverImgUrl = tracks[0]?.al?.picUrl || ''
+      if (name !== '分享歌单') {
+        if (pl.nameCustom === true) pl.originName = name
+        else pl.name = name
+      }
+      const fallbackCover = tracks[0]?.al?.picUrl || ''
+      if (pl.coverCustom === true) {
+        if (!pl.originCoverImgUrl && fallbackCover) pl.originCoverImgUrl = fallbackCover
+      } else if (!pl.coverImgUrl) {
+        pl.coverImgUrl = fallbackCover
+      }
       if (liveExisting) {
         // 空壳重建也要提头——留在原位的旧壳可能被下面的封顶剪枝当场剪掉
         const idx = userPlaylists.value.findIndex(p => String(p.id) === mixId)

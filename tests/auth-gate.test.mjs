@@ -137,11 +137,16 @@ test('authGate：x-download-token 连错 30 次触发 429——旁路猜测的 p
     // 第 31 次：桶满——猜测面收紧成 429
     const over = await api('/downloads/probe', { headers: bad });
     assert.equal(over.status, 429);
-    // 正确令牌不吃失败桶——同 IP 上依然放行
-    const ok = await api('/downloads/probe', {
+    // 同一被锁 IP 即便猜中正确令牌，窗内仍被前置预检挡成 429（防单 IP 靠 429/200 差值无限爆破）
+    const blockedSameIp = await api('/downloads/probe', {
       headers: { 'x-download-token': 'dt-rate-probe', 'x-forwarded-for': '10.77.7.7' },
     });
-    assert.equal(ok.status, 200);
+    assert.equal(blockedSameIp.status, 429);
+    // 其它正常 IP 携带正确令牌不受影响，依然 200 放行且不消耗失败桶
+    const okOtherIp = await api('/downloads/probe', {
+      headers: { 'x-download-token': 'dt-rate-probe', 'x-forwarded-for': '10.77.7.8' },
+    });
+    assert.equal(okOtherIp.status, 200);
     // 未提供头不记账——同 IP 无头请求仍走正常 401 面而非 429
     const none = await api('/downloads/probe', {
       headers: { 'x-forwarded-for': '10.77.7.7' },

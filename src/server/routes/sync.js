@@ -17,29 +17,24 @@ const { readJsonBody } = require('../lib/http-body');
 const { fail, handleError } = require('../lib/http-error');
 const sessionsRepo = require('../repositories/sessions');
 const syncItems = require('../repositories/syncItems');
+const {
+  SYNC_PUSH_CHUNK_SIZE: MAX_CHANGES,
+  SYNC_PUSH_MAX_VALUE_BYTES: MAX_VALUE_BYTES,
+  SYNC_PUSH_MAX_BATCH_VALUE_BYTES: MAX_BATCH_VALUE_BYTES,
+  SYNC_FUTURE_TOLERANCE_MS: FUTURE_TOLERANCE_MS,
+} = require('../../shared/limits.js');
 
 const app = new Hono();
 
 // 单页上限：歌单库全量回拉可达千级 slimTrack 项——防巨型响应；
 // 续拉天然 keyset：回包末行 seq 喂回 since 即下一页（无独立游标）
 const PAGE_SIZE = 2000;
-// 批量/单值硬顶：超限整批拒——静默截断后回 "成功" 的同步是最难排的
-// 数据损坏；body 另加 8MB 硬顶防内存型 DoS（理论 500×256KB=128MB 不收，
+// body 另加 8MB 硬顶防内存型 DoS（理论 500×256KB=128MB 不收，
 // 真到量级的客户端自行分批——changes 上限本来就是分批协议）
-const MAX_CHANGES = 500;
-const MAX_VALUE_BYTES = 256 * 1024;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 // 单页字节预算（pull）：PAGE_SIZE×MAX_VALUE_BYTES 的理论最坏 ~512MB/页——
 // 超预算即截页置 hasMore，客户端以页末行 seq 续拉（keyset 语义不变）
 const MAX_PAGE_BYTES = 8 * 1024 * 1024;
-// 整批 value 字节预算（push）：单值 256KB×500 条理论面 ~128MB/请求，配合
-// 30/min 的限流桶仍是 ~14GB/h 的磁盘膨胀通道——请求级总预算 4MB 与 pull
-// 单页预算同量级收口。表级总配额（SUM(LENGTH(value_json)) 式存量核算）
-// 没有廉价落点（要全桶扫/额外汇总表），本次只收请求级预算
-const MAX_BATCH_VALUE_BYTES = 4 * 1024 * 1024;
-// 客户端未来戳宽容窗：钟漂 5min 内放行（设备校时误差常态），
-// 超窗该条诚拒进 rejected——静默 clamp 会藏起钟坏设备
-const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 // ── /sync/events 实时失效通知面（SSE）─────────────────────────
 // 订阅表 Map<userId, Set<stream>>：进程内单例，桶键与 pull/push 同
@@ -201,9 +196,11 @@ app.get('/sync/events', (c) => {
     let timer;
     try {
       await new Promise((resolve) => {
+        if (stream.aborted || stream.closed) { resolve(); return; }
         stream._msRevoke = () => resolve();
         stream.onAbort(() => resolve());
         timer = setInterval(() => {
+          if (stream.aborted || stream.closed) { resolve(); return; }
           void stream.write(': ping\n\n');
         }, SSE_HEARTBEAT_MS);
         timer.unref?.();
@@ -286,15 +283,11 @@ app.post('/sync/push', async (c) => {
   }
   try {
     const userId = syncUserId(c, sessionsRepo.resolveSession);
-    const { applied: rawApplied, conflicts } = syncItems.applyChanges(userId, valid);
+    const { applied: rawApplied, conflicts, maxSeq } = syncItems.applyChanges(userId, valid);
     const applied = [...new Set(rawApplied)];
-    // ≥1 条落库即向本桶广播 changed——同桶其它端收帧即增量 pull 收敛。
-    // 广播水位线=本批最大 seq：repo 按 changes 数组序逐条发号
-    // （applyChanges 内 takeSeq v+1），末条 applied 即本批峰值——
-    // 单次 PK 查询取提示值，不必扫全批；拿不到也不挡广播（seq 是
-    // 提示不是契约，客户端收帧就拉）
+    // ≥1 条落库即向本桶广播 changed——直接使用 applyChanges 返回的真实峰值
+    // maxSeq（避免同批重复 key 时 Set 保首序导致查到旧 seq，并省去额外 PK 查询）
     if (applied.length > 0) {
-      const maxSeq = syncItems.getItem(userId, applied[applied.length - 1])?.seq;
       broadcastChanged(userId, maxSeq);
     }
     return c.json({ code: 200, applied, conflicts, rejected });

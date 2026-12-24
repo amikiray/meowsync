@@ -324,7 +324,7 @@ export function usePlayer({
       }
       // 归属只清播放侧——浏览歌单残留选中态（selectedPlaylist）属
       // 「播A浏览B」解耦既有语义，勿复位置 null（会清用户浏览上下文）
-      setQueue(historyPool.slice(), null)
+      setQueue(historyPool.slice(), shuffleOn.value ? historyHit : null)
       playingPlaylistId.value = null
       await playSong(historyHit, {
         autoplay: false,
@@ -581,7 +581,7 @@ export function usePlayer({
     // 相关 tab 点歌：YTM 以相关流接续——整个相关列表进队列（autoplay off 时队尾也有下一首）
     const playSongFromRelated = (song, list) => {
       const seed = Array.isArray(list) && list.length ? list.slice() : [song]
-      setQueue(seed, null)
+      setQueue(seed, shuffleOn.value ? song : null)
       playingPlaylistId.value = null
       playSong(song, { preserveContext: true })
     }
@@ -1019,6 +1019,9 @@ export function usePlayer({
 
         // 判断本次加载是否已失效（被取消或已被更新的播放请求取代）
         const isStale = () => abortSignal.aborted || currentPlayingId !== song.id || howl !== newHowl
+        // 加载窗内用户点播放/暂停键的意图标志（togglePlay 改写它、onload 消费它，
+        // 避免 Howler _queue+onload 叠双轨，又不丢失加载窗内的播放/暂停操作）
+        let wantPlay = Boolean(autoplay)
 
         // 创建Howler实例；回调一律操作局部 newHowl，绝不间接引用共享变量 howl，
         // 否则过期回调会误销毁后来创建的实例
@@ -1068,7 +1071,7 @@ export function usePlayer({
             // 续播点已落地（或本就没有）——结清挂账，持久化交还实时 currentTime
             pendingSeekTime = null
 
-            if (autoplay) {
+            if (wantPlay) {
               newHowl.play()
             }
           },
@@ -1154,9 +1157,12 @@ export function usePlayer({
             if (ownSource && !options._localFile) {
               const plId = playingPlaylistId.value || selectedPlaylist.value?.id || findDownloadAddrPlaylist(song)?.id
               if (plId) {
-                // 转入下载兜底前必须解除看门狗+置空 howl——下载轮询最长 ~3min，
-                // 看门狗到时会把兜底误判成加载超时（abort 歌词请求/报超时文案）
+                // 转入下载兜底前必须解除看门狗、复位播放态/词同步表并置空 howl——
+                // 播中 CDN 断流进此分支时若不复位 isPlaying，兜底等待/失败期 UI 与
+                // 远端会卡在假播放态且 lyricTimer 每 100ms 空转
                 clearHowlWatchdog()
+                isPlaying.value = false
+                stopLyricSync()
                 if (howl === newHowl) howl = null
                 void playDownloadedCopy(song, plId, options, mySeq)
                 return
@@ -1196,6 +1202,7 @@ export function usePlayer({
           }
         })
 
+        newHowl._toggleWantPlay = () => { wantPlay = !wantPlay }
         howl = newHowl
         howlCreatedWithoutActivation = !!(navigator.userActivation && !navigator.userActivation.hasBeenActive)
         newHowl.volume(volume.value / 100)
@@ -1628,22 +1635,21 @@ export function usePlayer({
     // 拷贝或不同引用，单改 song 再 savePlaylistsToStorage() 会落旧副本；按 id
     // 同步写回歌单库内同曲引用后再持久化
     const syncMatchToLibrary = (song, matched, opts) => {
-      if (matched && typeof matched === 'object') {
-        applyMatchResult(song, matched, opts)
-      } else {
-        song.neteaseId = matched ?? null
+      const applyOrClear = (target) => {
+        if (matched === null || (matched && typeof matched === 'object')) {
+          applyMatchResult(target, matched, opts)
+        } else {
+          target.neteaseId = matched ?? null
+        }
       }
+      applyOrClear(song)
       const tid = String(song.id)
       for (const pl of userPlaylists.value || []) {
         for (const list of [pl?.tracks, pl?.addedTracks]) {
           if (!Array.isArray(list)) continue
           for (const t of list) {
             if (!t || t === song || String(t.id) !== tid) continue
-            if (matched && typeof matched === 'object') {
-              applyMatchResult(t, matched, opts)
-            } else {
-              t.neteaseId = matched ?? null
-            }
+            applyOrClear(t)
           }
         }
       }
@@ -1724,8 +1730,7 @@ export function usePlayer({
           const boundVetoed = song.neteaseId != null
             && excludeIds.some(id => String(id) === String(song.neteaseId))
           if (!boundVetoed) return
-          applyMatchResult(song, null)
-          savePlaylistsToStorage()
+          syncMatchToLibrary(song, null)
           console.info('词源判否后重匹配未命中，已解除错配绑定:', song.id)
           if (currentPlayingId !== song.id || signal?.aborted) return
           void loadLyrics(song, signal)
@@ -2467,7 +2472,10 @@ export function usePlayer({
             autoplay: true,
             seekTime: pendingSeekTime ?? currentTime.value
           })
+          return
         }
+        // 非冷启挂起场景：翻转活跃实例的加载后播放意图（不直接调 howl.play 防双轨）
+        howl._toggleWantPlay?.()
         return
       }
 
@@ -2498,10 +2506,11 @@ export function usePlayer({
 
       const cur = currentPlayingIndex()
       if (playMode.value === 'single' && cur >= 0) {
-        // 单曲循环重播：实例还在就直接 seek 重播，不必重走 getSongUrl+加载全流程
+        // 单曲循环重播：实例还在就直接 seek 重播，不必重走 getSongUrl+加载全流程；
+        // loading 态不直调 play() 防 Howler _queue+onload 叠双音轨
         if (howl && currentSong.value && String(currentSong.value.id) === String(list[cur].id)) {
           howl.seek(0)
-          if (!howl.playing()) howl.play()
+          if (howl.state?.() !== 'loading' && !howl.playing()) howl.play()
         } else {
           playSong(list[cur], { preserveContext: true })
         }
@@ -2532,10 +2541,10 @@ export function usePlayer({
 
       const cur = currentPlayingIndex()
       if (playMode.value === 'single' && cur >= 0) {
-        // 与 previousSong 同款：实例存活则就地重播
+        // 与 previousSong 同款：实例存活则就地重播（loading 态防双轨）
         if (howl && currentSong.value && String(currentSong.value.id) === String(list[cur].id)) {
           howl.seek(0)
-          if (!howl.playing()) howl.play()
+          if (howl.state?.() !== 'loading' && !howl.playing()) howl.play()
         } else {
           playSong(list[cur], { preserveContext: true })
         }

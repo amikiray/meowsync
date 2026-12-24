@@ -3,10 +3,11 @@ const { getDb } = require('../db/client');
 function replaceTracksForPlaylist(playlistId, tracks) {
   const db = getDb();
   const deleteStmt = db.prepare('DELETE FROM playlist_tracks WHERE playlist_id = ?');
+  const now = new Date().toISOString();
   const insertStmt = db.prepare(`
     INSERT INTO playlist_tracks (
-      playlist_id, song_id, name, artist_json, album_json, duration_ms, position, raw_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      playlist_id, song_id, name, artist_json, album_json, duration_ms, position, raw_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const transaction = db.transaction(() => {
@@ -24,7 +25,8 @@ function replaceTracksForPlaylist(playlistId, tracks) {
         JSON.stringify(track.al || track.album || {}),
         track.dt || track.duration || 0,
         index,
-        JSON.stringify(track)
+        JSON.stringify(track),
+        now
       );
     });
   });
@@ -115,9 +117,9 @@ function upsertTrackForPlaylist(playlistId, track) {
   `).get(playlistId);
   db.prepare(`
     INSERT INTO playlist_tracks (
-      playlist_id, song_id, name, artist_json, album_json, duration_ms, position, local_added, raw_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(playlistId, songId, name, artistJson, albumJson, durationMs, nextPos, rawJson);
+      playlist_id, song_id, name, artist_json, album_json, duration_ms, position, local_added, raw_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+  `).run(playlistId, songId, name, artistJson, albumJson, durationMs, nextPos, rawJson, new Date().toISOString());
   return true;
 }
 
@@ -153,9 +155,9 @@ function insertTrackIfMissing(playlistId, track) {
   `).get(playlistId);
   db.prepare(`
     INSERT INTO playlist_tracks (
-      playlist_id, song_id, name, artist_json, album_json, duration_ms, position, local_added, raw_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(playlistId, songId, name, artistJson, albumJson, durationMs, nextPos, rawJson);
+      playlist_id, song_id, name, artist_json, album_json, duration_ms, position, local_added, raw_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+  `).run(playlistId, songId, name, artistJson, albumJson, durationMs, nextPos, rawJson, new Date().toISOString());
   return true;
 }
 

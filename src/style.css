@@ -1098,7 +1098,7 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
 /* iOS/iPadOS 防缩放：<16px 的 input/select 聚焦触发整页 zoom；
    pointer:coarse 覆盖平板触屏（旧 700px 断点漏 iPad 竖屏 768–834） */
 @media (pointer: coarse) {
-  .pg-field input, .pg-field select, .atp-new input, .asp-search input { font-size: 16px; }
+  .pg-field input, .pg-field select, .atp-new input, .asp-search input, .edit-cover-url { font-size: 16px; }
   /* 触屏点按面双轨：常规档 32px 发丝盒低于 40px 触达下限——粗指针直接
      放大视觉盒；--sm 行内尾键档（24px）放盒会撑爆密排行，改用透明外延
      hit-area（::after 负 inset 把可点面扩到 40px，视觉密度不动） */
@@ -1314,6 +1314,39 @@ body::-webkit-scrollbar { width: 0; background: transparent; }
   cursor: pointer;
 }
 .edit-cover-mode input { accent-color: var(--ink); }
+.edit-cover-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px 8px;
+}
+.edit-cover-file-hidden { display: none; }
+.edit-cover-upload-btn { flex-shrink: 0; }
+.edit-cover-upload-hint {
+  font-size: 11px;
+  color: var(--ink-64);
+  font-family: var(--font-mono);
+}
+.edit-origin-name-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 10px;
+  font-size: 12px;
+  color: var(--ink-64);
+}
+.edit-origin-name-btn {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--ink);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.edit-origin-name-btn:focus-visible { outline: 1.2px solid var(--ink); outline-offset: 2px; }
 .edit-cover-url {
   display: block;
   width: calc(100% - 24px);

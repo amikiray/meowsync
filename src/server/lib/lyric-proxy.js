@@ -49,6 +49,10 @@ function lyricProxy() {
 // agent 内不出面）为键：值变即重建并 destroy 旧池释放连接；值不变复用——
 // 级联里 LRCLIB→酷狗是连续串，keep-alive 对代理端友好。清除配置同样销毁
 // 旧池，不留孤儿 socket（与 ytDispatcher 同口径）
+// 拨号级 3s 超时（undici ProxyAgent 的代理 TCP/TLS 建连超时键为 proxyTls.timeout，
+// 传 connect.timeout 会被 ProxyAgent 内部覆盖为默认 10s）：黑洞代理在 3s 触发
+// UND_ERR_CONNECT_TIMEOUT 精准回退直连，且不影响响应头/读体阶段
+const PROXY_DIAL_PROBE_MS = 3000;
 let cachedKey = '';
 let cachedAgent = null;
 function lyricDispatcher() {
@@ -60,9 +64,7 @@ function lyricDispatcher() {
   cachedAgent = null;
   cachedKey = '';
   if (u) {
-    // 拨号级 3s 超时（connect.timeout）：黑洞代理触发 UND_ERR_CONNECT_TIMEOUT 精准走回退，
-    // 不影响响应头/读体阶段，避免慢上游 TTFB >3s 被误判为死代理而静默泄露本机 IP
-    cachedAgent = new ProxyAgent({ uri: u, connect: { timeout: PROXY_DIAL_PROBE_MS } });
+    cachedAgent = new ProxyAgent({ uri: u, proxyTls: { timeout: PROXY_DIAL_PROBE_MS } });
     cachedKey = key;
   }
   prev?.close().catch(() => {}); // 优雅关闭旧池，等待在途请求完成
@@ -105,50 +107,28 @@ const isProxyConnFail = (e) => {
 };
 
 // LYRIC_PROXY 在位时的 fetch 包装：代理是「限流绕行闸」不是硬依赖——闸死
-// （配了但进程没跑/端口拒连/主机黑洞 DROP）时带 dispatcher 的首发必炸在
-// 传输面，剥掉 dispatcher 直连重发一次兜底，而不是整链 fetch failed 判死。
+// （配了但进程没跑/端口拒连/主机黑洞 DROP 触发 ProxyAgent connect.timeout
+// 产出的 UND_ERR_CONNECT_TIMEOUT）时带 dispatcher 的首发必炸在连接级，
+// 剥掉 dispatcher 直连重发一次兜底，而不是整链 fetch failed 判死。
 // 仅幂等无 body 调用（GET）——回退跳原样重放首发 init，body 重放未支持。
-//   · 首发跳单挂一道 3s 拨号探针（PROXY_DIAL_PROBE_MS）：黑洞型死代理
-//     （主机宕机/防火墙 DROP，不回 RST/ICMP）不产连接级错，而 undici
-//     connect timeout 与调用方 timedSignal 伞同为 10s 且起点更晚——总是
-//     伞先掐，TimeoutError 撞「真时限」闸永不回退。探针与 opts.signal
-//     并联进 AbortSignal.any：探针先掐（opts.signal 无恙而合成信号已
-//     aborted）即「拨号无应答」视作代理不可达走回退；拨号预算与 10s 伞
-//     预算共享——回退跳只吃到伞的剩余额度，总时限不放大
-//   · 只在连接级失败回退：isProxyConnFail 族外（HTTP 错误码是 response
-//     不是 throw 天然不触发；CONNECT 非 200/TLS 拒等对端行为）原样抛
-//   · 调用方时限不回退：opts.signal 已 aborted——调用方取消与伞超时都是
-//     真时限，回退重发会穿透预算；非探针所掐的中止（AbortError/伞外
-//     TimeoutError 等族外形态）同样上抛
-//   · 回退发生记 warn 一次（同代理值生命周期内 warn-once，与非法值告警
-//     同口径——代理 URL 可内嵌凭据不落日志）；无 dispatcher 纯透传零分支
-const PROXY_DIAL_PROBE_MS = 3000;
+//   · 黑洞型死代理交给 ProxyAgent 的 connect.timeout (3s) 精准触发
+//     UND_ERR_CONNECT_TIMEOUT——不再挂请求级 3s AbortSignal.timeout，避免健康
+//     代理但上游 TTFB >3s 被误判为死代理并静默直连泄露本机 IP
+//   · 只在连接级失败回退：isProxyConnFail 族外（HTTP 错误码、CONNECT 非 200、
+//     TLS 拒、响应头/读体超时等对端行为）原样抛
+//   · 调用方时限不回退：opts.signal 已 aborted 立即原样上抛
+//   · 回退发生记 warn 一次（同代理值生命周期内 warn-once）；无 dispatcher 纯透传
 let fallbackWarnedKey = '';
 async function lyricFetch(url, opts) {
   const d = lyricDispatcher();
   if (!d) return fetch(url, opts);
-  // 拨号/响应头探针：用可控 AbortController 包装 AbortSignal.timeout(3s)，
-  // 一旦响应头落地即解除监听（settled=true），避免 3s 探针在后续读体阶段误杀慢响应
-  const probe = AbortSignal.timeout(PROXY_DIAL_PROBE_MS);
-  const probeAc = new AbortController();
-  let settled = false;
-  const onProbeAbort = () => { if (!settled) probeAc.abort(probe.reason); };
-  if (probe.aborted) probeAc.abort(probe.reason);
-  else probe.addEventListener('abort', onProbeAbort, { once: true });
-  const sig = opts?.signal ? AbortSignal.any([opts.signal, probeAc.signal]) : probeAc.signal;
   try {
-    const res = await fetch(url, { ...opts, dispatcher: d, signal: sig });
-    settled = true;
-    probe.removeEventListener('abort', onProbeAbort);
-    return res;
+    return await fetch(url, { ...opts, dispatcher: d });
   } catch (e) {
-    settled = true;
-    probe.removeEventListener('abort', onProbeAbort);
     // 调用方伞超时/取消：真时限，绝不回退
     if (opts?.signal?.aborted) throw e;
-    // 连接级失败或 3s 拨号黑洞探针触发才回退直连；对端拒绝/族外错误原样上抛
-    const probeFired = probeAc.signal.aborted && (e?.name === 'TimeoutError' || e === probeAc.signal.reason);
-    if (!isProxyConnFail(e) && !probeFired) throw e;
+    // 仅连接级失败（含 ProxyAgent connect.timeout 产出的 UND_ERR_CONNECT_TIMEOUT）回退直连
+    if (!isProxyConnFail(e)) throw e;
     if (fallbackWarnedKey !== cachedKey) {
       fallbackWarnedKey = cachedKey;
       console.warn('[lyric-proxy] LYRIC_PROXY 代理连接级失败——本请求起剥代理直连重试');

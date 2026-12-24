@@ -1,18 +1,25 @@
 const { Hono } = require('hono');
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('stream');
 const downloadManager = require('../services/download-manager');
 const { mirrorLocalPlaylist, sanitizeMirrorTracks } = require('../services/local-mirror');
 const downloadQueuesRepo = require('../repositories/downloadQueues');
 const downloadTasksRepo = require('../repositories/downloadTasks');
 const playlistsRepo = require('../repositories/playlists');
 const { fail, handleError } = require('../lib/http-error');
-const { isNeteasePlaylistDeleting } = require('../lib/deletion-locks');
+const {
+  isNeteasePlaylistDeleting,
+  hasInflightNeteaseImport,
+  markNeteasePlaylistDeleted,
+} = require('../lib/deletion-locks');
 const { parseJsonBody } = require('../lib/validate');
 const {
   downloadTaskBody, quickDownloadBody, mirrorBody
 } = require('../../shared/contracts.js');
-const { MIRROR_PLAYLIST_ID_RE, NETEASE_ID_RE, parseNumericId } = require('../../shared/predicates.js');
+const {
+  MIRROR_PLAYLIST_ID_RE, NETEASE_ID_BOUNDED_RE, parseNumericId
+} = require('../../shared/predicates.js');
 // 写请求 CSRF 同源闸（与 routes/sync.js 同口径）：本文件全部非 GET/HEAD
 // 端点先过 csrfOriginOk——session 写 authGate 已查，但开放部署（users
 // 空表）与 DOWNLOAD_TOKEN 旁路不经那一道，且 parseJsonBody 不校验
@@ -28,6 +35,7 @@ const { csrfOriginOk } = require('../lib/auth-gate');
 const { rateLimit } = require('../lib/rate-limit');
 
 const app = new Hono();
+const LOCAL_MIRROR_ID_MAX = 80;
 
 // 路由 :id 参数统一校验：只收纯十进制数字——Number() 会放过 '1e5'/'0x10'/' 3 '
 // 这类脏输入，parseInt 又会截断 '12abc'，两者都得拦（实现收敛进 shared/predicates）
@@ -48,7 +56,7 @@ function normalizeDownloadOptions(body) {
     downloadVideo: downloadVideo === true,
     concurrentLimit: Number.isInteger(concurrentLimit)
       ? Math.min(Math.max(concurrentLimit, 1), 10)
-      : 3,
+      : 1,
     // 远端单的本地增删面（addedTracks/removedIds，zod 已过形状与体量）——
     // 透传给 createDownloadQueue 在枚举曲目前落 playlist_tracks；
     // 单曲路径不消费它，缺省即 undefined 早退
@@ -419,13 +427,16 @@ app.get('/downloads/songs/:songId/file', async (c) => {
         closeFd();
         return c.body(null, status, headers);
       }
-      // fd 交给 stream 持有（autoClose）——createReadStream 自身抛错时回收兜底
+      // fd 交给 stream 持有（autoClose）——createReadStream 自身抛错时回收兜底；
+      // Readable.toWeb 与 media-cache.js 同口径：客户端在首块拉取前取消时
+      // Web ReadableStream.cancel 立刻触发 stream.destroy() 释放 fd（裸 Node
+      // ReadStream 交 Hono c.body 在早取消时不会建 asyncIterator 致 fd 泄漏）
       stream = fs.createReadStream(filePath, { fd, start, end, autoClose: true });
     } catch (e) {
       closeFd();
       throw e;
     }
-    return c.body(stream, status, headers);
+    return c.body(Readable.toWeb(stream), status, headers);
   } catch (error) {
     return handleError(c, error, '读取下载文件失败');
   }
@@ -465,19 +476,27 @@ app.delete('/downloads/playlists/:playlistId/files', async (c) => {
 
 // 从歌单库移除歌单时级联清理服务端歌单行、队列、任务与已下载文件
 // （按 netease_playlist_id 定位，不与内部自增 PK 混用；中止活跃队列、排空协程后删表行与文件，
-// 未导入/未镜像过的歌单幂等返回 { deleted: false }；local_uploads 不匹配白名单且服务层双拦）
+// 未导入/未镜像过的歌单幂等返回 { deleted: false }；若远端歌单正处于首次在途导入则种墓碑阻断复活；
+// local_uploads 不匹配白名单且服务层双拦）
 app.delete('/downloads/playlists/:playlistId', async (c) => {
   if (!csrfOriginOk(c)) return fail(c, 403, 'Forbidden');
   if (!rateLimit(c, 'downloads-write', 30)) return fail(c, 429, '请求太频繁，稍后再试');
   try {
     const rawId = String(c.req.param('playlistId') || '').trim();
-    const validRemote = NETEASE_ID_RE.test(rawId);
+    const normalizedRemote = rawId.replace(/^0+(?=\d)/, '');
+    const validRemote = NETEASE_ID_BOUNDED_RE.test(normalizedRemote);
     const validLocal = MIRROR_PLAYLIST_ID_RE.test(rawId) && rawId.length <= LOCAL_MIRROR_ID_MAX;
     if (!validRemote && !validLocal) {
       return fail(c, 400, '无效的歌单 ID');
     }
-    const pl = playlistsRepo.findPlaylistByNeteaseId(rawId);
+    const lookupId = validRemote ? normalizedRemote : rawId;
+    const pl = playlistsRepo.findPlaylistByNeteaseId(lookupId);
     if (!pl) {
+      // 首次远端导入可能正在拉上游（尚无 playlists 行）：有在途导入时打墓碑，
+      // 让 playlist-sync 事务内复查感知删除并 409 中止，避免已删歌单复活
+      if (validRemote && hasInflightNeteaseImport(lookupId)) {
+        markNeteasePlaylistDeleted(lookupId);
+      }
       return c.json({ code: 200, data: { deleted: false } });
     }
     const deleted = await downloadManager.deletePlaylistCascade(pl.id);
@@ -529,7 +548,6 @@ app.post('/downloads/playlists/:playlistId/quick', async (c) => {
 // netease_playlist_id 分支全部自然解析，零路由改动。
 // tracks 收网易云数字 id、qq_<songmid>、bv_<bvid>[_pN]、yt_<videoId>——
 // 后三类走各源自有流直取（不经解锁链），provider 定位字段随 track 落库。
-const LOCAL_MIRROR_ID_MAX = 80;
 app.post('/downloads/local/mirror', async (c) => {
   if (!csrfOriginOk(c)) return fail(c, 403, 'Forbidden');
   if (!rateLimit(c, 'downloads-write', 30)) return fail(c, 429, '请求太频繁，稍后再试');

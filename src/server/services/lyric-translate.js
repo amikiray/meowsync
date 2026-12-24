@@ -82,7 +82,12 @@ async function translateJobTexts(jobs, { signal } = {}) {
       .filter(([k]) => /^\d+$/.test(String(k)))
       .map(([k, v]) => ({ src: chunk[Number(k)]?.text, text: typeof v === 'string' ? cleanText(v) : '' }))
       .filter(p => p.src != null && p.text && p.text.length <= 500);
-    if (pairs.length) return { pairs, ok: true };
+    // 只要块产出了有效译文就不再触发对半拆（对半拆仅用于整块 0 有效行自愈）；
+    // 但只有块覆盖率 ≥80% 才记 ok=true 参与 complete 落库判定（防残缺译文固化成永久缓存，
+    // 同时允许模型偶发省略极少数拟声词而不重复扣费）
+    if (pairs.length) {
+      return { pairs, ok: pairs.length >= Math.ceil(chunk.length * 0.8) };
+    }
     if (signal?.aborted) return 'aborted';
     if (allowSplit && chunk.length > 1 && Date.now() - startedAt < SPLIT_BUDGET_MS) {
       const mid = Math.ceil(chunk.length / 2);
@@ -122,6 +127,6 @@ function buildTlyric({ lrc, lines, translated }) {
 }
 
 module.exports = {
-  MAX_LYRIC_LINES, NON_LYRIC_RE,
+  MAX_LYRIC_LINES, NON_LYRIC_RE, cleanText,
   translateJobTexts, buildTlyric, markSkip,
 };

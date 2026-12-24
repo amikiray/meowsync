@@ -86,7 +86,8 @@ export const musicApi = {
   // 20 条会直接漏掉。上游实测接受 100，前端 PlaylistGrid 渐进渲染窗负责展示切片
   searchPlaylists: async (keywords, limit = 100, abortSignal = null) => {
     const response = await withRetry(() =>
-      api.get('/search', { params: { keywords, type: 1000, limit }, signal: abortSignal })
+      api.get('/search', { params: { keywords, type: 1000, limit }, signal: abortSignal }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     assertCode200(data, '歌单搜索')
@@ -110,7 +111,8 @@ export const musicApi = {
   // 行封面全掉 fallback；cloudsearch 返回完整 al/ar/dt/privilege 字段
   searchSongs: async (keywords, limit = 30, abortSignal = null) => {
     const response = await withRetry(() =>
-      api.get('/cloudsearch', { params: { keywords, type: 1, limit }, signal: abortSignal })
+      api.get('/cloudsearch', { params: { keywords, type: 1, limit }, signal: abortSignal }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     assertCode200(data, '歌曲搜索')
@@ -124,7 +126,8 @@ export const musicApi = {
     const response = await withRetry(() =>
       api.get('/cloudsearch', {
         params: { keywords, type: 1, limit, offset }, signal
-      })
+      }),
+      RETRY_COUNT, signal
     )
     const data = unwrapBody(response)
     assertCode200(data, '歌曲搜索')
@@ -153,7 +156,8 @@ export const musicApi = {
     // 千曲歌单的上游链路已放宽到 120s，前端超时必须对齐——10s 先断只是
     // 让服务端继续跑僵尸上游请求，用户看到的仍是失败
     const response = await withRetry(() =>
-      api.get('/playlist_detail', { params: { id }, signal: abortSignal, timeout: 120000 })
+      api.get('/playlist_detail', { params: { id }, signal: abortSignal, timeout: 120000 }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     if (!data.playlist || typeof data.playlist !== 'object') {
@@ -168,7 +172,8 @@ export const musicApi = {
         params: { id, limit: playlist.trackIds?.length || playlist.trackCount || 1000, offset: 0 },
         signal: abortSignal,
         timeout: 120000
-      })
+      }),
+      RETRY_COUNT, abortSignal
     )
     const tracksData = unwrapBody(response2)
     // 上游错误码/空返不当空列表过：调用方会把空 tracks 当"歌单被清空"合并，冲掉本地差量
@@ -192,7 +197,8 @@ export const musicApi = {
             params: { id, br, purpose: 'playback' },
             signal: abortSignal,
             timeout: 90000
-          })
+          }),
+          RETRY_COUNT, abortSignal
         )
         const data = unwrapBody(response)
         // 上游业务码（301/460 等）随 HTTP 200 下发——换码率重试前先进
@@ -234,7 +240,8 @@ export const musicApi = {
         params: { id, br: bitrate, purpose: 'download' },
         signal: abortSignal,
         timeout: 90000
-      })
+      }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     // 与 getSongUrl 同口径：code!==200（404 无货/301/460 等）透出业务码，
@@ -302,7 +309,8 @@ export const musicApi = {
 
   getLyrics: async (id, abortSignal = null) => {
     const response = await withRetry(() =>
-      api.get('/lyric', { params: { id }, signal: abortSignal })
+      api.get('/lyric', { params: { id }, signal: abortSignal }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     // 上游错误码不当「没词」归一——歌词空与上游拒词是两种结局
@@ -639,7 +647,8 @@ export const musicApi = {
 
   getSongDetail: async (id, abortSignal = null) => {
     const response = await withRetry(() =>
-      api.get('/song_detail', { params: { ids: id }, signal: abortSignal })
+      api.get('/song_detail', { params: { ids: id }, signal: abortSignal }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     assertCode200(data, '歌曲详情')
@@ -652,7 +661,8 @@ export const musicApi = {
   getSongsDetail: async (ids, abortSignal = null) => {
     if (!ids?.length) return []
     const response = await withRetry(() =>
-      api.get('/song_detail', { params: { ids: ids.join(',') }, signal: abortSignal })
+      api.get('/song_detail', { params: { ids: ids.join(',') }, signal: abortSignal }),
+      RETRY_COUNT, abortSignal
     )
     const data = unwrapBody(response)
     // 上游业务码非 200（限流/参数错）必须抛错——静默 [] 会让 mix 导入把整块

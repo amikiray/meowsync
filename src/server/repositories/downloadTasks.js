@@ -255,15 +255,24 @@ function detachQueueTasksNotIn(queueId, keepSongIds) {
   const db = getDb();
   const keep = (Array.isArray(keepSongIds) ? keepSongIds : []).map(String);
   const now = new Date().toISOString();
+  // 被摘离的 pending/downloading 任务同步转成 failed（与 recoverStaleStates 口径
+  // 一致）：无独立调度器消费 standalone pending，不降态会在「未入队单曲」里
+  // 永久卡死且既无重试键也无删除键
+  const setClause = `
+      SET queue_id = NULL,
+          status = CASE WHEN status IN ('pending', 'downloading') THEN 'failed' ELSE status END,
+          progress = CASE WHEN status IN ('pending', 'downloading') THEN 0 ELSE progress END,
+          error_message = CASE WHEN status IN ('pending', 'downloading') THEN COALESCE(error_message, '已从队列移出') ELSE error_message END,
+          updated_at = ?`;
   if (!keep.length) {
     return db.prepare(`
-      UPDATE download_tasks SET queue_id = NULL, updated_at = ?
+      UPDATE download_tasks${setClause}
       WHERE queue_id = ?
     `).run(now, queueId).changes;
   }
   const placeholders = keep.map(() => '?').join(',');
   return db.prepare(`
-    UPDATE download_tasks SET queue_id = NULL, updated_at = ?
+    UPDATE download_tasks${setClause}
     WHERE queue_id = ? AND song_id NOT IN (${placeholders})
   `).run(now, queueId, ...keep).changes;
 }

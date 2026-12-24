@@ -196,8 +196,10 @@ app.get('/youtube/resolve', async (c) => {
         artists: [...new Set([author, artistFromAuthor].filter(Boolean))],
         trackId: `yt_${videoId}`,
         // 描述在手交给匹配器的本家声明惰性解析——命中 utaite/翻唱稿的
-        // 自署出处链时省一跳 self player 回源（lib/youtube resolveOriginalInfo）
-        description: vd.shortDescription || '',
+        // 自署出处链时省一跳 self player 回源（lib/youtube resolveOriginalInfo）；
+        // 仅在 shortDescription 真为字符串时传参，缺席时不强转 '' 以免跳过
+        // fetchVideoBasics 并把 origMemo 覆盖成 null
+        ...(typeof vd.shortDescription === 'string' ? { description: vd.shortDescription } : {}),
         // 发布日同槽注入：匹配器消费「稿日倒挂」判据时零回源取数
         publishedAt,
       },

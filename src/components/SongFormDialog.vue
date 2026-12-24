@@ -312,6 +312,7 @@ export default {
     // 共享实现 lib/focus-trap.js——App 三弹层/确认框同源）；
     // Esc 走 onLeftBtn（与左键/全局热键同口径：闲=取消、busy=中止上传）
     const onDialogKeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         // 与 App 全局 Esc 同映射（busy→中止上传、闲→关窗）：走 onLeftBtn 复用
         // 口径而不是裸 onCancel——后者 busy 期静默会让中止通道在窗内失灵；

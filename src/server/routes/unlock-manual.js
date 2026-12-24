@@ -60,6 +60,7 @@ const { forgetManualStream } = require('../services/unlock/manual-stream');
 // 全在 lib 侧）+ biliFetch/viewQuery 查 view 存在性与展示快照
 const { resolveBiliLink, biliFetch, viewQuery } = require('../lib/bilibili');
 const { createTtlCache } = require('../lib/stream-resolve-cache');
+const { normalizeOutboundUrl, isProxyAllowedHost } = require('../lib/net-guard');
 
 const app = new Hono();
 
@@ -366,6 +367,14 @@ app.post('/unlock/manual', async (c) => {
     if (c.req.raw.signal?.aborted) return c.body(null, 499);
     if (!proof || !proof.url) {
       return c.json({ code: 404, message: '该媒体源已失效或不可播' }, 404);
+    }
+    const proofUrls = Array.isArray(proof.urls) && proof.urls.length ? proof.urls : [proof.url];
+    const hasProxyable = proofUrls.some((u) => {
+      const chk = typeof u === 'string' && u ? normalizeOutboundUrl(u) : null;
+      return Boolean(chk?.ok && isProxyAllowedHost(chk.url.hostname));
+    });
+    if (!hasProxyable) {
+      return c.json({ code: 404, message: '该媒体源无可用可代理回链' }, 404);
     }
     unlockManualRepo.upsertManual(id, {
       source,

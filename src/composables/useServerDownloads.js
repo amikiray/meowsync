@@ -261,6 +261,10 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
             if (taskStatus === 'failed') {
               throw new Error(stData.task.errorMessage || '下载失败')
             }
+            // 幻影完成（任务已 completed 但文件缺失致 downloaded=false）：立即退出不空转 10min
+            if (taskStatus === 'completed' && !stData.downloaded) {
+              throw new Error('下载文件缺失或不完整，请重试')
+            }
             // 任务行被外部删掉（管理面板清理）：没有可等的目标，快速退出
             if (stData && stData.task === null) {
               throw new Error('下载任务已不存在（可能在下载页中被清理）')
@@ -276,10 +280,11 @@ export function useServerDownloads({ props, closeDownloadMenu, isLocalPlaylist, 
         }
         if (!stillCurrent()) return // 幂等命中也走同一出口：视图已换即静默
         serverDownloadedStates.value[song.id] = true
-        // 核验实际视频工件是否落盘：防止无 videoPath 的幂等短路/跳过视频分支把菜单锁死为「视频已下载」
+        // 核验当前歌单任务实际视频工件是否落盘：不读跨歌单汇总的 videoReady，
+        // 防止 A 歌单已下视频污染 B 歌单的按钮态与成功提示
         const videoPresent = submittedTask?.status === 'completed'
           ? Boolean(submittedTask.videoPath)
-          : Boolean(lastStData?.videoReady || lastStData?.task?.videoPath)
+          : Boolean(lastStData?.task?.videoPath)
         if (videoPresent) serverVideoDownloadedStates.value[song.id] = true
         toast(
           wantVideo

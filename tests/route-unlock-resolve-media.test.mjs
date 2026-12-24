@@ -38,9 +38,13 @@ seed('../src/server/lib/bilibili.js', {
   viewQuery: (id) => (typeof id === 'string' ? `bvid=${id}` : `aid=${id.aid}`),
 });
 
-// provider 桩：POST 回归面只需 bilibili.resolveById 记账
+// provider 桩：POST 回归面只需 bilibili.resolveById 记账（使用白名单 CDN 域名过可代理闸）
 const resolveByIdCalls = [];
-let bvResolveByIdImpl = async () => ({ url: 'https://upos.example/x.m4s?sig=S', urls: ['https://upos.example/x.m4s?sig=S'], br: 192000 });
+let bvResolveByIdImpl = async () => ({
+  url: 'https://upos-sz-mirrorcos.bilivideo.com/x.m4s?sig=S',
+  urls: ['https://upos-sz-mirrorcos.bilivideo.com/x.m4s?sig=S'],
+  br: 192000,
+});
 seed('../src/server/services/unlock/index.js', {
   PROVIDERS: {
     youtube: { search: async () => [], resolveById: async () => null, forgetSong: () => {} },
@@ -81,7 +85,11 @@ const reset = () => {
   linkImpl = async () => null;
   fetchImpl = async () => { throw new Error('unstubbed'); };
   rateImpl = () => true;
-  bvResolveByIdImpl = async () => ({ url: 'https://upos.example/x.m4s?sig=S', urls: [], br: 192000 });
+  bvResolveByIdImpl = async () => ({
+    url: 'https://upos-sz-mirrorcos.bilivideo.com/x.m4s?sig=S',
+    urls: [],
+    br: 192000,
+  });
 };
 
 test('成功面：短链 → video → view 快照——mediaId 规范形+source+快照透传', async () => {

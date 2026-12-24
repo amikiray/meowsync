@@ -237,14 +237,17 @@ async function downloadExternalAudio(bvM, ytM, outputPath, bitrate, onProgress, 
     // 403）时换签名体系——实测同一批自适应流它完全不受限，能拿到真最高
     // 音质 opus251；首轮解析自身失败时它也顺带当第三客户端兜底。
     // 与视频腿 :688 轮序刻意相反——视频已实测 ANDROID ~2MB/URL 焚故
-    // VISIONOS 先行；音频 URL 配额形态未实测，保留旧序待验
-    if (clientEscalated) {
+    // VISIONOS 先行；音频 URL 配额形态未实测，保留旧序待验。
+    // 先取 escalate 再置位（与 downloadExternalVideo 同口径），确保第 0 轮
+    // ytFetchPlayer 瞬态失败后第 1 轮确实升级到 VISIONOS
+    const escalate = clientEscalated;
+    clientEscalated = true;
+    if (escalate) {
       console.info(`[youtube] ${videoId} 自适应流批次不可用——升级 VISIONOS 签名批重解`);
     }
-    const player = clientEscalated
+    const player = escalate
       ? await ytFetchPlayerWith(videoId, signal, 'VISIONOS')
       : await ytFetchPlayer(videoId, signal);
-    clientEscalated = true;
     const sd = player.streamingData || {};
     // progressive 跨轮结转：VISIONOS 不一定回 formats——保住上一轮已
     // 验证可拉的合流兜底档，别因换客户端丢掉最后的活路
@@ -1339,7 +1342,13 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
       // 胜出才换名入主档——若与 qq hit 同扩展名直落本族会先毁掉兜底件
       const qqTierBr = QQ_TIER_BR[hit.tier] ?? null;
       if (qqTierBr !== null && qqTierBr < bitrate) {
-        throwIfAborted(signal);
+        const dropSaved = () => {
+          try { fs.unlinkSync(saved.path); } catch { /* 留给 reap */ }
+        };
+        if (signal?.aborted) {
+          dropSaved();
+          throwIfAborted(signal);
+        }
         let relayedPath = null; // 已落盘的回链产物——弃用/异常时收走防残留双档
         try {
           const r = await resolveTrackUnlock(trackId, {
@@ -1377,7 +1386,7 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
             relayedPath = null;
             // 胜出线就位后收走 qq 低档档（同主名时 rename 已天然顶替）
             if (saved.path !== relayFinal) {
-              try { fs.unlinkSync(saved.path); } catch { /* 删失败留给 reap */ }
+              dropSaved();
             }
             console.info(`[download] ${trackId} ${hit.tier} 档低于请求码率——外源解锁 ${res.source} 音质更优，换用`);
             return {
@@ -1398,11 +1407,17 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
           // ENOTDIR 等 fatal 会把完整 *.relay.* 非 .part 件孤儿化到下次
           // 启动 reap
           if (relayedPath) { try { fs.unlinkSync(relayedPath); } catch { /* 留给 reap */ } }
-          throwIfAborted(signal);
-          if (e?.aborted) throw e; // 解锁/落盘内 abort 穿透不兜底
+          if (signal?.aborted || e?.aborted) {
+            dropSaved();
+            throwIfAborted(signal);
+            throw e; // 解锁/落盘内 abort 穿透不兜底
+          }
           errnoToFatal(e);
-          // 本地确定性病（ENOSPC 等）换源也救不了——穿透判死而非吃兜底
-          if (penetratesCandidates(e)) throw e;
+          // 本地确定性病（ENOSPC 等）换源也救不了——穿透判死前先回收未登记的 saved.path
+          if (penetratesCandidates(e)) {
+            dropSaved();
+            throw e;
+          }
           // 升级是尽力腿：任何非穿透错只 console.warn 降级，qq hit 绝不丢
           console.warn(`[download] ${trackId} 外源升级失败，保留 ${hit.tier} 档兜底: ${describeError(e)}`);
         }

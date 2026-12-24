@@ -3,9 +3,9 @@
 // 「未配即开放」同口径；公网部署请完成 /auth/setup）。
 // 注册顺序见 server.js：cors → 本中间件 → compress → 静态 → 路由。
 const { isApiPath } = require('./api-path');
-const { corsOrigins, effectiveHost } = require('./env');
+const { corsOrigins, effectiveHost, effectiveProto, sameOriginMatches } = require('./env');
 const { fail } = require('./http-error');
-const { rateLimit } = require('./rate-limit');
+const { rateLimit, isRateLimited } = require('./rate-limit');
 const usersRepo = require('../repositories/users');
 const sessionsRepo = require('../repositories/sessions');
 const { tokenMatches } = require('./token-eq');
@@ -62,16 +62,21 @@ async function authGate(c, next) {
   }
   // DOWNLOAD_TOKEN = 服务对服务/脚本的全量 API 旁路凭据（含 GET）——命中即过门。
   // 浏览器不再需要构建期注入 VITE_DOWNLOAD_TOKEN（bundle 内嵌等于向全体访客
-  // 发口令）。懒读 env 而非启动快照——与 env.js 「不拿陈值」承诺同口径
-  if (tokenMatches(c.req.header('x-download-token'), process.env.DOWNLOAD_TOKEN)) {
-    return next();
-  }
-  // 提供了旁路头但错配——per-IP 失败记账：旁路猜测此前零成本（对照 WS
-  // 未认证握手 20/min 收紧桶，30/min 对齐量级）。未带头不记账：无凭据
-  // 请求走下方正常 401 面，不吃这个桶
-  if (c.req.header('x-download-token') !== undefined
-    && !rateLimit(c, 'dl-token', 30)) {
-    return fail(c, 429, 'Too Many Requests');
+  // 发口令）。懒读 env 而非启动快照——与 env.js 「不拿陈值」承诺同口径。
+  // 先预检失败桶再比对令牌：单 IP 错满 30/min 后窗内直接 429，不继续走
+  // tokenMatches（防 429/200 差值构成无上限单 IP 爆破面）；合法客户端从不
+  // 消耗失败桶，无头请求不进此闸仍走正常 401 面
+  const providedToken = c.req.header('x-download-token');
+  if (providedToken !== undefined) {
+    if (isRateLimited(c, 'dl-token', 30)) {
+      return fail(c, 429, 'Too Many Requests');
+    }
+    if (tokenMatches(providedToken, process.env.DOWNLOAD_TOKEN)) {
+      return next();
+    }
+    if (!rateLimit(c, 'dl-token', 30)) {
+      return fail(c, 429, 'Too Many Requests');
+    }
   }
   // x-ms-auth 标记：前端拦截器只认本头踢门——上游透传的裸 401 不误触发登出
   c.header('X-Ms-Auth', 'required');
@@ -98,9 +103,7 @@ function csrfOriginOk(c) {
   }
   try {
     const o = new URL(origin);
-    const proto = o.protocol === 'http:' || o.protocol === 'https:';
-    const host = effectiveHost(c);
-    return (proto && host && o.host.toLowerCase() === host.toLowerCase())
+    return sameOriginMatches(origin, effectiveHost(c), effectiveProto(c))
       || corsOrigins().includes(o.origin);
   } catch {
     return false;

@@ -4,7 +4,7 @@
 let graphemeSegmenter = null
 let graphemeSegmenterTried = false
 
-function splitGraphemes(text) {
+export function splitGraphemes(text) {
   if (!graphemeSegmenterTried) {
     graphemeSegmenterTried = true
     try {

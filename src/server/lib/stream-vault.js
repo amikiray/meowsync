@@ -14,7 +14,15 @@ const MAX_TTL_MS = 24 * 3600e3;      // 绝对上限：对齐最长上游签名�
 const MAX_ENTRIES = 2048;
 const SWEEP_INTERVAL_MS = 10 * 60e3;
 
-const vault = new Map(); // token -> { urls, idx, expiresAt, notAfter }
+const vault = new Map(); // token -> { urls, idx, expiresAt, notAfter, cacheKey, cacheMeta, sig }
+const sigToToken = new Map(); // sig -> token（同内容复用，降低批量 song_url 槽位消耗与淘汰抖动）
+
+function dropToken(token) {
+  const e = vault.get(token);
+  if (!e) return;
+  vault.delete(token);
+  if (e.sig && sigToToken.get(e.sig) === token) sigToToken.delete(e.sig);
+}
 
 // urlOrUrls 支持候选数组——契约是「同一字节实体的镜像组」（bilibili 的
 // baseUrl/backup_url）：跨分辨率/编码的不同文件不能混排，代理换档会把
@@ -24,21 +32,40 @@ const vault = new Map(); // token -> { urls, idx, expiresAt, notAfter }
 // （{muxed, br, codec, h, w}）——/audio-proxy 命中完整档即直接喂盘字
 // 节，未命中则旁路 tee 落盘。vault 只存不做判定，判定全在 media-cache
 function mint(urlOrUrls, { ttlMs = SLIDING_TTL_MS, cacheKey = null, cacheMeta = null } = {}) {
-  const token = randomBytes(24).toString('base64url');
   const now = Date.now();
   const urls = (Array.isArray(urlOrUrls) ? urlOrUrls : [urlOrUrls])
     .filter(u => typeof u === 'string' && u).map(String);
   if (!urls.length) return null;
+  const normCacheKey = typeof cacheKey === 'string' && cacheKey ? cacheKey : null;
+  const normCacheMeta = cacheMeta && typeof cacheMeta === 'object' ? cacheMeta : null;
+  const sig = JSON.stringify([urls, normCacheKey, normCacheMeta]);
+  const existingToken = sigToToken.get(sig);
+  if (existingToken) {
+    const existing = vault.get(existingToken);
+    if (!existing || existing.expiresAt <= now || existing.notAfter <= now) {
+      dropToken(existingToken);
+    } else if ((existing.notAfter - now) > MAX_TTL_MS / 2) {
+      existing.expiresAt = Math.min(Math.max(existing.expiresAt, now + ttlMs), existing.notAfter);
+      vault.delete(existingToken);
+      vault.set(existingToken, existing);
+      return existingToken;
+    }
+    // 仍在有效期内但已过半期（notAfter 剩余 ≤12h）：保留旧 token 供在途播放续用，
+    // 仅发新 token 覆盖 sigToToken 供后续请求复用（dropToken 带 sig 身份守卫不会误删新映射）
+  }
+  const token = randomBytes(24).toString('base64url');
   // 容量上限淘汰最旧条目——长期运行防内存膨胀
-  if (vault.size >= MAX_ENTRIES) vault.delete(vault.keys().next().value);
+  if (vault.size >= MAX_ENTRIES) dropToken(vault.keys().next().value);
   vault.set(token, {
     urls,
     idx: 0,
     expiresAt: now + ttlMs,
     notAfter: now + MAX_TTL_MS,
-    cacheKey: typeof cacheKey === 'string' && cacheKey ? cacheKey : null,
-    cacheMeta: cacheMeta && typeof cacheMeta === 'object' ? cacheMeta : null,
+    cacheKey: normCacheKey,
+    cacheMeta: normCacheMeta,
+    sig,
   });
+  sigToToken.set(sig, token);
   return token;
 }
 
@@ -47,7 +74,7 @@ function resolve(token) {
   if (!e) return null;
   const now = Date.now();
   if (e.expiresAt < now || e.notAfter < now) {
-    vault.delete(token);
+    dropToken(token);
     return null;
   }
   e.expiresAt = Math.min(now + SLIDING_TTL_MS, e.notAfter); // 滑动续期
@@ -62,7 +89,7 @@ function resolve(token) {
 const sweeper = setInterval(() => {
   const now = Date.now();
   for (const [k, e] of vault) {
-    if (e.expiresAt < now || e.notAfter < now) vault.delete(k);
+    if (e.expiresAt < now || e.notAfter < now) dropToken(k);
   }
 }, SWEEP_INTERVAL_MS);
 sweeper.unref?.();

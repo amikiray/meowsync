@@ -13,7 +13,7 @@ import { applyTrackOrder, groupTracksByArtist, moveTrackByIds } from '../lib/tra
 import { httpsCover } from '../lib/url.js'
 import { buildQQSong, upsertProviderShell } from '../lib/external-songs.js'
 import {
-  isEditableLocalPlaylistId, normalizePlaylistName, playlistNameTaken,
+  isBlankLocalPlaylistId, isEditablePlaylistId, normalizePlaylistName, playlistNameTaken,
   acceptCoverUrl, playlistHasMirrorableTrack, playlistDisplayCover,
 } from '../lib/playlist-edit.js'
 
@@ -234,10 +234,11 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         // picUrl 是歌单封面的历史别名（部分上游卡形态带它；useHomeFeed 兜底
         // 读它）——与 coverImgUrl 同函数过一遍
         coverImgUrl: healCoverUrl(p.coverImgUrl),
-        // 源对象没有 picUrl 键时不要写进结果。字面量 picUrl: undefined 仍
+        // 源对象没有 picUrl/originCoverImgUrl 键时不要写进结果。字面量 undefined 仍
         // 算 hasOwn，随后「清空已经是空的封面」会被 picDirty 当成一次编辑。
         // 已有的键照旧走 healCoverUrl（协议相对 // 升格 https）。
         ...(hasOwn(p, 'picUrl') ? { picUrl: healCoverUrl(p.picUrl) } : {}),
+        ...(hasOwn(p, 'originCoverImgUrl') ? { originCoverImgUrl: healCoverUrl(p.originCoverImgUrl) } : {}),
         tracks: Array.isArray(p.tracks) ? p.tracks.map(healExternalAr) : p.tracks,
         addedTracks: Array.isArray(p.addedTracks) ? p.addedTracks.map(healExternalAr) : undefined,
         removedTrackIds: Array.isArray(p.removedTrackIds) ? p.removedTrackIds : undefined,
@@ -369,11 +370,12 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       if (hit) {
         // hit 是持久化形态（远端单无 tracks 缓存）——摊开合并不丢
         // 选中快照上的详情字段，同时让远端字段（名/封面/同步字段）生效。
-        // 跟随第一首会把 coverCustom 键删掉。hit 自己没有这个键时，展开
-        // 留着 sel 上的 true，hero 会把已经清空的 coverImgUrl 当成手动封面。
-        // hit 有这个键就保留合并结果。
+        // 跟随第一首或恢复原名/原封面会把自定义与 origin* 键删掉。hit 自己没有这些键时，
+        // 展开留着 sel 上的旧值会让 hero 误判为自定义态。hit 有键就保留合并结果。
         const merged = { ...sel, ...hit }
-        if (!hasOwn(hit, 'coverCustom')) delete merged.coverCustom
+        for (const k of ['coverCustom', 'nameCustom', 'originCoverImgUrl', 'originName']) {
+          if (!hasOwn(hit, k)) delete merged[k]
+        }
         selectedPlaylist.value = merged
         // 同步刷新当前展示行表：防止后续拖拽/按歌手排序把远端新增曲覆盖抹掉
         if (isLocalPlaylistId(hit.id)) {
@@ -440,7 +442,10 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         try {
           const data = await musicApi.getQQPlaylist(disstid)
           const tracks = (data.tracks || []).map(buildQQSong)
-          if (!tracks.length) return // 上游空回不入库——与点卡导入同闸
+          if (!tracks.length) {
+            toast('QQ 歌单中没有可收藏的歌曲', 'error')
+            return
+          }
           upsertProviderShell(userPlaylists.value, {
             shellId: providerPlaylistShellId('qq', disstid),
             tracks,
@@ -455,6 +460,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
           healMissingQqCovers()
         } catch (error) {
           console.error('❌ QQ 歌单收藏失败:', error)
+          toast('收藏 QQ 歌单失败: ' + apiErrorMessage(error), 'error')
         }
         return
       }
@@ -560,7 +566,7 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
 
   // 歌单选择（请求序号守卫：快速连点时丢弃过期响应）
   // 返回 true=选择生效且歌曲已就绪，false=被更新的选择抢占/加载失败；供 restorePlaybackState 判断是否继续
-  const selectPlaylist = async (playlist, { force = false, silent = false } = {}) => {
+  const selectPlaylist = async (playlist, { force = false, silent = false, prefetched = null } = {}) => {
     if (!playlist || playlist.id == null) return false
     if (!force && String(selectedPlaylist.value?.id) === String(playlist.id)) return true
 
@@ -576,8 +582,11 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       if (isLocalPlaylistId(playlist.id)) {
         songs.value = playlist.tracks || []
       } else {
-        // 对于正常歌单，从服务器重新获取最新的歌单信息和歌曲数据
-        const fullPlaylist = await musicApi.getPlaylistDetail(playlist.id)
+        // 对于正常歌单，若调用方（如 previewPlaylistById）刚拉过完整详情则直接复用，
+        // 避免同一次预览发两轮 /playlist_detail + /playlist_track_all
+        const fullPlaylist = prefetched && String(prefetched.id) === String(playlist.id)
+          ? prefetched
+          : await musicApi.getPlaylistDetail(playlist.id)
         if (!gates.select.isCurrent(myReq)) return false // 已被更新的选择取代，丢弃过期数据
         const fetchedTracks = fullPlaylist?.tracks || []
         // 读库对象而非调用方传入的 playlist——搜索结果/stub 打开同一库中单时
@@ -635,7 +644,9 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
         // trackOrder/trackOverrides 同剥：陈旧快照经 merged 摊回库对象会回退
         // libPl 刚写入的新值（force 重选快照路径是未来的地雷引信）
         const { addedTracks: _a, removedTrackIds: _r, lastRemoteIds: _l, lastSyncedAt: _s,
-          trackOrder: _t, trackOverrides: _o, updatedAt: _u, ...plBase } = playlist
+          trackOrder: _t, trackOverrides: _o, updatedAt: _u,
+          nameCustom: _nc, originName: _on, coverCustom: _cc, originCoverImgUrl: _oc,
+          ...plBase } = playlist
         const merged = { ...plBase, ...(fullPlaylist || {}) }
         const localDelta = addedTracks.length - keptRemoved.length
         if (localDelta) {
@@ -658,6 +669,18 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
           if (libPl.addedTracks !== undefined) merged.addedTracks = libPl.addedTracks
           if (libPl.trackOrder !== undefined) merged.trackOrder = libPl.trackOrder
           if (libPl.trackOverrides !== undefined) merged.trackOverrides = libPl.trackOverrides
+          // 用户自定义名称/封面优先于远端拉取；最新远端值记入 origin* 供恢复
+          if (libPl.nameCustom === true) {
+            merged.originName = fullPlaylist?.name || libPl.originName || ''
+            merged.name = libPl.name
+            merged.nameCustom = true
+          }
+          if (libPl.coverCustom === true) {
+            merged.originCoverImgUrl = fullPlaylist?.coverImgUrl || fullPlaylist?.picUrl || libPl.originCoverImgUrl || ''
+            merged.coverImgUrl = libPl.coverImgUrl
+            merged.coverCustom = true
+            if (hasOwn(merged, 'picUrl')) merged.picUrl = libPl.coverImgUrl
+          }
         }
         selectedPlaylist.value = merged
 
@@ -966,15 +989,20 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
 
   const openEditPlaylist = (id, returnFocus) => {
     if (editPlaylistOpen.value) return // 重入不清空已输入
-    if (!isEditableLocalPlaylistId(id)) return
+    if (!isEditablePlaylistId(id)) return
     const pl = userPlaylists.value.find(p => String(p.id) === String(id))
     if (!pl) return
     // 归还锚在同步段记下。缺省才读 activeElement——互斥收口会先归还兄弟窗
     editPrevFocus = returnFocus ?? (typeof document !== 'undefined' ? document.activeElement : null)
     closeCreatePlaylist()
-    const norm = normalizePlaylistName(pl.name)
     editPlaylistId.value = pl.id
-    editPlaylistName.value = norm.ok ? norm.name : ''
+    // 非空白单允许保留上游超过 40 字符的原名，避免只改封面时静默截断原名并误标 nameCustom
+    if (isBlankLocalPlaylistId(pl.id)) {
+      const norm = normalizePlaylistName(pl.name)
+      editPlaylistName.value = norm.ok ? norm.name : ''
+    } else {
+      editPlaylistName.value = String(pl.name || '').trim()
+    }
     editCoverMode.value = 'keep'
     editCoverUrl.value = ''
     editPlaylistOpen.value = true
@@ -1032,21 +1060,42 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
     return userPlaylists.value.find(p => p.id === pl.id) || pl
   }
 
-  // 改名 / 手动封面。keep 不动 coverImgUrl 与 coverCustom。
-  // url：写入校验后的地址，并记 coverCustom。
-  // clear（跟随第一首）：删掉 coverCustom，coverImgUrl 置 ''；已有 picUrl 才同步成 ''。
-  // 跟随第一首的展示值不写进库。镜像不挡返回：失败不回滚内存和刚写好的 localStorage。
+  // 改名 / 手动封面（自建空白单 / 外部导入单 / 已入库网易云单通用）。
+  // keep：不动 coverImgUrl 与 coverCustom。
+  // url：写入校验后的地址并记 coverCustom（非空白单首次改封面留 originCoverImgUrl 供恢复）。
+  // clear：空白单删 coverCustom 且 coverImgUrl 置 ''（跟随第一首）；
+  //        非空白单删 coverCustom 与 originCoverImgUrl，还原为 originCoverImgUrl。
+  // 改名：非空白单改名记 nameCustom 与 originName（改回 originName 则清掉两键）；
+  //       仅 local_pl_* 触发服务端镜像，镜像不挡返回且失败不回滚本机状态。
   const updateLocalPlaylist = (id, input) => {
     const pl = userPlaylists.value.find(p => String(p.id) === String(id))
-    if (!pl || !isEditableLocalPlaylistId(id)) {
+    if (!pl || !isEditablePlaylistId(id)) {
       return { ok: false, reason: 'not-editable' }
     }
-    const norm = normalizePlaylistName(input?.name)
-    if (!norm.ok) {
+    const isBlank = isBlankLocalPlaylistId(pl.id)
+    const rawTrimmedName = String(input?.name ?? '').trim()
+    if (!rawTrimmedName) {
       toast('请填写歌单名称', 'error')
       return { ok: false, reason: 'empty-name' }
     }
-    if (playlistNameTaken(norm.name, userPlaylists.value, pl.id)) {
+    // 非空白单：名字未改时原样保留（上游原名可超 40 码点）；恢复原名时先按原串比对再还原完整 originName
+    const nameUnchanged = !isBlank && rawTrimmedName === String(pl.name ?? '').trim()
+    const restoreOriginName = !isBlank && !nameUnchanged && pl.nameCustom === true
+      && hasOwn(pl, 'originName') && rawTrimmedName === String(pl.originName ?? '').trim()
+    let resolvedName = ''
+    if (nameUnchanged) {
+      resolvedName = pl.name
+    } else if (restoreOriginName) {
+      resolvedName = pl.originName
+    } else {
+      const norm = normalizePlaylistName(rawTrimmedName)
+      if (!norm.ok) {
+        toast('请填写歌单名称', 'error')
+        return { ok: false, reason: 'empty-name' }
+      }
+      resolvedName = norm.name
+    }
+    if (playlistNameTaken(resolvedName, userPlaylists.value, pl.id)) {
       toast('已有同名歌单', 'error')
       return { ok: false, reason: 'duplicate' }
     }
@@ -1062,38 +1111,65 @@ export function usePlaylistLibrary({ gates, playingPlaylistId, loading }) {
       }
       nextCover = acc.url
     }
-    const storedCover = coverMode === 'url' ? nextCover : ''
+    const restoredCover = !isBlank && pl.coverCustom === true
+      ? (typeof pl.originCoverImgUrl === 'string' ? pl.originCoverImgUrl : '')
+      : (!isBlank ? (pl.coverImgUrl || '') : '')
+    const storedCover = coverMode === 'url' ? nextCover : (isBlank ? '' : restoredCover)
     const picDirty = coverMode !== 'keep'
       && hasOwn(pl, 'picUrl') && pl.picUrl !== storedCover
     let coverSame = true
     if (coverMode === 'url') {
       coverSame = pl.coverCustom === true && (pl.coverImgUrl || '') === nextCover && !picDirty
     } else if (coverMode === 'clear') {
-      coverSame = !hasOwn(pl, 'coverCustom') && (pl.coverImgUrl || '') === '' && !picDirty
+      coverSame = !hasOwn(pl, 'coverCustom')
+        && (isBlank || !hasOwn(pl, 'originCoverImgUrl'))
+        && (pl.coverImgUrl || '') === storedCover
+        && !picDirty
     }
-    if (norm.name === pl.name && coverSame) {
+    const nameChanged = resolvedName !== pl.name
+    if (!nameChanged && coverSame) {
       return { ok: true, changed: false, playlist: pl }
+    }
+    // 提前算好 originName / originCoverImgUrl，确保库对象与 selectedPlaylist 浅拷贝写入完全一致
+    const nextOriginName = !isBlank && nameChanged
+      ? (pl.nameCustom === true ? (pl.originName ?? '') : pl.name)
+      : null
+    const nextOriginCover = !isBlank && coverMode === 'url'
+      ? (pl.coverCustom === true ? (pl.originCoverImgUrl ?? '') : (pl.coverImgUrl || pl.picUrl || ''))
+      : null
+    const writeName = (target) => {
+      target.name = resolvedName
+      if (isBlank || !nameChanged) return
+      if (restoreOriginName) {
+        delete target.nameCustom
+        delete target.originName
+      } else {
+        if (target.nameCustom !== true) target.originName = nextOriginName
+        target.nameCustom = true
+      }
     }
     const writeCover = (target) => {
       if (coverMode === 'url') {
+        if (!isBlank && target.coverCustom !== true) target.originCoverImgUrl = nextOriginCover
         target.coverImgUrl = nextCover
         target.coverCustom = true
         if (hasOwn(target, 'picUrl')) target.picUrl = nextCover
       } else if (coverMode === 'clear') {
-        target.coverImgUrl = ''
+        target.coverImgUrl = storedCover
         delete target.coverCustom
-        if (hasOwn(target, 'picUrl')) target.picUrl = ''
+        if (!isBlank) delete target.originCoverImgUrl
+        if (hasOwn(target, 'picUrl')) target.picUrl = storedCover
       }
     }
-    pl.name = norm.name
+    writeName(pl)
     writeCover(pl)
     const sel = selectedPlaylist.value
     if (sel && sel !== pl && String(sel.id) === String(pl.id)) {
-      sel.name = pl.name
+      writeName(sel)
       writeCover(sel)
     }
     savePlaylistsToStorage()
-    if (playlistHasMirrorableTrack(pl.tracks)) {
+    if (isLocalPlaylistId(pl.id) && playlistHasMirrorableTrack(pl.tracks)) {
       const onMirrorErr = (err) => {
         const status = err?.response?.status ?? err?.status
         if (status === 409) toast('歌单清理中，下载页的名称和封面稍后再更新', 'info')

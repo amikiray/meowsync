@@ -159,16 +159,28 @@ async function streamRequestBody(c, outputPath, maxBytes) {
   const MAX_TOTAL_MS = 30 * 60 * 1000;
   const startedAt = Date.now();
   let lastChunkAt = startedAt;
+  // 专用停滞错误通道：reader.cancel() 会在微任务内令 reader.read() 以 { done: true }
+  // 抢先 resolve（快于 ws.destroy 的 nextTick error），导致后续 declared 长度校验误报
+  // 400。先同步置位 stallErr + reject stallP，再 cancel/destroy，确保稳定抛 408
+  let stallErr = null;
+  let rejectStall = null;
+  const stallP = new Promise((_, reject) => { rejectStall = reject; });
+  stallP.catch(() => {});
   const stallTimer = setInterval(() => {
     const now = Date.now();
     if (now - lastChunkAt <= STALL_MS && now - startedAt <= MAX_TOTAL_MS) return;
+    if (!stallErr) {
+      stallErr = httpError(408, '上传停滞/超时');
+      rejectStall?.(stallErr);
+    }
     Promise.resolve(reader.cancel()).catch(() => { /* cancel 拒绝无害 */ });
-    ws.destroy(httpError(408, '上传停滞/超时'));
+    ws.destroy(stallErr);
   }, 5000);
   stallTimer.unref();
   try {
     while (true) {
-      const { done, value } = await Promise.race([reader.read(), errP]);
+      const { done, value } = await Promise.race([reader.read(), errP, stallP]);
+      if (stallErr) throw stallErr;
       if (done) break;
       lastChunkAt = Date.now();
       total += value.byteLength;
@@ -176,11 +188,12 @@ async function streamRequestBody(c, outputPath, maxBytes) {
         try { await reader.cancel(); } catch { /* 忽略 */ }
         throw httpError(413, `文件超过大小上限 ${Math.round(maxBytes / 1024 / 1024)}MB`);
       }
-      // 背压：write 返回 false 时等 drain 再读下一片；errP 竞速防 ws error 卡死
+      // 背压：write 返回 false 时等 drain 再读下一片；errP/stallP 竞速防卡死
       if (!ws.write(Buffer.from(value))) {
-        await Promise.race([new Promise(r => ws.once('drain', r)), errP]);
+        await Promise.race([new Promise(r => ws.once('drain', r)), errP, stallP]);
       }
     }
+    if (stallErr) throw stallErr;
     // content-length 与实写字节对账（与 download-io 同口径）：
     // 实写 < 声明 = 请求体被截断，登记成完整工件会落半截文件；
     // 实写 > 声明 = 虚报长度，同为确定性违规。chunked 无声明长时无
@@ -197,6 +210,7 @@ async function streamRequestBody(c, outputPath, maxBytes) {
   } catch (err) {
     await cleanup();
     try { await reader.cancel(); } catch { /* 忽略 */ }
+    if (stallErr) throw stallErr;
     throw err?.code === 'ENOSPC' ? httpError(507, '磁盘空间不足') : err;
   } finally {
     clearInterval(stallTimer);

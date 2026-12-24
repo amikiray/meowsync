@@ -1,6 +1,9 @@
 const { tokenMatches } = require('../lib/token-eq');
-const { effectiveHostFromHeaders, clientIpFromHeaders } = require('../lib/env');
-const { rateLimitForIp } = require('../lib/rate-limit');
+const {
+  effectiveHostFromHeaders, effectiveProtoFromHeaders,
+  clientIpFromHeaders, sameOriginMatches,
+} = require('../lib/env');
+const { rateLimitForIp, isRateLimitedForIp } = require('../lib/rate-limit');
 const { WebSocketServer } = require('ws');
 // 控制面契约与共享表对齐（src/shared/protocol.js）——controller/host 三端同源
 const { CONTROL_TYPES, CONTROL_PAYLOAD_GUARDS, REMOTE_LIMITS, MSG_TYPES } = require('../../shared/protocol.js');
@@ -98,12 +101,12 @@ const clampNum = (v) => typeof v === 'number' && Number.isFinite(v) ? v : undefi
 function sanitizeRemoteSong(song) {
   if (!song || typeof song !== 'object' || Array.isArray(song)) return undefined;
   const artists = Array.isArray(song.ar) ? song.ar : [];
-  // picUrl 收 http(s) 或本服务工件的相对路径（'/' 开头非 '//'——file_ 封面
-  // 以 apiBase 相对形态上线，controller 用自身基址拼回；'//' 协议相对形态
-  // 等于任意外链，与 javascript:/data: 之类异 scheme 同拒）
+  // picUrl 收 http(s):// 或本服务工件的相对路径（'/' 开头、非 '//' 或 '/\'，且不含控制字符/反斜杠——
+  // 浏览器会剥除控制字符/把反斜杠归一成斜杠导致伪相对升格成外联）
   const picRaw = clampStr(song.al?.picUrl, 500);
-  const picUrl = picRaw && (/^https?:/i.test(picRaw)
-    || (picRaw.startsWith('/') && !picRaw.startsWith('//'))) ? picRaw : '';
+  const picUrl = picRaw && (/^https?:\/\//i.test(picRaw)
+    || (picRaw.startsWith('/') && !/^\/[\/\\]/.test(picRaw) && !/[\x00-\x1f\\]/.test(picRaw)))
+    ? picRaw : '';
   return {
     // id 截断与 CONTROL_PAYLOAD_GUARDS.play_song 的 128 上限同值——队列点歌
     // 回送的 id 若被截短成 64，host 侧 findIndex 会失配静默拒播
@@ -200,18 +203,9 @@ function rejectUpgrade(socket, code, message) {
  * 单进程部署时页面由本服务托管，Origin host === Host header，
  * 即便 CORS_ORIGINS 未配置该域名也不应误拒自家页面。
  */
-function isOriginAllowed(origin, hostHeader, allowedOrigins) {
+function isOriginAllowed(origin, hostHeader, allowedOrigins, requestProto) {
   if (allowedOrigins.includes(origin)) return true;
-  if (!hostHeader) return false;
-  try {
-    const o = new URL(origin);
-    return (
-      (o.protocol === 'http:' || o.protocol === 'https:') &&
-      o.host.toLowerCase() === hostHeader.toLowerCase()
-    );
-  } catch {
-    return false;
-  }
+  return sameOriginMatches(origin, hostHeader, requestProto);
 }
 
 /**
@@ -294,11 +288,12 @@ function attachRemoteControl(server, options = {}) {
     // （浏览器无法设置该头，仅代理想写入，采信是安全的）
     const origin = req.headers.origin;
     const hostHeader = effectiveHostFromHeaders(req.headers);
+    const reqProto = effectiveProtoFromHeaders(req.headers, req.socket?.encrypted ? 'https' : 'http');
     // 注意：不能加 allowedOrigins.length > 0 的跳过门——白名单为空时
     // isOriginAllowed 退化为仅同源放行，而不是放开任意站点；否则
     // CORS_ORIGINS 配空（如只有分隔符）会静默关闭整个 Origin 防护，
     // 局域网部署下任意网页都能跨站 WS 劫持（HTTP CORS 却仍是全拒，自相矛盾）
-    if (origin && !isOriginAllowed(origin, hostHeader, allowedOrigins)) {
+    if (origin && !isOriginAllowed(origin, hostHeader, allowedOrigins, reqProto)) {
       rejectUpgrade(socket, 403, 'Forbidden');
       return;
     }
@@ -323,18 +318,25 @@ function attachRemoteControl(server, options = {}) {
       }
       if (!sess) {
         const provided = tokenFromProtocols(req) ?? url.searchParams.get('token');
-        // 启用登录后 REMOTE_TOKEN 未配也必须拒——否则「登录开着、WS 裸奔」
-        // 形成旁路洞（旧逻辑只在 token 非空时才校验）
-        if (token ? !tokenMatches(provided, token) : authEnabled()) {
-          // 未认证升级的滑动窗限流：与 HTTP 侧同一 TRUST_PROXY 取 IP 实现 +
-          // 同一桶表核心——伪造 XFF 在这里同样无效
+        const needsCheck = Boolean(token) || authEnabled();
+        if (needsCheck) {
           const ip = clientIpFromHeaders(req.headers, req.socket?.remoteAddress);
-          if (!rateLimitForIp('remote-upgrade', ip, UPGRADE_LIMIT_PER_MIN)) {
+          // 先预检失败桶再走 tokenMatches：单 IP 错满 20/min 后窗内直接 429，
+          // 不继续走令牌比对（防 21-60/min 窗口内靠 429/101 差异继续猜）
+          if (isRateLimitedForIp('remote-upgrade', ip, UPGRADE_LIMIT_PER_MIN)) {
             rejectUpgrade(socket, 429, 'Too Many Requests');
             return;
           }
-          rejectUpgrade(socket, 401, 'Unauthorized');
-          return;
+          // 启用登录后 REMOTE_TOKEN 未配也必须拒——否则「登录开着、WS 裸奔」
+          // 形成旁路洞（旧逻辑只在 token 非空时才校验）
+          if (token ? !tokenMatches(provided, token) : authEnabled()) {
+            if (!rateLimitForIp('remote-upgrade', ip, UPGRADE_LIMIT_PER_MIN)) {
+              rejectUpgrade(socket, 429, 'Too Many Requests');
+              return;
+            }
+            rejectUpgrade(socket, 401, 'Unauthorized');
+            return;
+          }
         }
       }
 
@@ -574,5 +576,8 @@ function revokeConnections({ userId, tokenId } = {}) {
     }
   }
 }
+
+// 订阅会话吊销：登出 / deleteAllForUser / 驱逐 / 过期清扫统一收掉关联 WS 连接
+sessionsRepo.onRevoke(revokeConnections);
 
 module.exports = { attachRemoteControl, revokeConnections };

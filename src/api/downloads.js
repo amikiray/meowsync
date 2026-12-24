@@ -117,7 +117,7 @@ export const downloadsApi = {
       downloadLyrics: options.downloadLyrics !== false,
       downloadCover: options.downloadCover !== false,
       downloadVideo: options.downloadVideo === true,
-      concurrentLimit: options.concurrentLimit || 3,
+      concurrentLimit: options.concurrentLimit || 1,
       ...projectLocalDelta(options.localDelta)
     }, { timeout: 60000 });
   },
@@ -285,7 +285,7 @@ export const downloadsApi = {
       downloadLyrics: options.downloadLyrics !== false,
       downloadCover: options.downloadCover !== false,
       downloadVideo: options.downloadVideo === true,
-      concurrentLimit: options.concurrentLimit || 3,
+      concurrentLimit: options.concurrentLimit || 1,
       ...projectLocalDelta(options.localDelta)
     }, { timeout: 60000 });
   }

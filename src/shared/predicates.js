@@ -114,6 +114,14 @@ export function parseProviderShellId(id) {
   return m ? { source: m[1], key: m[2] } : null;
 }
 
+// 来源侧发布日合法性窗（跨服务端模块统一真相源）：
+// 下限 2000-01-01（主流视频/曲库平台上线前不存在真发布日，再早必脏）；
+// 上限 now+24h 容忍时钟偏差；非法/超界归 0
+export function sanePublishMs(v) {
+  const ms = Number(v);
+  return Number.isFinite(ms) && ms >= 946684800000 && ms <= Date.now() + 86400e3 ? ms : 0;
+}
+
 // 本地内存态歌单 id 判定：三类非数字 id——不进 ?pl= URL、不参与网易接口拉取；
 // 分享走 ?mix= 内容链、下载走服务端镜像
 export function isLocalPlaylistId(id) {

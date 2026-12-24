@@ -9,7 +9,7 @@
 // DOWNLOAD_TOKEN 也必须生效，与 authGate 的口径一致
 const { sessionFromCookieHeader } = require('./auth-gate');
 const { tokenMatches } = require('./token-eq');
-const { rateLimit } = require('./rate-limit');
+const { rateLimit, isRateLimited } = require('./rate-limit');
 
 // 写面首段表：命中段的非 GET/HEAD 请求入闸（GET/HEAD 读面恒豁免——
 // 闸只挡写）。/lyric 段覆盖手选词面的写端点（/lyric/manual POST 绑词会
@@ -29,16 +29,21 @@ async function protectedWrite(c, next) {
   const downloadToken = process.env.DOWNLOAD_TOKEN || '';
   if (!downloadToken) return next();
   if (!isProtectedWritePath(c.req.path)
-    || c.req.method === 'GET' || c.req.method === 'HEAD') {
+    || c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS') {
     return next();
   }
   // 已登录会话放行（authGate 已验过并 set('user')——直接消费不二次查库）
   if (c.get('user') || sessionFromCookieHeader(c.req.header('cookie'))) return next();
   // 与 authGate/remote.js/qq.js 同一份 tokenMatches——手写 sha256+
-  // timingSafeEqual 的又一拷贝会漂（且裸 digest 比较缺空值保护）
-  if (!tokenMatches(c.req.header('x-download-token'), downloadToken)) {
+  // timingSafeEqual 的又一拷贝会漂（且裸 digest 比较缺空值保护）。
+  // 携带令牌头时先预检失败桶再校验，避免单 IP 超过 30 次失败后仍可继续试探
+  const providedToken = c.req.header('x-download-token');
+  if (providedToken !== undefined && isRateLimited(c, 'dl-token', 30)) {
+    return c.json({ code: 429, message: '请求过于频繁，请稍后再试' }, 429);
+  }
+  if (!tokenMatches(providedToken, downloadToken)) {
     // 免登录仅配 DOWNLOAD_TOKEN 模式下 authGate 不执行——这里补令牌爆破限流
-    if (c.req.header('x-download-token') !== undefined && !rateLimit(c, 'dl-token', 30)) {
+    if (providedToken !== undefined && !rateLimit(c, 'dl-token', 30)) {
       return c.json({ code: 429, message: '请求过于频繁，请稍后再试' }, 429);
     }
     return c.json({ code: 401, message: '未授权：缺少或错误的下载令牌' }, 401);

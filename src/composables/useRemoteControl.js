@@ -246,12 +246,12 @@ export function useRemoteControl(deps) {
     }
     ws.onclose = (e) => {
       const isCurrent = remoteWs === ws
-      if (isCurrent) remoteWs = null
+      // 该 socket 已被更新的本地连接取代——迟到的 close（含顶替 4000）
+      // 绝不清理新连接的心跳定时器，也不弹「被接管」提示或抢重连权
+      if (!isCurrent) return
+      remoteWs = null
       clearInterval(remoteStateTimer)
       remoteStateTimer = null
-      // 该 socket 已被更新的本地连接取代——迟到的 close（含顶替 4000）
-      // 不弹「被接管」提示、不抢新连接的重连/晋升权（新连接自己负责）
-      if (!isCurrent) return
       // 观望期发现 host 位空缺：立即回接管（不算失败重试）
       if (promoteToHost) {
         remoteRetries = 0

@@ -107,6 +107,7 @@
           @add-to-playlist="handleOpenAddToPlaylist"
           @add-songs="handleOpenSongPicker"
           @edit-song="openSongForm"
+          @edit-playlist="handleOpenEditPlaylist"
           @remove-from-playlist="handleRemoveSongFromPlaylist"
           @sync-playlist="syncPlaylist"
           @collect-playlist="collectSelectedPlaylist"
@@ -331,7 +332,7 @@
       </div>
     </Teleport>
 
-    <!-- 编辑自建本地单：结构复用新建弹窗，开关分开（新建空名、编辑要预填） -->
+    <!-- 编辑歌单（自建/外部导入/已入库网易云）：结构复用新建弹窗，开关分开 -->
     <Teleport to="body">
       <div
         v-if="editPlaylistOpen"
@@ -373,14 +374,31 @@
                 <input type="radio" name="edit-cover-mode" value="keep" v-model="editCoverMode" />
                 <span>保留当前封面</span>
               </label>
-              <label class="edit-cover-mode">
+              <label v-if="editIsBlankLocal || editHasCustomCover" class="edit-cover-mode">
                 <input type="radio" name="edit-cover-mode" value="clear" v-model="editCoverMode" />
-                <span>跟随第一首</span>
+                <span>{{ editIsBlankLocal ? '跟随第一首' : '恢复原封面' }}</span>
               </label>
               <label class="edit-cover-mode">
                 <input type="radio" name="edit-cover-mode" value="url" v-model="editCoverMode" />
                 <span>使用图片地址</span>
               </label>
+            </div>
+            <div class="edit-cover-upload-row">
+              <input
+                ref="editCoverFileInput"
+                type="file"
+                accept=".jpg,.jpeg,.png,.webp"
+                class="edit-cover-file-hidden"
+                :disabled="editCoverUploading"
+                @change="onEditCoverFileChange"
+              />
+              <button
+                type="button"
+                class="ink-btn ink-btn--ghost ink-btn--sm edit-cover-upload-btn"
+                :disabled="editCoverUploading"
+                @click="triggerEditCoverUpload"
+              ><PixelIcon name="share" :size="13" /> {{ editCoverUploading ? '上传中…' : '上传本地图片' }}</button>
+              <span class="edit-cover-upload-hint">JPG / PNG / WebP</span>
             </div>
             <input
               v-if="editCoverMode === 'url'"
@@ -390,7 +408,7 @@
               placeholder="https://"
               maxlength="500"
               @input="editCoverMode = 'url'"
-              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitEditPlaylist()"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && handleSubmitEditPlaylist()"
             />
             <div v-if="editCoverCandidates.length" class="edit-cover-picks">
               <p class="edit-cover-picks-label">从曲目封面选择</p>
@@ -411,6 +429,14 @@
                 </button>
               </div>
             </div>
+            <div v-if="editOriginName && editPlaylistName.trim() !== editOriginName" class="edit-origin-name-row">
+              <span class="truncate min-w-0">原名：{{ editOriginName }}</span>
+              <button
+                type="button"
+                class="edit-origin-name-btn"
+                @click="restoreEditPlaylistName"
+              >恢复原名</button>
+            </div>
           </div>
           <div class="atp-new">
             <input
@@ -419,12 +445,12 @@
               placeholder="歌单名…"
               maxlength="40"
               aria-label="歌单名称"
-              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && submitEditPlaylist()"
+              @keydown.enter="!($event.isComposing || $event.keyCode === 229) && handleSubmitEditPlaylist()"
             />
             <button
               class="ink-btn ink-btn--sm"
-              :disabled="!editPlaylistName.trim()"
-              @click="submitEditPlaylist"
+              :disabled="!editPlaylistName.trim() || editCoverUploading"
+              @click="handleSubmitEditPlaylist"
             >保存</button>
           </div>
         </div>
@@ -592,7 +618,10 @@ import { uploadFile, deleteUploadedSong } from './api/uploads'
 import { downloadsApi } from './api/downloads'
 import { apiErrorMessage } from './api/http'
 import { isFileTrackId, isLocalPlaylistId, isEphemeralPlaylistId, coverSizeUrl } from './lib/song'
-import { acceptCoverUrl, trackCoverCandidates, playlistDisplayCover } from './lib/playlist-edit.js'
+import {
+  acceptCoverUrl, trackCoverCandidates, playlistDisplayCover,
+  isBlankLocalPlaylistId, validateCoverUploadFile, extractFileCoverSongId,
+} from './lib/playlist-edit.js'
 import FeedbackHost from './components/FeedbackHost.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
 import PixelIcon from './components/PixelIcon.vue'
@@ -722,13 +751,30 @@ export default {
       openEditPlaylist, closeEditPlaylist, submitEditPlaylist,
     } = usePlaylistLibrary({ gates, playingPlaylistId, loading })
 
+    const editTargetPlaylist = computed(() =>
+      userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value)) || null
+    )
+    const editIsBlankLocal = computed(() => isBlankLocalPlaylistId(editPlaylistId.value))
+    const editHasCustomCover = computed(() => editTargetPlaylist.value?.coverCustom === true)
+    const editOriginName = computed(() => {
+      const pl = editTargetPlaylist.value
+      return pl && !editIsBlankLocal.value && pl.nameCustom === true
+        && typeof pl.originName === 'string' && pl.originName
+        ? pl.originName
+        : ''
+    })
     const editPreviewCover = computed(() => {
-      const pl = userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value))
+      const pl = editTargetPlaylist.value
       if (editCoverMode.value === 'clear') {
         if (!pl) return ''
-        const preview = { ...pl }
-        delete preview.coverCustom
-        return playlistDisplayCover(preview)
+        if (editIsBlankLocal.value) {
+          const preview = { ...pl }
+          delete preview.coverCustom
+          return playlistDisplayCover(preview)
+        }
+        return pl.coverCustom === true
+          ? (typeof pl.originCoverImgUrl === 'string' ? pl.originCoverImgUrl : '')
+          : playlistDisplayCover(pl)
       }
       if (editCoverMode.value === 'url') {
         const acc = acceptCoverUrl(editCoverUrl.value)
@@ -738,14 +784,133 @@ export default {
       return playlistDisplayCover(pl)
     })
     const editCoverCandidates = computed(() => {
-      const pl = userPlaylists.value.find(p => String(p.id) === String(editPlaylistId.value))
-      return trackCoverCandidates(pl?.tracks)
+      const pl = editTargetPlaylist.value
+      if (!pl) return []
+      if (isLocalPlaylistId(pl.id)) return trackCoverCandidates(pl.tracks)
+      // 网易云歌单持久化不存 tracks：当前打开本单时直接读 songs，否则兜底已有曲目/本地追加曲
+      const openTracks = String(selectedPlaylist.value?.id) === String(pl.id) ? songs.value : []
+      return trackCoverCandidates(openTracks.length ? openTracks : (pl.tracks || pl.addedTracks))
     })
     const editCoverPickLabel = (c) =>
       (c?.label && c.label !== '未命名') ? `使用《${c.label}》的封面` : '使用曲目封面'
     const pickEditCover = (url) => {
       editCoverUrl.value = url
       editCoverMode.value = 'url'
+    }
+    const restoreEditPlaylistName = () => {
+      if (editOriginName.value) editPlaylistName.value = editOriginName.value
+    }
+
+    // 歌单封面本地上传编排：复用 POST /uploads?kind=cover，未保存即关窗/二次重传时自动回收临时文件
+    const editCoverUploading = ref(false)
+    const editCoverFileInput = ref(null)
+    let editCoverAbort = null
+    let editCoverUploadGen = 0
+    let pendingUploadedCoverId = null
+    let pendingUploadedCoverUrl = ''
+    const discardPendingUploadedCover = () => {
+      const orphanId = pendingUploadedCoverId
+      pendingUploadedCoverId = null
+      pendingUploadedCoverUrl = ''
+      if (orphanId) deleteUploadedSong(orphanId).catch(() => {})
+    }
+    watch(editPlaylistOpen, (open) => {
+      if (open) return
+      editCoverUploadGen += 1
+      editCoverAbort?.()
+      editCoverAbort = null
+      editCoverUploading.value = false
+      discardPendingUploadedCover()
+    })
+    // 编辑中的歌单若被远端同步/别处删除，立即关窗提示，避免点击保存时静默失败
+    watch(editTargetPlaylist, (pl) => {
+      if (editPlaylistOpen.value && !pl) {
+        closeEditPlaylist()
+        toast('该歌单已被移除', 'info')
+      }
+    })
+    const triggerEditCoverUpload = () => {
+      if (editCoverUploading.value) return
+      editCoverFileInput.value?.click()
+    }
+    const onEditCoverFileChange = async (e) => {
+      const file = e?.target?.files?.[0]
+      if (e?.target) e.target.value = ''
+      if (!file || editCoverUploading.value) return
+      const check = validateCoverUploadFile(file)
+      if (!check.ok) {
+        const msg = check.reason === 'too-large'
+          ? '封面图片不能超过 32MB'
+          : check.reason === 'empty'
+            ? '图片文件为空'
+            : '仅支持 jpg / jpeg / png / webp 图片'
+        toast(msg, 'error')
+        return
+      }
+      const gen = ++editCoverUploadGen
+      editCoverUploading.value = true
+      // 预生成 file_* songId（与 submitSongForm 同口径）：关窗/中止发生在
+      // 「服务端已落库、响应未回客户端」窗口时也能凭预生成 ID 回收孤儿行与文件
+      const pregenId = `file_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+      const req = uploadFile({ kind: 'cover', file, filename: file.name, songId: pregenId })
+      editCoverAbort = req.abort
+      try {
+        const data = await req.promise
+        const uploadedId = data?.songId || pregenId
+        // 关窗重开同一歌单时仅凭 id 会误判同会话，必须用代次号拦截迟到完成包
+        if (gen !== editCoverUploadGen || !editPlaylistOpen.value) {
+          deleteUploadedSong(uploadedId).catch(() => {})
+          return
+        }
+        discardPendingUploadedCover()
+        // 存无 origin 相对路径：跨设备同步/换端口访问不因旧 host 失配变空图，
+        // 渲染时 proxiedCoverUrl 会在分端口开发环境下自动补挂 resolveApiBaseUrl()
+        const url = `/downloads/songs/${encodeURIComponent(uploadedId)}/file?playlistId=local_uploads&kind=cover`
+        pendingUploadedCoverId = uploadedId
+        pendingUploadedCoverUrl = url
+        editCoverUrl.value = url
+        editCoverMode.value = 'url'
+        toast('封面图片已上传，点击保存生效', 'success')
+      } catch (err) {
+        // 取消或网络中断仍可能已在服务端完成登记——按预生成 ID 尽力回收孤儿工件
+        deleteUploadedSong(pregenId).catch(() => {})
+        if (gen === editCoverUploadGen && editPlaylistOpen.value && err?.message !== '已取消') {
+          toast(apiErrorMessage(err, '封面上传失败'), 'error')
+        }
+      } finally {
+        if (editCoverAbort === req.abort) {
+          editCoverAbort = null
+          editCoverUploading.value = false
+        }
+      }
+    }
+    const handleSubmitEditPlaylist = () => {
+      if (editCoverUploading.value) return
+      const prevCoverId = extractFileCoverSongId(editTargetPlaylist.value?.coverImgUrl)
+      const prevPendingId = pendingUploadedCoverId
+      const prevPendingUrl = pendingUploadedCoverUrl
+      const usedPending = !!prevPendingId
+        && editCoverMode.value === 'url'
+        && editCoverUrl.value.trim() === prevPendingUrl
+      if (usedPending) {
+        pendingUploadedCoverId = null
+        pendingUploadedCoverUrl = ''
+      }
+      const res = submitEditPlaylist()
+      if (!res?.ok) {
+        if (usedPending) {
+          pendingUploadedCoverId = prevPendingId
+          pendingUploadedCoverUrl = prevPendingUrl
+        }
+        return res
+      }
+      if (!usedPending) discardPendingUploadedCover()
+      // 替换/清空旧上传封面后，若该 file_* 工件已不再被任何歌单曲目/封面/队列引用则自动回收
+      const nextCoverId = extractFileCoverSongId(res.playlist?.coverImgUrl)
+      if (prevCoverId && prevCoverId !== nextCoverId && fileTrackRefCount(prevCoverId) === 0) {
+        deleteUploadedSong(prevCoverId).catch(() => {})
+      }
+      return res
     }
 
     // 新建空白歌单提交：建库对象 → 直接打开（空态与「添加歌曲」入口即见，
@@ -997,12 +1162,17 @@ export default {
     // 仍被引用的曲不删资产；不把 playHistory 算作硬引用（历史无手动清除入口，
     // 否则听过一次就永久无法清理服务器文件），确认删文件后同步从历史摘除
     const fileTrackRefCount = (songId) => {
+      const sid = String(songId)
       const inLists = userPlaylists.value.reduce((n, pl) => {
-        const inTracks = pl.tracks?.some(t => String(t.id) === String(songId))
-        const inAdded = pl.addedTracks?.some(t => String(t.id) === String(songId))
-        return n + (inTracks || inAdded ? 1 : 0)
+        const inTracks = pl.tracks?.some(t => String(t.id) === sid)
+        const inAdded = pl.addedTracks?.some(t => String(t.id) === sid)
+        // 歌单封面选用本地上传曲封面或独立上传封面时也计入引用，
+        // 防止删除曲目时误删仍被歌单封面使用的服务器文件
+        const inCover = extractFileCoverSongId(pl.coverImgUrl) === sid
+          || extractFileCoverSongId(pl.originCoverImgUrl) === sid
+        return n + (inTracks || inAdded || inCover ? 1 : 0)
       }, 0)
-      const inQueue = playingSongs.value?.some(t => String(t.id) === String(songId)) ? 1 : 0
+      const inQueue = playingSongs.value?.some(t => String(t.id) === sid) ? 1 : 0
       return inLists + inQueue
     }
 
@@ -1052,7 +1222,12 @@ export default {
       const fileIds = new Set()
       for (const t of pl?.tracks || []) if (isFileTrackId(t?.id)) fileIds.add(String(t.id))
       for (const t of pl?.addedTracks || []) if (isFileTrackId(t?.id)) fileIds.add(String(t.id))
+      const coverFileId = extractFileCoverSongId(pl?.coverImgUrl)
       removePlaylistFromLibrary(playlistId)
+      // 独立上传的歌单封面（非本单曲目）在失去全部引用后静默自动回收，避免服务端孤儿泄漏
+      if (coverFileId && !fileIds.has(coverFileId) && fileTrackRefCount(coverFileId) === 0) {
+        deleteUploadedSong(coverFileId).catch(() => {})
+      }
       const orphans = [...fileIds].filter(id => fileTrackRefCount(id) === 0)
       if (!orphans.length) return
       if (!await pixelConfirm(`歌单已删除。其中 ${orphans.length} 个本地上传曲目的服务器文件（音频/视频/歌词/封面）要一起删掉吗？`, { confirmText: '删除文件', danger: true })) return
@@ -1356,6 +1531,7 @@ export default {
       // 重新登录本就整页 reload，无需恢复路径
       if (h) h.pause() // 暂停而非销毁——门后不留声
       abortSongFormUpload()
+      closeEditPlaylist()
       disconnectRemoteHost()
       teardownMediaSession()
       resolveConfirm(false) // 无悬挂框是 no-op；有则按「取消」结算不悬挂
@@ -1381,8 +1557,8 @@ export default {
       if (songFormOpen.value) {
         // busy 期 Esc 映射到中止上传——大文件在飞时 Escape 的直觉就是「停」
         if (e.key === 'Escape') { e.preventDefault(); songFormBusy.value ? abortSongFormUpload() : closeSongForm() }
-        else if (e.key === 'Tab') {
-          const dialog = document.querySelector('.sf-dialog[role="dialog"]')
+        else if (e.key === 'Tab' && !e.defaultPrevented) {
+          const dialog = document.querySelector('.sfd-dialog[role="dialog"]')
           if (dialog) trapTabKeydown(e, dialog)
         }
         return
@@ -1391,7 +1567,7 @@ export default {
       // 非 Esc 键直接 return——空格/斜杠不会穿透到全局快捷键
       if (songPickerOpen.value) {
         if (e.key === 'Escape') { e.preventDefault(); closeSongPicker() }
-        else if (e.key === 'Tab') {
+        else if (e.key === 'Tab' && !e.defaultPrevented) {
           const dialog = document.querySelector('.asp-dialog[role="dialog"]')
           if (dialog) trapTabKeydown(e, dialog)
         }
@@ -1402,7 +1578,7 @@ export default {
       // onDialogTrapKeydown，这里把 Tab / Shift+Tab 钳回「编辑歌单」。
       if (editPlaylistOpen.value) {
         if (e.key === 'Escape') { e.preventDefault(); closeEditPlaylist() }
-        else if (e.key === 'Tab') {
+        else if (e.key === 'Tab' && !e.defaultPrevented) {
           const dialog = document.querySelector('[role="dialog"][aria-label="编辑歌单"]')
           if (dialog) trapTabKeydown(e, dialog)
         }
@@ -1411,7 +1587,7 @@ export default {
       // 新建歌单模态同款冻结
       if (createPlaylistOpen.value) {
         if (e.key === 'Escape') { e.preventDefault(); closeCreatePlaylist() }
-        else if (e.key === 'Tab') {
+        else if (e.key === 'Tab' && !e.defaultPrevented) {
           const dialog = document.querySelector('[role="dialog"][aria-label="新建歌单"]')
           if (dialog) trapTabKeydown(e, dialog)
         }
@@ -1420,7 +1596,7 @@ export default {
       // 添加到歌单模态同款冻结——否则 Tab 到框外后 /、f、空格全部穿透生效
       if (addTargetSong.value) {
         if (e.key === 'Escape') { e.preventDefault(); addTargetSong.value = null }
-        else if (e.key === 'Tab') {
+        else if (e.key === 'Tab' && !e.defaultPrevented) {
           const dialog = document.querySelector('.atp-dialog[role="dialog"]')
           if (dialog) trapTabKeydown(e, dialog)
         }
@@ -1751,6 +1927,10 @@ export default {
 
     // 组件卸载：音频/定时器/WS 由各 composable 自收；此处摘全局监听与远端订阅
     onBeforeUnmount(() => {
+      editCoverUploadGen += 1
+      editCoverAbort?.()
+      editCoverAbort = null
+      discardPendingUploadedCover()
       unsubWatchTab?.()
       unsubSetupDismissed?.()
       if (idleHandle !== null) {
@@ -1937,12 +2117,21 @@ export default {
       editCoverMode,
       editCoverUrl,
       editPlaylistInput,
+      editIsBlankLocal,
+      editHasCustomCover,
+      editOriginName,
       editPreviewCover,
       editCoverCandidates,
       editCoverPickLabel,
       pickEditCover,
+      restoreEditPlaylistName,
+      editCoverUploading,
+      editCoverFileInput,
+      triggerEditCoverUpload,
+      onEditCoverFileChange,
       closeEditPlaylist,
       submitEditPlaylist,
+      handleSubmitEditPlaylist,
       // 裸 openCreatePlaylist 不导出——唯一入口必须过 handleOpenCreatePlaylist 的互斥收口
       handleOpenCreatePlaylist,
       removeSongFromPlaylist,

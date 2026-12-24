@@ -4,7 +4,6 @@
 // 写面：authGate 统一门禁（users 空表=局域网免登录同全写面同口径），
 // 另加低频限流防脚本刷库
 const { Hono } = require('hono');
-const { Readable } = require('stream');
 const { parseJsonBody } = require('../lib/validate');
 const { settingsBody, aiTestBody } = require('../../shared/contracts.js');
 const { fail } = require('../lib/http-error');
