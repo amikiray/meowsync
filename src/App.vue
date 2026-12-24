@@ -603,7 +603,7 @@ import { isConfirmOpen, resolveConfirm, toast, pixelConfirm } from './lib/feedba
 import { httpsCover, isResolvableTrackId, isSingleSongShellId } from './lib/url'
 import { readShareParams, consumeUrlShareParams } from './lib/share-params'
 import { LS_KEYS, readJSON, writeJSON } from './lib/storage'
-import { initSync, pullFromServer, markDirty, onRemoteApply, attachWriteHook, createPullRefresh, PTR_THRESHOLD_PX } from './lib/sync'
+import { initSync, pullFromServer, markDirty, onRemoteApply, attachWriteHook, runBootstrapWrite, createPullRefresh, PTR_THRESHOLD_PX } from './lib/sync'
 import { createReqGate } from './lib/req-gate'
 import { trapTabKeydown } from './lib/focus-trap'
 import { usePlaylistLibrary } from './composables/usePlaylistLibrary'
@@ -1278,7 +1278,7 @@ export default {
       openFullscreenPlayer, closeFullscreenPlayer,
       savePlayerStateToStorage, loadPlayerStateFromStorage,
       restoreUiState, restorePlaybackState, setPlayerPersistSuspended,
-      setupMediaSessionHandlers, teardownMediaSession, getHowl,
+      setupMediaSessionHandlers, teardownMediaSession, getHowl, stopForAuthLoss,
     } = usePlayer({
       gates,
       playingPlaylistId,
@@ -1525,11 +1525,8 @@ export default {
     // 重新登录走 @authed 整页 reload，无需恢复路径
     watch(() => authRequired(), (required) => {
       if (!required) return
-      const h = getHowl()
-      // 无条件 pause（含 loading 态）：isPlaying=false 的加载中 Howl 若漏闸，
-      // 其 onload 的 autoplay 分支会在门后出声；对已停实例 pause 是 no-op，
-      // 重新登录本就整页 reload，无需恢复路径
-      if (h) h.pause() // 暂停而非销毁——门后不留声
+      // 全量收束播放：取消在途 playSong/轮询、递增 playSeq、清理 loading 态 Howl 防止 onload 门后出声
+      stopForAuthLoss()
       abortSongFormUpload()
       closeEditPlaylist()
       disconnectRemoteHost()
@@ -1857,9 +1854,12 @@ export default {
       }
 
       // 恢复路径失败（歌单被删/网络抖动）时不落盘：否则会拿全空状态覆盖掉
-      // 存档里仍可用的续播点。无恢复存档时正常写入初始态
-      if (!restorePlayerState || currentSong.value) {
+      // 存档里仍可用的续播点。无恢复存档且无当前曲时的空白初始落盘走引导写，
+      // 确保新设备首登同步按 SEED_TS 播种，绝不覆盖服务端已有播放进度
+      if (currentSong.value) {
         savePlayerStateToStorage()
+      } else if (!restorePlayerState) {
+        runBootstrapWrite(() => savePlayerStateToStorage())
       }
 
       // URL 导航意图最后生效：view/pl 参数压在恢复逻辑之上（用户显式给的地址优先）

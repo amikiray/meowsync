@@ -185,6 +185,7 @@ export function useSearchNav({
   window.addEventListener('popstate', onPopState)
   onBeforeUnmount(() => {
     window.removeEventListener('popstate', onPopState)
+    unsubPreviewInvalidate?.()
     searchAbort?.abort()
     searchAbort = null
   })
@@ -665,14 +666,28 @@ export function useSearchNav({
 
   // 顶栏数字 id 搜索：只预览不自动入库——入库与否由用户决定
   // （hero「收藏歌单」/搜索结果卡添加键/点歌台直加自动收藏），
+  let previewOwnsLoading = false
+  const unsubPreviewInvalidate = gates.preview.onInvalidate?.(() => {
+    // 外部（playSong / 搜索 / selectPlaylist）作废在途预览时立即释放由预览置起的 loadingSongs，
+    // 避免 previewPlaylistById 在 finally 因 !isCurrent 跳过清零导致列表永久卡死在加载态
+    // （selectPlaylist 先调 gates.preview.invalidate() 再置 loadingSongs=true，无竞态）
+    if (previewOwnsLoading) {
+      previewOwnsLoading = false
+      loadingSongs.value = false
+    }
+  })
+
   // 避免「搜过一次 = 永久长进侧栏」的噪音积累。已入库则直接打开。
   const previewPlaylistById = async (id, rawQuery) => {
     const myReq = gates.preview.claim()
     try {
       // loadingSongs 而非 loading——loading 是侧栏整板 spinner，预览期间侧栏全空闪
+      previewOwnsLoading = true
       loadingSongs.value = true
       const lib = userPlaylists.value.find(p => String(p.id) === String(id))
       if (lib) {
+        previewOwnsLoading = false
+        loadingSongs.value = false
         await selectPlaylistAndShow(lib)
         if (rawQuery && searchQuery.value.trim() === rawQuery.trim()) searchQuery.value = ''
         return
@@ -682,6 +697,7 @@ export function useSearchNav({
       if (!gates.preview.isCurrent(myReq)) return
       // 接口对不存在的歌单返回无 id 的空壳对象（{ tracks: [] }），须校验后再打开
       if (playlist && playlist.id != null) {
+        previewOwnsLoading = false
         await openSearchPlaylist(playlist, { prefetched: playlist })
         // 只在确有提交输入且框里仍是本次输入时才清——popstate/深链（rawQuery 空）
         // 或预览途中用户新敲的字不抹
@@ -696,7 +712,10 @@ export function useSearchNav({
       toast('歌单加载失败: ' + (apiErrorMessage(error)), 'error')
       recoverFailedPreview()
     } finally {
-      if (gates.preview.isCurrent(myReq)) loadingSongs.value = false
+      if (gates.preview.isCurrent(myReq) && previewOwnsLoading) {
+        previewOwnsLoading = false
+        loadingSongs.value = false
+      }
     }
   }
 

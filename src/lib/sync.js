@@ -78,6 +78,8 @@ let authPaused = false            // 会话失效（401 x-ms-auth）后暂停一
 const dirty = new Set()           // 待推 LS 键
 const pendingWrites = new Set()   // initSync 前的白名单写——键级排程（集有界
                                   // ≤白名单键数），initSync 完成时统一回放记脏
+const bootstrapPendingWrites = new Set() // initSync 前的空白默认引导写（firstSync 时盖 SEED_TS，不压服务端真值）
+let bootstrapWriteDepth = 0
 const applyHandlers = new Map()   // lsKey → Set<fn>（远端应用订阅表）
 const knownContent = new Map()    // lsKey → 最近同步态原始串（回声判据：远端应用/推送成功时更新）
 const remoteDeleted = new Set()   // lsKey：远端墓碑刚落地的键——订阅者 removeItem
@@ -287,10 +289,17 @@ const dispatchApply = (lsKey) => {
 const onStorageWrite = (lsKey) => {
   if (!SYNC_LS_KEYS.has(lsKey)) return
   // 引擎未 init（initSync 前的恢复/导入写、未登录/遥控端）：钩内只进
-  // pending 集不推送——initSync 完成时统一回放记脏。此前这些写被闸
-  // 静默丢掉：loadDefaultPlaylists/分享导入都抢在 onMounted 尾的
-  // initSync 之前，老用户非首同步不补种 → 写全丢
-  if (!inited) { pendingWrites.add(lsKey); return }
+  // pending 集不推送——initSync 完成时统一回放记脏。空白引导写（runBootstrapWrite）
+  // 单独记账，在 firstSync 时盖 SEED_TS 而非 Date.now()，防新设备首登抹掉服务端播放进度
+  if (!inited) {
+    if (bootstrapWriteDepth > 0 && !pendingWrites.has(lsKey)) {
+      bootstrapPendingWrites.add(lsKey)
+    } else {
+      bootstrapPendingWrites.delete(lsKey)
+      pendingWrites.add(lsKey)
+    }
+    return
+  }
   const raw = safeGetLs(lsKey)
   if (raw === null) {
     // 远端墓碑落盘回声（订阅者 removeItem 同态重写）——不是本地删除，
@@ -309,14 +318,43 @@ const onStorageWrite = (lsKey) => {
     // 写时刻才是争夺远程值的真正论据
     if (DOC_LS_KEYS.has(lsKey)) stampMeta(lsKey, Date.now())
   }
-  // 歌单库写刻同口径打在脏标记——同时立即写入 LIB_INDEX 写戳（不再推迟到
-  // buildChanges 现场取 Date.now()，防离线重试或防抖窗内覆盖他端新顺序）
+  // 歌单库写刻同口径打在脏标记——同时立即写入 LIB_INDEX 写戳与歌单删除墓碑：
+  // 墓碑必须同步落盘（不能推迟到 1.5s 防抖后的 buildChanges），否则防抖窗内到达的
+  // 并发 pull / SSE 或提前关页刷新都会把已删歌单静默复活
   if (lsKey === LS_KEYS.PLAYLISTS || lsKey === LS_KEYS.REMOVED_DEFAULT_PLAYLISTS) {
     libWriteAt = Date.now()
     stampMeta(LIB_INDEX, libWriteAt)
+    if (lsKey === LS_KEYS.PLAYLISTS && pushedPlStamps.size > 0) {
+      const saved = readJSON(LS_KEYS.PLAYLISTS, [])
+      const seen = new Set()
+      if (Array.isArray(saved)) {
+        for (const p of saved) {
+          if (!p || p.id == null) continue
+          const id = String(p.id)
+          if (!isEphemeralPlaylistId(id)) seen.add(id)
+        }
+      }
+      for (const id of pushedPlStamps.keys()) {
+        if (!seen.has(id) && tombTs(id) === 0) stampPlTomb(id, libWriteAt)
+      }
+      for (const id of Object.keys(plTombMap())) {
+        if (seen.has(id)) dropPlTomb(id)
+      }
+    }
   }
   dirty.add(lsKey)
   scheduleFlush()
+}
+
+// 标记空白默认引导写（如新设备首启无存档时写默认 PLAYER_STATE）：
+// 在 firstSync 时按 SEED_TS 播种而非 Date.now() 覆盖服务端已有数据
+export function runBootstrapWrite(fn) {
+  bootstrapWriteDepth++
+  try {
+    return fn()
+  } finally {
+    bootstrapWriteDepth--
+  }
 }
 
 // 显式脏标记口（供不走 writeJSON 的写点调用；白名单内生效）
@@ -352,14 +390,19 @@ const applyRemoteDoc = (lsKey, item) => {
 }
 
 // 歌单库合并：per-playlist LWW——远端赢替换/插入，本地赢留存并标记回推；
-// deleted 墓碑同按 ts 判优。lib:index 的 order/removedDefaultPlaylists 最后应用
+// deleted 墓碑同按 ts 判优。lib:index 的 order/removedDefaultPlaylists 最后应用。
+// 原子提交纪律：先暂存 pushedPlStamps/plTomb/LIB_INDEX 变更，仅当 PLAYLISTS
+// 真实落盘成功后才提交基线与派发 apply——防止 QuotaExceededError 后基线已推进但
+// PLAYLISTS 未落盘导致下一次推送把远端歌单全量墓碑删除
 const mergeRemoteLibrary = (items, libIndex) => {
   const saved = readJSON(LS_KEYS.PLAYLISTS, [])
   const arr = Array.isArray(saved) ? saved.filter(p => p && p.id != null) : []
   let touched = false
   let localWon = false
   let persisted = true
-  let stampsChanged = false
+  const stagedStampSets = new Map()
+  const stagedStampDeletes = new Set()
+  const stagedTombDrops = new Set()
   for (const item of items) {
     const id = item.key.slice(PLAYLIST_PREFIX.length)
     const remoteTs = clampRemoteTs(item.updatedAt)
@@ -369,84 +412,61 @@ const mergeRemoteLibrary = (items, libIndex) => {
       // 墓碑赢本地才删——本地单更晚动过则留存（它的新版随后推回去复活）
       if (idx !== -1 && remoteTs >= localTs) {
         arr.splice(idx, 1)
-        if (pushedPlStamps.delete(String(id))) stampsChanged = true // 服务端已有墓碑——本侧基线同步擦掉
+        stagedStampDeletes.add(String(id))
+        stagedStampSets.delete(String(id))
         touched = true
       } else if (idx !== -1) {
         localWon = true
-      } else if (pushedPlStamps.delete(String(id))) {
-        stampsChanged = true
+      } else if (pushedPlStamps.has(String(id))) {
+        stagedStampDeletes.add(String(id))
+        stagedStampSets.delete(String(id))
       }
-      // 远端墓碑与本端持久墓碑撞车：远端戳不落后即吞并本端记录（服务端
-      // 已持同等删除知识）；本端更鲜则留表续推——服务端行戳还能再抬
-      if (remoteTs >= tombTs(id)) dropPlTomb(id)
+      if (remoteTs >= tombTs(id)) stagedTombDrops.add(String(id))
       continue
     }
     const val = item.value
     if (!val || typeof val !== 'object' || val.id == null) continue
-    // 本端持久墓碑比远端值新（本端删过它——跨会话删除知识，见 plTomb 表注释）：
-    //   本端缺席 → 拒收+标脏回推墓碑（以墓碑赢回删除，防僵尸行复活）
-    //   本端仍在 → 删后已重建，墓碑知识作废，随正常 LWW 判优
-    // 远端值戳盖过墓碑 → 远端在删除后真改过，复活合法，表项作废
     const tTs = tombTs(id)
     if (tTs > remoteTs) {
       if (idx === -1) { localWon = true; continue }
-      dropPlTomb(id)
+      stagedTombDrops.add(String(id))
     } else if (tTs > 0) {
-      dropPlTomb(id)
+      stagedTombDrops.add(String(id))
     }
     if (idx === -1) {
-      // 本端缺席直接收（deleted 之外的远端项一律视为更新知识——上面
-      // 持久墓碑检查先于它，本端删过的不算「更新知识」）。入参就地写
-      // updatedAt 会污染 pull 回包对象，改防御性拷贝
       const next = { ...val, updatedAt: remoteTs || val.updatedAt || Date.now() }
       arr.push(next)
       if (!isEphemeralPlaylistId(id)) {
-        pushedPlStamps.set(String(id), next.updatedAt)
-        stampsChanged = true
+        stagedStampSets.set(String(id), next.updatedAt)
+        stagedStampDeletes.delete(String(id))
       }
       touched = true
     } else if (remoteTs >= localTs) {
-      // 远端赢（含平局——平局远端赢，与 doc 的「metaTs>remoteTs 才算本地
-      // 赢」同口径，也与服务端平局留旧+conflicts 采纳同向收敛；墓碑分支
-      // 的 >= 亦同此口径）：整单替换（字段级合并不做——服务端 LWW 判优
-      // 即真理）
       const next = { ...val, updatedAt: remoteTs }
       arr[idx] = next
       if (!isEphemeralPlaylistId(id)) {
-        pushedPlStamps.set(String(id), remoteTs) // 服务端真相同步进基线，防回声推
-        stampsChanged = true
+        stagedStampSets.set(String(id), remoteTs)
+        stagedStampDeletes.delete(String(id))
       }
       touched = true
     } else {
-      // 本地赢（严格大于才算赢）——留存；标脏让它的新版推上去收敛
       localWon = true
     }
   }
-  if (stampsChanged) syncPersistedPlStamps()
 
-  // lib:index：顺序与移除名单的 LWW 以其自身写戳判（与歌单项同批一致性出行）
+  // lib:index：顺序与移除名单的 LWW 以其自身写戳判（先算重排再统一写盘）
+  let pendingLibIndexTs = 0
+  let pendingRemovedRaw = null
   if (libIndex) {
     const idxTs = clampRemoteTs(libIndex.updatedAt)
     if (idxTs > 0 && idxTs >= metaTs(LIB_INDEX)) {
-      stampMeta(LIB_INDEX, idxTs)
+      pendingLibIndexTs = idxTs
       if (libIndex.deleted) {
-        // 远端把库级元数据墓碑化：移除名单清空（顺序无解信息可重排——
-        // 歌单项本身不由 lib:index 管死活），本地版本随后推回去复活
-        const raw = '[]'
-        if (safeSetLs(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, raw)) {
-          knownContent.set(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, raw)
-        }
-        dispatchApply(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS)
+        pendingRemovedRaw = '[]'
       } else {
         const v = libIndex.value && typeof libIndex.value === 'object' ? libIndex.value : {}
         if (Array.isArray(v.removedDefaultPlaylists)) {
-          const raw = JSON.stringify(v.removedDefaultPlaylists)
-          if (safeSetLs(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, raw)) {
-            knownContent.set(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, raw)
-          } else {
-            persisted = false
-          }
-          dispatchApply(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS)
+          pendingRemovedRaw = JSON.stringify(v.removedDefaultPlaylists)
         }
         if (Array.isArray(v.order)) {
           const pos = new Map(v.order.map((pid, i) => [String(pid), i]))
@@ -465,16 +485,44 @@ const mergeRemoteLibrary = (items, libIndex) => {
     }
   }
 
+  // 先落盘 PLAYLISTS；失败（如 QuotaExceededError）时不推进基线、不删墓碑、不派发 apply
+  let playlistsPersisted = true
   if (touched) {
     const raw = JSON.stringify(arr)
     if (safeSetLs(LS_KEYS.PLAYLISTS, raw)) {
       knownContent.set(LS_KEYS.PLAYLISTS, raw)
     } else {
+      playlistsPersisted = false
       persisted = false
     }
-    dispatchApply(LS_KEYS.PLAYLISTS)
   }
-  if (localWon) dirty.add(LS_KEYS.PLAYLISTS)
+
+  if (playlistsPersisted) {
+    let stampsChanged = false
+    for (const id of stagedStampDeletes) {
+      if (pushedPlStamps.delete(id)) stampsChanged = true
+    }
+    for (const [id, ts] of stagedStampSets) {
+      if (pushedPlStamps.get(id) !== ts) {
+        pushedPlStamps.set(id, ts)
+        stampsChanged = true
+      }
+    }
+    if (stampsChanged) syncPersistedPlStamps()
+    for (const id of stagedTombDrops) dropPlTomb(id)
+    if (pendingRemovedRaw !== null) {
+      if (safeSetLs(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, pendingRemovedRaw)) {
+        knownContent.set(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS, pendingRemovedRaw)
+        dispatchApply(LS_KEYS.REMOVED_DEFAULT_PLAYLISTS)
+      } else {
+        persisted = false
+      }
+    }
+    if (pendingLibIndexTs > 0 && persisted) stampMeta(LIB_INDEX, pendingLibIndexTs)
+    if (touched) dispatchApply(LS_KEYS.PLAYLISTS)
+  }
+
+  if (localWon && playlistsPersisted) dirty.add(LS_KEYS.PLAYLISTS)
   return persisted
 }
 
@@ -943,12 +991,36 @@ export function initSync() {
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onSyncVisibility)
   }
-  // init 前攒下的写统一回放——重走同一条记脏路径（读盘→回声判据→盖戳
-  // 记脏），戳打在回放刻≈真实写刻。回放先于播种循环执行：pending 里的
-  // 存量键按「刚写过」拿 now 戳（新写压远端是正当 LWW），播种小戳只兜
-  // 从没被碰过的陈旧键——播种闸 metaTs(k)===0 天然跳过刚回放盖的 now 戳
+  // init 前攒下的写统一回放——真实写按「刚写过」拿 now 戳；空白引导写
+  // （bootstrapPendingWrites）在 firstSync 时不抢打 now 戳，留给下方 firstSync 播种
+  // 盖 SEED_TS，防止新设备首登用空白默认 PLAYER_STATE 覆盖服务端真实进度
   for (const k of pendingWrites) onStorageWrite(k)
   pendingWrites.clear()
+  if (!firstSync) {
+    for (const k of bootstrapPendingWrites) onStorageWrite(k)
+  }
+  bootstrapPendingWrites.clear()
+  // 跨刷新遗留删除对账：若上个会话删完歌单后在防抖/推送完成前关页，本机 LS 已无该单但
+  // pushedPlStamps 仍在，或 plTomb 中留有未推墓碑——立即补齐墓碑并标脏推送，防被拉取复活
+  if (!firstSync) {
+    const saved = readJSON(LS_KEYS.PLAYLISTS, [])
+    const seen = new Set()
+    if (Array.isArray(saved)) {
+      for (const p of saved) {
+        if (!p || p.id == null) continue
+        const id = String(p.id)
+        if (!isEphemeralPlaylistId(id)) seen.add(id)
+      }
+    }
+    for (const id of pushedPlStamps.keys()) {
+      if (!seen.has(id) && tombTs(id) === 0) {
+        stampPlTomb(id, metaTs(LIB_INDEX) || Date.now())
+      }
+    }
+    if (Object.keys(plTombMap()).length > 0) {
+      dirty.add(LS_KEYS.PLAYLISTS)
+    }
+  }
   // 首同步（本机从未建立同步态——无游标无写戳表）：存量 LS 全量记脏一趟，
   // 否则本机老数据永远等不到「下一次本地写」才上行。远端已有更新值的键
   // 靠 push conflicts 回包采纳收敛；推送让行在途拉取（flushPush 内 await
@@ -986,6 +1058,8 @@ export function resetSyncState() {
   authPaused = false
   dirty.clear()
   pendingWrites.clear()
+  bootstrapPendingWrites.clear()
+  bootstrapWriteDepth = 0
   applyHandlers.clear()
   knownContent.clear()
   remoteDeleted.clear()
