@@ -128,14 +128,30 @@ const UNLOCK_CONCURRENCY = 4;
 // 两语境共享同一键会让带代理的读消费直连写入的集合（绕过预筛产死链），
 // 或让直连的读消费被白名单筛过的集合（平白丢可用镜像）
 const { awaitWithSignal } = require('../lib/stream-resolve-cache');
+const { ytProxyFingerprint } = require('../lib/yt-proxy');
+const { ytCookieFingerprint } = require('../lib/youtube');
+const { biliCookieFingerprint } = require('../lib/bilibili');
 const UNLOCK_CACHE_TTL_MS = 60000;
 const UNLOCK_CACHE_MAX = 256;
-const unlockCache = new Map(); // `${purpose}|${'px'|'direct'}|${id}` -> {url, br, source, at}
+const unlockCache = new Map(); // `${purpose}|${'px'|'direct'}|${srcKey}|${mFlag}|${envFp}|${id}` -> {url, br, source, at}
 const unlockGen = new Map();   // String(id) -> generation（forgetSongUnlock 递增防在途脏写）
 const getUnlockGen = (id) => unlockGen.get(String(id)) || 0;
-const unlockCacheKey = (purpose, id, proxied) => `${purpose}|${proxied ? 'px' : 'direct'}|${id}`;
-const unlockCacheGet = (purpose, id, proxied) => {
-  const key = unlockCacheKey(purpose, id, proxied);
+const unlockEnvFp = (sources) => {
+  const parts = [];
+  if (sources.includes('youtube')) parts.push(`y${ytProxyFingerprint?.() ?? '0'}.${ytCookieFingerprint?.() ?? '0'}`);
+  if (sources.includes('bilibili')) parts.push(`b${biliCookieFingerprint?.() ?? '0'}`);
+  return parts.join(',') || '0';
+};
+// 缓存/单飞键包含 sources 子集、includeManual 与出口代理/Cookie 指纹，保持 `|${id}` 在末尾
+// 以便 forgetSongUnlock 按 `.endsWith('|' + id)` 一次性清全该曲所有变体
+const unlockCacheKey = (purpose, id, proxied, { sources = [], includeManual = true } = {}) => {
+  const srcKey = Array.isArray(sources) && sources.length ? sources.join(',') : 'default';
+  const mFlag = includeManual ? 'm1' : 'm0';
+  const envFp = unlockEnvFp(Array.isArray(sources) ? sources : []);
+  return `${purpose}|${proxied ? 'px' : 'direct'}|${srcKey}|${mFlag}|${envFp}|${id}`;
+};
+const unlockCacheGet = (purpose, id, proxied, opts) => {
+  const key = unlockCacheKey(purpose, id, proxied, opts);
   const hit = unlockCache.get(key);
   if (hit && Date.now() - hit.at < UNLOCK_CACHE_TTL_MS) {
     // 命中挪尾实现真 LRU
@@ -146,8 +162,8 @@ const unlockCacheGet = (purpose, id, proxied) => {
   if (hit) unlockCache.delete(key);
   return null;
 };
-const unlockCacheSet = (purpose, id, proxied, value) => {
-  const key = unlockCacheKey(purpose, id, proxied);
+const unlockCacheSet = (purpose, id, proxied, value, opts) => {
+  const key = unlockCacheKey(purpose, id, proxied, opts);
   // 满容逐最旧键淘汰而非整表 clear()——突发满容全清会把仍在窗内的热键
   // 一并冲掉造成缓存抖动（net-guard dnsCache 同款先例）；delete+set
   // 刷新插入序，反复命中的热键不居队首被先挤掉
@@ -722,7 +738,7 @@ async function resolveTrackUnlock(trackId, {
           ...(unblocked.mediaId ? { mediaId: unblocked.mediaId } : {}),
         };
         if (getUnlockGen(trackId) === startGen) {
-          unlockCacheSet(purpose, trackId, proxied, resolved);
+          unlockCacheSet(purpose, trackId, proxied, resolved, { sources: allSources, includeManual });
         }
         // 源一次成功 = 凭据面回春——连败清零（已盖章的不撤，窗内仍跳过）
         sourceHealth.noteSourceOk(source);
@@ -752,7 +768,8 @@ async function resolveTrackUnlock(trackId, {
   // 外壳：unlockCache 正档读 + unlockInflight 合流 + 身份守卫 finally
   //（skipCache 仅旁路正档读——retry=1 的意图是绕已死的签名链，
   // 写/合流照旧：治愈写照常落、同键并发搭车不变）
-  let resolved = skipCache ? null : unlockCacheGet(purpose, trackId, proxied);
+  const cacheOpts = { sources: allSources, includeManual };
+  let resolved = skipCache ? null : unlockCacheGet(purpose, trackId, proxied, cacheOpts);
   const cached = Boolean(resolved);
   let shared = false;
   let errors = [];
@@ -761,7 +778,7 @@ async function resolveTrackUnlock(trackId, {
     // qq_ 端点预算离场后的 retry 不再各跑一遍完整解锁链）；无则本调用方
     // 建链，结果照常进缓存。共享 promise 不吃本调用方 signal——await 后
     // 自查 abort 才消费结果
-    const gateKey = unlockCacheKey(purpose, trackId, proxied);
+    const gateKey = unlockCacheKey(purpose, trackId, proxied, cacheOpts);
     let gate = unlockInflight.get(gateKey);
     if (!gate) {
       gate = produce()

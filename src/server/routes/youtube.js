@@ -24,7 +24,8 @@ const app = new Hono();
 // resolvePublishedAt 走 ?. 调用：旧桩面缺导出归 null 不炸（与
 // netease-match/lyric-verify 的 ytLib 模块对象消费口径同型）
 const { fetchPlayer, pickStreamList, fetchYtPlaylistPage, resolvePublishedAt,
-  innertubeSearch, fetchWatchNext, ytSuggest } = require('../lib/youtube');
+  innertubeSearch, fetchWatchNext, ytSuggest, ytCookieFingerprint } = require('../lib/youtube');
+const { ytProxyFingerprint } = require('../lib/yt-proxy');
 
 // SABR 闸控探测/gateCache/VISIONOS 升级/progressive 结转已下沉到
 // services/youtube-resolve.js——/stream 与解锁链共用同一份判定，
@@ -49,11 +50,11 @@ const ytStreamInflight = new Map();
 // 命中先于 inflight 检查：已有成品不搭车、不等在途链
 const ytResolveCache = createTtlCache({ max: 256, ttlMs: 10 * 60_000 });
 const resolveStreamsShared = (videoId, { kind, prefer, skipCache }) => {
-  const key = `${videoId}|${kind}|${prefer || ''}|${skipCache ? 1 : 0}`;
-  // 正缓存键把 retry 段钉 0：retry=1 绕过读、照常写（gateCache「缓存仍
-  // 照常写入新判定」同口径）——重试解出的新产物落在常规键上才能治好
-  // 可能已死的旧档；写进 |1 段是死写（retry 永不读缓存）
-  const cacheKey = `${videoId}|${kind}|${prefer || ''}|0`;
+  const envFp = `${ytProxyFingerprint?.() ?? '0'}:${ytCookieFingerprint?.() ?? '0'}`;
+  const key = `${videoId}|${kind}|${prefer || ''}|${envFp}|${skipCache ? 1 : 0}`;
+  // 正缓存键把 retry 段钉 0，并纳入 yt_proxy 与 YT_COOKIE 指纹：
+  // 热切代理出口 IP 或换 Cookie 时旧签名产物立即隔离不复吐 403
+  const cacheKey = `${videoId}|${kind}|${prefer || ''}|${envFp}|0`;
   if (!skipCache) {
     const hit = ytResolveCache.get(cacheKey);
     if (hit) return hit;
@@ -458,6 +459,7 @@ app.get('/youtube/stream', async (c) => {
     // await 后的 signal 自查兜底
     // prefer 归一后再入键与传 resolve：lib 只认 'best'（pickStreamList 的
     // 位标志），垃圾值与空值产同一批候选——原样入键只会白占键基数
+    if (c.req.raw.signal?.aborted) return c.body(null, 499);
     const prefer = c.req.query('prefer') === 'best' ? 'best' : '';
     let streams = null;
     let ownErr = null; // 自有源错误存外侧——绑定腿也空/死时回原分档路径

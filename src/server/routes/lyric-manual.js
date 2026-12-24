@@ -33,26 +33,14 @@ const { searchLyricCandidates, fetchByExtId } = require('../services/lyric-exter
 const { lyricManualBody } = require('../../shared/contracts.js');
 const { parseLrc, plainLyricLines } = require('../../shared/lrc.js'); // CJS require(ESM)
 const {
-  NETEASE_ID_RE, FILE_TRACK_ID_RE, QQ_SONG_ID_RE,
-  BV_TRACK_ID_RE, YT_TRACK_ID_RE, EXT_LYRIC_ID_STRICT_RE,
+  EXT_LYRIC_ID_STRICT_RE, canonicalizeTrackId,
 } = require('../../shared/predicates.js');
 
 const app = new Hono();
 
-// song_id 词归属键白名单：键域收窄到**轨道 id**——数字网易、file_ 上传、
-// qq_/bv_/yt_ 轨道。本表所有读口（usePlayer getManualLyric(song.id)、
-// file-downloader getManual(任务轨道 id)、LyricPicker song0.id）都以轨道
-// id 查——ext 词源 id（ytm_/lrclib_/kugou_/netease_ 形态）写行 200 收下
-// 也永不消费（死行/幽灵行+用户困惑），故不收进本表白名单。词属主键域
-// 属 songmeta（校准键挂词源 id 合法——那里 EXT_LYRIC_ID_STRICT_RE 仍在
-// SONG_ID_RES 内），不属本绑定表，两份键域自此刻意不同集。
-// EXT_LYRIC_ID_STRICT_RE import 保留——POST pick 支 extId 严校还用
-const SONG_ID_RES = [
-  NETEASE_ID_RE, FILE_TRACK_ID_RE, QQ_SONG_ID_RE,
-  BV_TRACK_ID_RE, YT_TRACK_ID_RE,
-];
-const songIdOk = (id) => typeof id === 'string' && id.length <= 120
-  && SONG_ID_RES.some(re => re.test(id));
+// 轨道 id 闸+归一：复用 predicates.canonicalizeTrackId（allowFile=true），
+// 与 /unlock/manual 同口径归一前导零数字 id、bv_ 大小写与 _p0/_p1 后缀，防僵尸绑定
+const canonLyricTrackId = (id) => canonicalizeTrackId(id, { allowFile: true });
 
 // 落库词文体量闸（字符数）：pick 是「上游取啥存啥」的整存面——上游被劫/
 // 畸形回包吐出超大载荷时，落库行与 GET 回包都得吞它（上游响应体 2MB
@@ -107,8 +95,8 @@ app.get('/lyric/manual', (c) => {
   if (!rateLimit(c, 'lyric-manual', 30)) {
     return c.json({ code: 429, message: '请求太频繁' }, 429);
   }
-  const id = String(c.req.query('id') || '').trim();
-  if (!songIdOk(id)) {
+  const id = canonLyricTrackId(c.req.query('id'));
+  if (!id) {
     return c.json({ code: 400, message: '非法 songId' }, 400);
   }
   const hit = lyricManualRepo.getManual(id);
@@ -135,9 +123,9 @@ app.post('/lyric/manual', async (c) => {
   const { data: body, error } = await parseJsonBody(
     c, lyricManualBody, MANUAL_LYRIC_MAX_CHARS + 64 * 1024);
   if (error) return error;
-  const id = String(body.id ?? '').trim();
+  const id = canonLyricTrackId(body.id);
   const extId = String(body.extId ?? '').trim();
-  if (!songIdOk(id)) return c.json({ code: 400, message: '非法 songId' }, 400);
+  if (!id) return c.json({ code: 400, message: '非法 songId' }, 400);
   // 分支闸：extId 取 trim 后非空（空白串不算点名），lrc 以「string 键
   // 在场」计——空串也走手录支判「歌词内容为空」，语义比「缺少 lrc」
   // 诚实（用户确实发了词文字段，只是内容是空）
@@ -240,8 +228,8 @@ app.delete('/lyric/manual', (c) => {
   if (!rateLimit(c, 'lyric-manual:write', 15)) {
     return c.json({ code: 429, message: '请求太频繁' }, 429);
   }
-  const id = String(c.req.query('id') || '').trim();
-  if (!songIdOk(id)) return c.json({ code: 400, message: '非法 songId' }, 400);
+  const id = canonLyricTrackId(c.req.query('id'));
+  if (!id) return c.json({ code: 400, message: '非法 songId' }, 400);
   lyricManualRepo.deleteManual(id);
   return c.json({ code: 200 });
 });

@@ -10,7 +10,7 @@ const streamVault = require('../lib/stream-vault');
 const { withBasePath } = require('../lib/base-path');
 const { matchWithBudget, matchTracksPool, toMatchedJson } = require('../services/netease-match');
 const {
-  hasQqCookie, PLAY_LADDER, BEST_LADDER, SONGMID_RE,
+  hasQqCookie, qqCookieFingerprint, PLAY_LADDER, BEST_LADDER, SONGMID_RE,
   getSongDetail, pickStreamUrl, getLyric, getPlaylist, searchSongs,
   searchPlaylists, searchSuggest, getHotkeys,
   resolveQqInput,
@@ -65,8 +65,8 @@ const qqResolveCache = createTtlCache({ max: 256, ttlMs: 10 * 60_000 });
 // 的「retry 入 inflight 键」不矛盾，那里防的是链内二级缓存判定（gateCache）
 // 与键面同构，qq 链内没有可绕的内层判定
 const pickStream = (mid, mediaMid, prefer, extraSignal, skipCache) => {
-  // 纳入 cookie 在位标记：设置页热更新 QQ_COOKIE 后立即切换分片，不吃匿名缓存 10 分钟
-  const cacheKey = `${mid}|${mediaMid}|${prefer || ''}|a${hasQqCookie() ? 1 : 0}`;
+  // 纳入 cookie 指纹：区分匿名、过期与热换新 VIP Cookie，不吃旧账号 10 分钟缓存
+  const cacheKey = `${mid}|${mediaMid}|${prefer || ''}|a${qqCookieFingerprint ? qqCookieFingerprint() : (hasQqCookie() ? '1' : '0')}`;
   if (!skipCache) {
     const hit = qqResolveCache.get(cacheKey);
     if (hit) return hit;

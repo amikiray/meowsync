@@ -3,6 +3,7 @@
 // 移动边界：上游交互（cookie 头形态、API 调用、流挑选、输入解析）全在这里；
 // HTTP 语义留在路由。两份实现漂移会让"能播不能下/能下不能播"互不知情
 const { Agent } = require('undici');
+const { createHash } = require('crypto');
 const vm = require('node:vm');
 const v8 = require('node:v8');
 const { normalizeOutboundUrl, resolvesToPublicIp, makeGuardedLookup } = require('./net-guard');
@@ -36,6 +37,17 @@ function biliCookie() {
 }
 // hasBiliCookie 对外暴露「是否配了登录态」的布尔面即可——值不出进程
 const hasBiliCookie = () => Boolean(biliCookie());
+// Cookie 指纹（短哈希，值不出进程）：区分「旧/过期 Cookie」与「新换 VIP Cookie」，
+// 避免仅 1-bit hasBiliCookie() 导致换 Cookie 后继续命中旧账号 10 分钟流缓存
+let biliFpRaw = '';
+let biliFpHash = '0';
+function biliCookieFingerprint() {
+  const c = biliCookie();
+  if (c === biliFpRaw) return biliFpHash;
+  biliFpRaw = c;
+  biliFpHash = c ? createHash('sha256').update(c).digest('hex').slice(0, 12) : '0';
+  return biliFpHash;
+}
 const biliHeadersFor = (fnval = 4048) => {
   const cookie = biliCookie();
   return {
@@ -668,7 +680,7 @@ async function resolveBiliMedia({ bvid, cid, page = 1, signal }) {
 module.exports = {
   // 带 Cookie 的完整头不导出——外部误用于其他 fnval/非 api 域请求会错配
   // 或泄 cookie；公共面只有 BILI_PUBLIC_HEADERS 与 hasBiliCookie 布尔面
-  hasBiliCookie, BILI_PUBLIC_HEADERS, BILI_TIMEOUT_MS, QN_HEIGHT,
+  hasBiliCookie, biliCookieFingerprint, BILI_PUBLIC_HEADERS, BILI_TIMEOUT_MS, QN_HEIGHT,
   biliFetch, pickStreamList, playbackHeightTier, pickStreams, pickPageParam, pickCidFromView,
   flatUrls,
   viewQuery, parseBvid, resolveBiliLink, isBiliLinkHost, resolveBiliAudio, resolveBiliMedia,

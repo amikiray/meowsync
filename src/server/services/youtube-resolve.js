@@ -2,7 +2,8 @@
 // services/unlock/youtube.js（网易曲解锁定链）共用。lib/youtube.js 只做
 // Innertube 原语（无下载/守卫依赖，保持 leaf）；探测用的 SSRF 守卫流式
 // 抓取（fetchStream）在 services 层，故编排落在这里而非 lib。
-const { fetchPlayer, fetchPlayerWith, pickStreamList } = require('../lib/youtube');
+const { fetchPlayer, fetchPlayerWith, pickStreamList, ytCookieFingerprint } = require('../lib/youtube');
+const { ytProxyFingerprint } = require('../lib/yt-proxy');
 const { fetchStream } = require('./download-io');
 const { normalizeOutboundUrl, isProxyAllowedHost: isAllowedHost } = require('../lib/net-guard');
 const { awaitWithSignal } = require('../lib/stream-resolve-cache');
@@ -122,9 +123,9 @@ async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', sig
         return chk.ok && isAllowedHost(chk.url.hostname);
       });
   };
-  // 键不含 prefer：闸控判定是签名批级而非候选级——不同 prefer 的探针
-  // 目标不同，但「这批签名被不被闸」的答案是同一个
-  const gateKey = `${videoId}:${kind}`;
+  // 键不含 prefer，但含代理与 Cookie 指纹：热切 yt_proxy/YT_COOKIE 后旧出口 IP 的
+  // SABR 闸控结论立即失效，不再拖延 30 分钟
+  const gateKey = `${videoId}:${kind}:${ytProxyFingerprint?.() ?? '0'}:${ytCookieFingerprint?.() ?? '0'}`;
   const gate = skipCache ? null : gateCache.get(gateKey);
   let gated = null;
   if (gate && Date.now() - gate.ts <= GATE_TTL_MS) {

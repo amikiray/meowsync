@@ -55,6 +55,9 @@ function createTtlCache({ max = 256, ttlMs = 60000 } = {}) {
 function awaitWithSignal(promise, signal) {
   if (!signal) return promise;
   if (signal.aborted) {
+    // 防未捕获拒绝：调用方在入参前已断连时，后台共享 promise 仍可能 reject，
+    // 必须提前挂空 catch 兜住避免 UnhandledPromiseRejection 崩溃进程
+    Promise.resolve(promise).catch(() => {});
     const err = new Error('aborted');
     err.aborted = true;
     return Promise.reject(err);

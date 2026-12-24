@@ -358,3 +358,22 @@ export function extractNeteaseSongId(input) {
   if (m) return m[1];
   return NETEASE_ID_RE.test(s) ? s : null;
 }
+
+// 轨道 ID 规范化（供 /unlock/manual 与 /lyric/manual 共用，杜绝前导零数字 ID、
+// 小写 bv_ 或 _p0/_p1 后缀写入永不命中的僵尸绑定行）：
+//   - 有界数字串 '000123' → '123'
+//   - bv_bv1... / bv_BV1..._p1 → 'bv_BV1...'（仅 p > 1 保留 _pN）
+//   - qq_ / yt_ 原样放行；allowFile=true 时放行 file_ 上传曲
+export function canonicalizeTrackId(id, { allowFile = false } = {}) {
+  const s = String(id ?? '').trim();
+  if (!s || s.length > 120) return null;
+  if (NETEASE_ID_BOUNDED_RE.test(s)) return String(Number(s));
+  const bvM = s.match(BV_TRACK_ID_RE);
+  if (bvM) {
+    const p = bvM[2] ? parseInt(bvM[2], 10) : 0;
+    return `bv_${'BV' + bvM[1].slice(2)}${p > 1 ? `_p${p}` : ''}`;
+  }
+  if (QQ_SONG_ID_RE.test(s) || YT_TRACK_ID_RE.test(s)) return s;
+  if (allowFile && FILE_TRACK_ID_RE.test(s)) return s;
+  return null;
+}

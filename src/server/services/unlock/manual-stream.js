@@ -12,6 +12,9 @@ const unlockManualRepo = require('../../repositories/unlockManual');
 const { PROVIDERS } = require('./index');
 const { createTtlCache, awaitWithSignal } = require('../../lib/stream-resolve-cache');
 const { normalizeOutboundUrl, isProxyAllowedHost } = require('../../lib/net-guard');
+const { ytProxyFingerprint } = require('../../lib/yt-proxy');
+const { ytCookieFingerprint } = require('../../lib/youtube');
+const { biliCookieFingerprint } = require('../../lib/bilibili');
 const { BVID_RE, YT_ID_RE } = require('../../../shared/predicates.js');
 // 持久行严校面与路由 POST 闸同一口径：mediaId 只收源私有 id 净形，
 // 永不接 URL 串（SSRF 口径）
@@ -43,6 +46,11 @@ function filterProxyableUrls(rawUrls) {
 // 绑定源无 resolveById 能力/绑定媒体此刻取不出流（含负档命中）——调用方
 // 按「无可用顶替」回原自有源错误分档，不区分死因（死因在 warn 日志里）
 async function manualStreamOverride(trackId, { purpose = 'playback', signal = null, skipCache = false } = {}) {
+  if (signal?.aborted) {
+    const err = new Error('aborted');
+    err.aborted = true;
+    throw err;
+  }
   const tid = String(trackId);
   let manual = null;
   try { manual = unlockManualRepo.getManual(tid); } catch { /* 库不可用按无绑定放行 */ }
@@ -56,7 +64,11 @@ async function manualStreamOverride(trackId, { purpose = 'playback', signal = nu
   }
   const provider = PROVIDERS[manual.source];
   if (!provider?.resolveById) return null;
-  const key = `${tid}|${manual.source}|${manual.mediaId}|${purpose}`;
+  // 纳入源对应的代理/凭据指纹，防 yt_proxy / cookie 热切换后继续命中旧 IP/旧账号的签名缓存
+  const envFp = manual.source === 'youtube'
+    ? `${ytProxyFingerprint?.() ?? '0'}:${ytCookieFingerprint?.() ?? '0'}`
+    : (biliCookieFingerprint?.() ?? '0');
+  const key = `${tid}|${manual.source}|${manual.mediaId}|${purpose}|${envFp}`;
   if (!skipCache) {
     const hit = manualCache.get(key);
     if (hit !== undefined) return hit.neg ? null : hit;
@@ -77,18 +89,22 @@ async function manualStreamOverride(trackId, { purpose = 'playback', signal = nu
         if (currentGen(tid) === gen) manualCache.set(key, out);
         return out;
       } catch (e) {
-        if (e?.aborted || (skipCache && signal?.aborted)) throw e;
+        // 仅在 skipCache 且调用方真 abort 时透传取消；共享单飞下 provider 内部 30s 超时
+        // 产出的 err.aborted 必须降级为 null（绝不 reject 共享 gate，且不阻断 /qq/stream 外源解锁）
+        if (skipCache && signal?.aborted) throw e;
         console.warn(`[manual-stream] ${tid} 绑定媒体 ${manual.source}/${manual.mediaId} 解析失败，原自有源错误照报: ${String(e?.message || e).replace(/[\r\n]+/g, ' ')}`);
         if (currentGen(tid) === gen) manualCache.set(key, { neg: true });
         return null;
       }
     };
-    gate = produce();
     if (!skipCache) {
-      manualInflight.set(key, gate);
-      gate.finally(() => {
+      // 链式挂 finally（绝不脱离调用 gate.finally() 产生无 catch 的悬空派生 Promise）
+      gate = produce().finally(() => {
         if (manualInflight.get(key) === gate) manualInflight.delete(key);
       });
+      manualInflight.set(key, gate);
+    } else {
+      gate = produce();
     }
   }
   return awaitWithSignal(gate, signal);

@@ -473,7 +473,10 @@ function resolveYtDeclared(videoId, signal) {
       }),
     ]).finally(() => { if (timer) clearTimeout(timer); })
       .then((r) => {
-        if (r === TIMEOUT || signal?.aborted) return { res: null, cacheable: false };
+        // inner.aborted 必须同判：AbortSignal.timeout(8000) 先于同值 setTimeout 触发时
+        // resolveOriginalInfo/resolvePublishedAt 会吞 abort 返回 null（而非 TIMEOUT），
+        // 漏判 inner.aborted 会确定性毒化 60s 负缓存
+        if (r === TIMEOUT || inner.aborted || signal?.aborted) return { res: null, cacheable: false };
         const parsed = r && String(r.title || '').trim()
           ? { title: String(r.title).trim(), author: String(r.author || '').trim() }
           : null;
@@ -541,7 +544,10 @@ function resolveYtPublishDate(videoId, signal) {
       }),
     ]).finally(() => { if (timer) clearTimeout(timer); })
       .then((r) => {
-        if (r === TIMEOUT || signal?.aborted) return { res: null, cacheable: false };
+        // inner.aborted 必须同判：AbortSignal.timeout(8000) 先于同值 setTimeout 触发时
+        // resolveOriginalInfo/resolvePublishedAt 会吞 abort 返回 null（而非 TIMEOUT），
+        // 漏判 inner.aborted 会确定性毒化 60s 负缓存
+        if (r === TIMEOUT || inner.aborted || signal?.aborted) return { res: null, cacheable: false };
         const ms = r ? sanePublishMs(r) : 0;
         return { res: ms || null, cacheable: true };
       })

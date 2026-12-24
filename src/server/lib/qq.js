@@ -38,6 +38,16 @@ function qqCookie() {
 }
 // 懒触发续期（10min 同 cookie 冷却防频控）
 const hasQqCookie = () => Boolean(qqCookie());
+// Cookie 指纹（短哈希，值不出进程）：区分旧/过期与热换的新 VIP Cookie，防流缓存串档 10 分钟
+let qqFpRaw = '';
+let qqFpHash = '0';
+function qqCookieFingerprint() {
+  const c = readQqCookieRaw();
+  if (c === qqFpRaw) return qqFpHash;
+  qqFpRaw = c;
+  qqFpHash = c ? createHash('sha256').update(c).digest('hex').slice(0, 12) : '0';
+  return qqFpHash;
+}
 
 // musickey_createtime + 3d（秒）是 qm_keyst 生命周期（unm 同款口径）；
 // 到期前 600s 窗口内触发续期——老 key 在此窗口仍有效，后台续期无缝交接
@@ -752,7 +762,7 @@ async function resolveQqInput(input, extraSignal) {
 }
 
 module.exports = {
-  hasQqCookie, QQ_STREAM_HOST_OK,
+  hasQqCookie, qqCookieFingerprint, QQ_STREAM_HOST_OK,
   QUALITY_TIERS, PLAY_LADDER, BEST_LADDER, SONGMID_RE,
   musicu, fcg, normalizeTrack, zzcSign,
   getSongDetail, getStreamCandidates, pickStreamUrl, getLyric, getPlaylist, searchSongs,
