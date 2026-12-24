@@ -155,6 +155,7 @@ import { ref, computed, inject } from 'vue'
 import { formatTime } from '../lib/format'
 import { songArtists, songThumbUrl } from '../lib/song'
 import { httpsCover } from '../lib/url'
+import { useSeekSlider } from '../composables/useSeekSlider'
 import PixelIcon from './PixelIcon.vue'
 
 export default {
@@ -232,16 +233,22 @@ export default {
 
     const injectedCurrentTime = inject('playerCurrentTime', null)
     const activeCurrentTime = computed(() => props.currentTime ?? injectedCurrentTime?.value ?? 0)
+    const durationRef = computed(() => props.duration)
 
-    // 进度条拖拽状态：按下期间 UI 播放在这里走，不跟随 activeCurrentTime 抢
-    const dragActive = ref(false)
-    const dragProgress = ref(0)
-    // 多指隔离：第二指 pointerdown 不得覆写进行中的拖拽（RemoteController 同款纪律）
-    const dragPointerId = ref(null)
-
-    const seekProgress = computed(() => {
-      if (dragActive.value) return dragProgress.value * 100
-      return props.duration ? (activeCurrentTime.value / props.duration) * 100 : 0
+    const {
+      seekProgress,
+      seekToPosition,
+      nudgeSeek,
+      onProgressPointerDown,
+      onProgressPointerMove,
+      onProgressPointerUp,
+      onProgressLostCapture,
+      onProgressPointerCancel,
+    } = useSeekSlider({
+      activeCurrentTime,
+      duration: durationRef,
+      canSeek: () => Boolean(props.currentSong),
+      onSeek: (pos) => emit('seek', pos),
     })
 
     // 队尾判定：仅 list 顺序模式在队尾时禁「下一首」——loop 回卷 / single 自循环始终有效。
@@ -263,63 +270,6 @@ export default {
     const playModeIcon = computed(() =>
       ({ list: 'm-list', loop: 'm-loop', single: 'm-single' })[props.playMode] || 'm-list'
     )
-
-    const positionFromEvent = (e, bar) => {
-      const rect = bar.getBoundingClientRect()
-      if (!rect.width) return dragProgress.value
-      const x = e.clientX - rect.left
-      return Math.min(1, Math.max(0, x / rect.width))
-    }
-
-    // seek 契约：emit 归一化比例 0-1（App.seekTo 负责换算秒）。无歌曲时进度条仅作骨架占位
-    const seekToPosition = (pos) => {
-      if (!props.currentSong) return
-      emit('seek', pos)
-    }
-
-    const nudgeSeek = (sec) => {
-      if (!props.currentSong) return
-      const target = Math.max(0, Math.min(props.duration || 0, activeCurrentTime.value + sec))
-      emit('seek', props.duration ? target / props.duration : 0)
-    }
-
-    const onProgressPointerDown = (e) => {
-      if (e.button !== 0 || !props.currentSong || dragActive.value) return
-      const bar = e.currentTarget
-      bar.setPointerCapture?.(e.pointerId)
-      dragActive.value = true
-      dragPointerId.value = e.pointerId
-      dragProgress.value = positionFromEvent(e, bar)
-    }
-
-    const onProgressPointerMove = (e) => {
-      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
-      dragProgress.value = positionFromEvent(e, e.currentTarget)
-    }
-
-    const onProgressPointerUp = (e) => {
-      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
-      dragActive.value = false
-      dragPointerId.value = null
-      // 发 up 点实况而非末次 move 值——coalesced events 下甩动松手不滞后
-      emit('seek', positionFromEvent(e, e.currentTarget))
-    }
-
-    // 失捕获（如切窗/手势中断）时事件 clientX 可能为 0：提交已知 dragProgress 而非跳回 00:00
-    const onProgressLostCapture = (e) => {
-      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
-      dragActive.value = false
-      dragPointerId.value = null
-      emit('seek', dragProgress.value)
-    }
-
-    /* 浏览器接管手势（pan-y 竖滑起步）时只收拖拽态不 emit——
-       用户本意是滚动页面，按触点位置 seek 是误操作 */
-    const onProgressPointerCancel = (e) => {
-      if (e.pointerId !== dragPointerId.value) return
-      dragActive.value = false
-      dragPointerId.value = null
-    }
 
     return {
       formatTime,

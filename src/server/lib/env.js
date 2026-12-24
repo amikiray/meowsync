@@ -94,6 +94,12 @@ function forwardedValueFromHeader(rawHeader) {
   return vals.length >= hops ? vals[vals.length - hops] : vals[0];
 }
 
+function effectiveProtoFromHeaders(headers, fallbackProto = 'http') {
+  const fwd = forwardedValueFromHeader(headers?.['x-forwarded-proto']);
+  if (fwd) return fwd.toLowerCase();
+  return String(fallbackProto || 'http').replace(/:$/, '').toLowerCase();
+}
+
 function effectiveProto(c) {
   const fwd = forwardedValueFromHeader(c.req.header('x-forwarded-proto'));
   if (fwd) return fwd.toLowerCase();
@@ -114,6 +120,29 @@ function effectiveHost(c) {
   return fwd || String(c.req.header('host') || '').trim();
 }
 
+// HTTP CSRF 与 WS Origin 共用同源判定：
+//   1. 经 URL 规范化目标 host（自动剥默认端口 :80/:443，解决反代转发
+//      Host: example.com:443 误拒自家页面的问题，同时拒绝非法 host/userinfo/path）
+//   2. 当请求有效协议为 https 时禁止 http:// 降级源匹配（防明文源跨级伪造）
+function sameOriginMatches(origin, hostHeader, requestProto) {
+  if (!origin || !hostHeader) return false;
+  const host = String(hostHeader).trim();
+  if (!host || /[\s/\\@]/.test(host)) return false;
+  try {
+    const o = new URL(origin);
+    if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+    const reqProto = requestProto ? String(requestProto).replace(/:$/, '').toLowerCase() : '';
+    if (reqProto === 'https' && o.protocol !== 'https:') return false;
+    const target = new URL(`${o.protocol}//${host}`);
+    if (target.username || target.password || target.pathname !== '/' || target.search || target.hash) {
+      return false;
+    }
+    return o.host === target.host;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   trustProxyEnabled,
   trustProxyHops,
@@ -122,6 +151,8 @@ module.exports = {
   corsOrigins,
   forwardedValueFromHeader,
   effectiveProto,
+  effectiveProtoFromHeaders,
   effectiveHost,
   effectiveHostFromHeaders,
+  sameOriginMatches,
 };

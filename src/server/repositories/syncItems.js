@@ -163,6 +163,7 @@ function applyChanges(userId, changes) {
   );
   const applied = [];
   const conflicts = [];
+  let maxSeq = null;
   const recvAt = Date.now();
   const uid = String(userId);
   db.transaction(() => {
@@ -172,6 +173,7 @@ function applyChanges(userId, changes) {
       if (ticket) {
         upsert.run(uid, ch.key, valueJsonOf(ch), ch.updatedAt, recvAt, ch.deleted ? 1 : 0, ticket.v);
         applied.push(ch.key);
+        maxSeq = ticket.v;
       } else {
         // 未发号=行在且 updated_at >= 本写（平局或过期）——现值入
         // conflicts 回包；同一事务内行必在，不存在「判负却查无行」
@@ -189,7 +191,7 @@ function applyChanges(userId, changes) {
       }
     }
   })();
-  return { applied, conflicts };
+  return { applied, conflicts, maxSeq };
 }
 
 module.exports = { ITEM_KEY_RE, valueJsonOf, getItem, listChanges, applyChanges };

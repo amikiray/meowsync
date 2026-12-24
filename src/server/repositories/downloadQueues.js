@@ -46,7 +46,7 @@ function createQueue(input) {
     name: input.name,
     status: input.status || 'pending',
     total_tasks: input.totalTasks || 0,
-    concurrent_limit: input.concurrentLimit || 3,
+    concurrent_limit: input.concurrentLimit || 1,
     bitrate: input.bitrate || 320000,
     download_audio: input.downloadAudio ? 1 : 0,
     download_lyrics: input.downloadLyrics ? 1 : 0,

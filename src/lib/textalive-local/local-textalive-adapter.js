@@ -55,30 +55,7 @@ function getWordSegmenter() {
   return wordSegmenter
 }
 
-// grapheme 粒度切分：emoji ZWJ/keycap 序列（👨‍👩‍👧、1️⃣）按码点切会劈碎成 tofu
-let graphemeSegmenter = null
-let graphemeSegmenterTried = false
-
-function splitGraphemes(text) {
-  if (!graphemeSegmenterTried) {
-    graphemeSegmenterTried = true
-    try {
-      graphemeSegmenter = typeof Intl?.Segmenter === 'function'
-        ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-        : null
-    } catch {
-      graphemeSegmenter = null
-    }
-  }
-  if (!graphemeSegmenter) {
-    return Array.from(text)
-  }
-  try {
-    return [...graphemeSegmenter.segment(text)].map(part => part.segment)
-  } catch {
-    return Array.from(text)
-  }
-}
+import { splitGraphemes } from './lyric.js'
 
 function createCharNode(text, startTime, endTime, lineId, lineLength) {
   return {
@@ -117,7 +94,7 @@ function getLineDurationMs({ text, startMs, nextStartMs, durationSeconds }) {
 }
 
 function fallbackChunkGlyphs(text) {
-  const glyphs = Array.from(text)
+  const glyphs = splitGraphemes(text)
   if (glyphs.length <= PER_CHAR_REVEAL_LIMIT) {
     return glyphs.map(glyph => glyph)
   }
@@ -454,7 +431,7 @@ function limitRevealSteps(groups) {
 }
 
 function chunkGlyphs(text) {
-  const glyphs = Array.from(text)
+  const glyphs = splitGraphemes(text)
   if (glyphs.length <= PER_CHAR_REVEAL_LIMIT) {
     return glyphs.map(glyph => glyph)
   }

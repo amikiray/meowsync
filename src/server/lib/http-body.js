@@ -72,4 +72,33 @@ async function readParamsBody(c, maxBytes = 1024 * 1024) {
   return {};
 }
 
-module.exports = { readBodyText, readJsonBody, readParamsBody };
+// 读取 fetch Response 的 JSON 体，按累计字节硬上限截断（防异常/被劫持上游回巨型体 OOM）。
+// 无 ReadableStream 面（测试桩等）回退 res.json()
+async function readJsonCapped(res, maxBytes, tooLargeMessage = '响应体超限') {
+  const declared = Number(res?.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try { await res.body?.cancel?.(); } catch { /* 忽略 */ }
+    throw new Error(tooLargeMessage);
+  }
+  const reader = res?.body?.getReader?.();
+  if (!reader) return res.json();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value?.byteLength || 0;
+      if (size > maxBytes) {
+        try { await reader.cancel(); } catch { /* 拒收尽力而为 */ }
+        throw new Error(tooLargeMessage);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+module.exports = { readBodyText, readJsonBody, readParamsBody, readJsonCapped };

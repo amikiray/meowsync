@@ -47,10 +47,14 @@ vi.mock('../../src/lib/feedback.js', () => ({
 }))
 
 import { toast } from '../../src/lib/feedback.js'
+import { musicApi } from '../../src/api/music.js'
 import { downloadsApi } from '../../src/api/downloads.js'
 import { usePlaylistLibrary } from '../../src/composables/usePlaylistLibrary.js'
+import { useExternalImport } from '../../src/composables/useExternalImport.js'
+import { upsertProviderShell } from '../../src/lib/external-songs.js'
 import { playlistDisplayCover } from '../../src/lib/playlist-edit.js'
 import HomeFeed from '../../src/components/HomeFeed.vue'
+import SongList from '../../src/components/SongList.vue'
 
 const makeGate = () => {
   let n = 0
@@ -275,10 +279,10 @@ describe('编辑歌单：保存', () => {
   it('不可编辑 id 拒绝，库不变，不镜像', () => {
     const lib = makeLib()
     const rows = [
-      { id: 'local_pl_yt_x', name: 'yt' },
-      { id: 'local_pl_mix_x', name: 'mix' },
       { id: 'saved_queue_1', name: 'q' },
-      { id: 777, name: 'n' },
+      { id: 'single_song_9', name: 's' },
+      { id: 'local_uploads', name: 'u' },
+      { id: 'local_pl_bad', name: 'bad' },
     ]
     for (const row of rows) put(lib, row)
     const before = localStorage.getItem('userPlaylists')
@@ -561,6 +565,317 @@ describe('首页货架：活副本空封面', () => {
     } finally {
       w.unmount()
       window.matchMedia = orig
+    }
+  })
+})
+
+describe('外部导入歌单与网易云远端单自定义', () => {
+  const ORIG_COVER = 'https://qpic.y.qq.com/orig.jpg'
+  const NEW_ORIG_COVER = 'https://qpic.y.qq.com/orig-v2.jpg'
+  const CUSTOM_COVER = 'https://p1.music.126.net/custom.jpg'
+  const CUSTOM_COVER_2 = 'https://p1.music.126.net/custom-2.jpg'
+
+  it('外部导入壳改名+换封面：记 origin*、落盘、镜像同步；二次换图保留最初原封面', () => {
+    const lib = makeLib()
+    const pl = put(lib, {
+      id: 'local_pl_qq_7097197259',
+      name: 'QQ原名',
+      coverImgUrl: ORIG_COVER,
+      tracks: [{ id: 'qq_004abc123def', name: '歌', al: { picUrl: 'https://y.gtimg.cn/t.jpg' } }],
+    })
+    const r1 = lib.updateLocalPlaylist(pl.id, { name: '我的QQ单', coverMode: 'url', coverUrl: CUSTOM_COVER })
+    expect(r1.ok).toBe(true)
+    expect(r1.changed).toBe(true)
+    expect(pl.name).toBe('我的QQ单')
+    expect(pl.nameCustom).toBe(true)
+    expect(pl.originName).toBe('QQ原名')
+    expect(pl.coverImgUrl).toBe(CUSTOM_COVER)
+    expect(pl.coverCustom).toBe(true)
+    expect(pl.originCoverImgUrl).toBe(ORIG_COVER)
+    expect(downloadsApi.mirrorLocalPlaylist).toHaveBeenCalledTimes(1)
+    expect(downloadsApi.mirrorLocalPlaylist.mock.calls[0][0]).toMatchObject({
+      id: pl.id, name: '我的QQ单', coverImgUrl: CUSTOM_COVER,
+    })
+
+    // 二次更换封面：originCoverImgUrl 仍锁定最初原封面
+    const r2 = lib.updateLocalPlaylist(pl.id, { name: '我的QQ单', coverMode: 'url', coverUrl: CUSTOM_COVER_2 })
+    expect(r2.ok).toBe(true)
+    expect(pl.coverImgUrl).toBe(CUSTOM_COVER_2)
+    expect(pl.originCoverImgUrl).toBe(ORIG_COVER)
+  })
+
+  it('重导外部壳不覆盖自定义名/封面，但刷新 origin*，之后点恢复还原到最新上游值', () => {
+    const lib = makeLib()
+    const pl = put(lib, {
+      id: 'local_pl_bili_42',
+      name: 'B站原名',
+      coverImgUrl: ORIG_COVER,
+      tracks: [{ id: 'bv_BV1xx411c7mD', name: '甲' }],
+    })
+    lib.updateLocalPlaylist(pl.id, { name: '自定义B站', coverMode: 'url', coverUrl: CUSTOM_COVER })
+
+    // 模拟重复导入：上游改名且换了新封面
+    upsertProviderShell(lib.userPlaylists.value, {
+      shellId: pl.id,
+      tracks: [{ id: 'bv_BV1xx411c7mD', name: '甲' }],
+      name: 'B站新原名',
+      coverImgUrl: NEW_ORIG_COVER,
+      creator: 'UP主',
+    })
+    expect(pl.name).toBe('自定义B站')
+    expect(pl.coverImgUrl).toBe(CUSTOM_COVER)
+    expect(pl.originName).toBe('B站新原名')
+    expect(pl.originCoverImgUrl).toBe(NEW_ORIG_COVER)
+
+    // 恢复原封面与原名：还原为最新上游值且清除 custom/origin 键
+    const r = lib.updateLocalPlaylist(pl.id, { name: 'B站新原名', coverMode: 'clear', coverUrl: '' })
+    expect(r.ok).toBe(true)
+    expect(r.changed).toBe(true)
+    expect(pl.name).toBe('B站新原名')
+    expect(pl.coverImgUrl).toBe(NEW_ORIG_COVER)
+    expect(Object.hasOwn(pl, 'nameCustom')).toBe(false)
+    expect(Object.hasOwn(pl, 'originName')).toBe(false)
+    expect(Object.hasOwn(pl, 'coverCustom')).toBe(false)
+    expect(Object.hasOwn(pl, 'originCoverImgUrl')).toBe(false)
+  })
+
+  it('只改封面不改名：不置 nameCustom，重导时歌单名仍随上游更新', () => {
+    const lib = makeLib()
+    const pl = put(lib, {
+      id: 'local_pl_yt_PLabc1234567890',
+      name: 'YT原名',
+      coverImgUrl: ORIG_COVER,
+      tracks: [{ id: 'yt_dQw4w9WgXcQ', name: 'a' }],
+    })
+    lib.updateLocalPlaylist(pl.id, { name: 'YT原名', coverMode: 'url', coverUrl: CUSTOM_COVER })
+    expect(Object.hasOwn(pl, 'nameCustom')).toBe(false)
+    upsertProviderShell(lib.userPlaylists.value, {
+      shellId: pl.id,
+      tracks: [{ id: 'yt_dQw4w9WgXcQ', name: 'a' }],
+      name: 'YT改名后',
+      coverImgUrl: NEW_ORIG_COVER,
+      creator: 'YT',
+    })
+    expect(pl.name).toBe('YT改名后')
+    expect(pl.coverImgUrl).toBe(CUSTOM_COVER)
+    expect(pl.originCoverImgUrl).toBe(NEW_ORIG_COVER)
+  })
+
+  it('未自定义的外部单选择 clear（恢复原封面）为 no-op：不写盘、不抬 updatedAt', () => {
+    localStorage.setItem('userPlaylists', JSON.stringify([{
+      id: 'local_pl_mix_k3j',
+      name: 'Mix原名',
+      coverImgUrl: ORIG_COVER,
+      tracks: [{ id: 1, name: 'a' }],
+      updatedAt: 555,
+      creator: { nickname: '分享导入' },
+      trackCount: 1,
+      isLocal: true,
+    }]))
+    const lib = makeLib()
+    lib.loadPlaylistsFromStorage()
+    const pl = lib.userPlaylists.value.find(p => p.id === 'local_pl_mix_k3j')
+    const before = localStorage.getItem('userPlaylists')
+    const res = lib.updateLocalPlaylist(pl.id, { name: 'Mix原名', coverMode: 'clear', coverUrl: '' })
+    expect(res.ok).toBe(true)
+    expect(res.changed).toBe(false)
+    expect(pl.coverImgUrl).toBe(ORIG_COVER)
+    expect(pl.updatedAt).toBe(555)
+    expect(localStorage.getItem('userPlaylists')).toBe(before)
+  })
+
+  it('加载自愈协议相对 originCoverImgUrl 不抬 updatedAt，且不注入缺失键', () => {
+    localStorage.setItem('userPlaylists', JSON.stringify([
+      {
+        id: 'local_pl_qq_1', name: '改过', coverImgUrl: CUSTOM_COVER, coverCustom: true,
+        originCoverImgUrl: '//qpic.y.qq.com/rel.jpg', tracks: [], updatedAt: 333, isLocal: true,
+      },
+      {
+        id: 'local_pl_qq_2', name: '未改', coverImgUrl: ORIG_COVER, tracks: [], updatedAt: 444, isLocal: true,
+      },
+    ]))
+    const lib = makeLib()
+    lib.loadPlaylistsFromStorage()
+    const p1 = lib.userPlaylists.value.find(p => p.id === 'local_pl_qq_1')
+    const p2 = lib.userPlaylists.value.find(p => p.id === 'local_pl_qq_2')
+    expect(p1.originCoverImgUrl).toBe('https://qpic.y.qq.com/rel.jpg')
+    expect(p1.updatedAt).toBe(333)
+    expect(Object.hasOwn(p2, 'originCoverImgUrl')).toBe(false)
+  })
+
+  it('网易云数字单可编辑且不打本地镜像；selectPlaylist 拉取远端不覆盖自定义名/封面', async () => {
+    const lib = makeLib()
+    const pl = put(lib, {
+      id: 777, name: '网易原名', coverImgUrl: ORIG_COVER, isLocal: false, trackCount: 1,
+    })
+    const res = lib.updateLocalPlaylist(777, { name: '我的网易单', coverMode: 'url', coverUrl: CUSTOM_COVER })
+    expect(res.ok).toBe(true)
+    expect(res.changed).toBe(true)
+    expect(downloadsApi.mirrorLocalPlaylist).not.toHaveBeenCalled()
+    expect(pl.name).toBe('我的网易单')
+    expect(pl.nameCustom).toBe(true)
+    expect(pl.originName).toBe('网易原名')
+    expect(pl.coverImgUrl).toBe(CUSTOM_COVER)
+    expect(pl.coverCustom).toBe(true)
+    expect(pl.originCoverImgUrl).toBe(ORIG_COVER)
+
+    musicApi.getPlaylistDetail.mockResolvedValueOnce({
+      id: 777,
+      name: '网易远端新名',
+      coverImgUrl: NEW_ORIG_COVER,
+      trackCount: 1,
+      tracks: [{ id: 101, name: '远端曲', al: { picUrl: 'https://p1.music.126.net/t.jpg' } }],
+      trackIds: [{ id: 101 }],
+    })
+    const ok = await lib.selectPlaylist(pl, { force: true })
+    expect(ok).toBe(true)
+    expect(lib.selectedPlaylist.value.name).toBe('我的网易单')
+    expect(lib.selectedPlaylist.value.coverImgUrl).toBe(CUSTOM_COVER)
+    expect(lib.selectedPlaylist.value.originName).toBe('网易远端新名')
+    expect(lib.selectedPlaylist.value.originCoverImgUrl).toBe(NEW_ORIG_COVER)
+    const live = lib.userPlaylists.value.find(p => p.id === 777)
+    expect(live.name).toBe('我的网易单')
+    expect(live.originName).toBe('网易远端新名')
+    expect(live.originCoverImgUrl).toBe(NEW_ORIG_COVER)
+
+    // 恢复原名与原封面
+    const restored = lib.updateLocalPlaylist(777, { name: '网易远端新名', coverMode: 'clear', coverUrl: '' })
+    expect(restored.ok).toBe(true)
+    expect(live.name).toBe('网易远端新名')
+    expect(live.coverImgUrl).toBe(NEW_ORIG_COVER)
+    expect(Object.hasOwn(live, 'nameCustom')).toBe(false)
+    expect(Object.hasOwn(live, 'coverCustom')).toBe(false)
+  })
+
+  it('未入库的网易云预览单 openEditPlaylist 拒绝打开', () => {
+    const lib = makeLib()
+    lib.openEditPlaylist(99999)
+    expect(lib.editPlaylistOpen.value).toBe(false)
+  })
+
+  it('超过 40 字的外部单只改封面不截断原名，改名后点恢复原名还原完整原名', () => {
+    const lib = makeLib()
+    const longOrig = '超长外部歌单标题'.repeat(6) // 48 码点
+    const pl = put(lib, {
+      id: 'local_pl_yt_PLlong1234567890',
+      name: longOrig,
+      coverImgUrl: ORIG_COVER,
+      tracks: [{ id: 'yt_dQw4w9WgXcQ', name: 'a' }],
+    })
+    lib.openEditPlaylist(pl.id)
+    expect(lib.editPlaylistName.value).toBe(longOrig)
+    // 只改封面不改名：不截断、不标 nameCustom
+    lib.editCoverMode.value = 'url'
+    lib.editCoverUrl.value = CUSTOM_COVER
+    const coverOnly = lib.submitEditPlaylist()
+    expect(coverOnly.ok).toBe(true)
+    expect(pl.name).toBe(longOrig)
+    expect(Object.hasOwn(pl, 'nameCustom')).toBe(false)
+    expect(Object.hasOwn(pl, 'originName')).toBe(false)
+
+    // 改名后再恢复完整 48 字原名：还原且清空 nameCustom/originName
+    const renamed = lib.updateLocalPlaylist(pl.id, { name: '短名', coverMode: 'keep', coverUrl: '' })
+    expect(renamed.ok).toBe(true)
+    expect(pl.name).toBe('短名')
+    expect(pl.nameCustom).toBe(true)
+    expect(pl.originName).toBe(longOrig)
+
+    const restored = lib.updateLocalPlaylist(pl.id, { name: longOrig, coverMode: 'keep', coverUrl: '' })
+    expect(restored.ok).toBe(true)
+    expect(restored.changed).toBe(true)
+    expect(pl.name).toBe(longOrig)
+    expect(Object.hasOwn(pl, 'nameCustom')).toBe(false)
+    expect(Object.hasOwn(pl, 'originName')).toBe(false)
+  })
+
+  it('mix 分享重开不覆盖已自定义的歌单名，只刷新 originName', async () => {
+    const gates = { select: makeGate(), mediaImport: makeGate(), preview: makeGate() }
+    const lib = usePlaylistLibrary({ gates, playingPlaylistId: ref(null), loading: ref(false) })
+    const ext = useExternalImport({
+      gates,
+      userPlaylists: lib.userPlaylists,
+      selectedPlaylist: lib.selectedPlaylist,
+      songs: lib.songs,
+      loadingSongs: lib.loadingSongs,
+      savePlaylistsToStorage: lib.savePlaylistsToStorage,
+      searchQuery: ref(''),
+      currentSong: ref(null),
+      playSong: vi.fn(),
+      enterWatch: vi.fn(),
+      selectPlaylistAndShow: vi.fn(),
+    })
+    musicApi.getSongsDetail.mockResolvedValueOnce([
+      { id: 101, name: '歌1', al: { picUrl: ORIG_COVER } },
+    ])
+    await ext.importMixPlaylist('初始分享名~101')
+    const pl = lib.userPlaylists.value.find(p => String(p.id).startsWith('local_pl_mix_'))
+    expect(pl?.name).toBe('初始分享名')
+
+    lib.updateLocalPlaylist(pl.id, { name: '我的自定义Mix', coverMode: 'url', coverUrl: CUSTOM_COVER })
+    await ext.importMixPlaylist('别人改过的新分享名~101')
+    expect(pl.name).toBe('我的自定义Mix')
+    expect(pl.nameCustom).toBe(true)
+    expect(pl.originName).toBe('别人改过的新分享名')
+    expect(pl.coverImgUrl).toBe(CUSTOM_COVER)
+  })
+
+  it('远端合并清除 nameCustom/originName/originCoverImgUrl 时同步清掉 selectedPlaylist 旧键', () => {
+    const lib = makeLib()
+    const pl = put(lib, {
+      id: 'local_pl_qq_5', name: '原名', coverImgUrl: ORIG_COVER, tracks: [{ id: 1 }],
+    })
+    lib.selectedPlaylist.value = {
+      ...pl, name: '旧自定', nameCustom: true, originName: '原名',
+      coverCustom: true, originCoverImgUrl: ORIG_COVER,
+    }
+    lib.applyRemoteLibrary()
+    expect(lib.selectedPlaylist.value.name).toBe('原名')
+    expect(Object.hasOwn(lib.selectedPlaylist.value, 'nameCustom')).toBe(false)
+    expect(Object.hasOwn(lib.selectedPlaylist.value, 'originName')).toBe(false)
+    expect(Object.hasOwn(lib.selectedPlaylist.value, 'coverCustom')).toBe(false)
+    expect(Object.hasOwn(lib.selectedPlaylist.value, 'originCoverImgUrl')).toBe(false)
+  })
+})
+
+describe('SongList 页头编辑入口', () => {
+  const mountSongList = (props) => mount(SongList, {
+    props: { songs: [{ id: 1, name: 'a', ar: [{ name: 'x' }], al: { name: 'al' }, dt: 1000 }], ...props },
+    global: { stubs: { GlitchText: true, PixelIcon: true } },
+  })
+
+  it('已入库的可编辑歌单（自建/外部导入/网易云）在页头显示「编辑」并 emit id 与按钮', async () => {
+    for (const id of ['local_pl_1', 'local_pl_qq_7', 'local_pl_bili_9', 'local_pl_yt_PLx', 'local_pl_mix_a1', 777]) {
+      const w = mountSongList({
+        selectedPlaylist: { id, name: '测试单', coverImgUrl: '', trackCount: 1 },
+        playlistInLibrary: true,
+      })
+      try {
+        const editBtn = w.findAll('.playlist-hero-actions button').find(b => b.text().includes('编辑'))
+        expect(editBtn).toBeTruthy()
+        await editBtn.trigger('click')
+        const emitted = w.emitted('edit-playlist')
+        expect(emitted?.[0]?.[0]).toBe(id)
+        expect(emitted?.[0]?.[1]).toBe(editBtn.element)
+      } finally {
+        w.unmount()
+      }
+    }
+  })
+
+  it('未入库预览单、队列快照、单曲分享壳不显示页头「编辑」按钮', () => {
+    const cases = [
+      { selectedPlaylist: { id: 777, name: '预览单' }, playlistInLibrary: false },
+      { selectedPlaylist: { id: 'saved_queue_1', name: '队列' }, playlistInLibrary: true },
+      { selectedPlaylist: { id: 'single_song_1', name: '单曲' }, playlistInLibrary: true },
+    ]
+    for (const props of cases) {
+      const w = mountSongList(props)
+      try {
+        const editBtn = w.findAll('.playlist-hero-actions button').find(b => b.text().includes('编辑'))
+        expect(editBtn).toBeUndefined()
+      } finally {
+        w.unmount()
+      }
     }
   })
 })

@@ -5,7 +5,8 @@
 const { createHash } = require('crypto');
 const { aiEnabled, askAiJson, aiModel } = require('../lib/ai');
 const lyricAiRepo = require('../repositories/lyricAi');
-const { BV_TRACK_ID_RE, YT_TRACK_ID_RE, YT_ID_RE, NETEASE_ID_BOUNDED_RE } = require('../../shared/predicates.js');
+const { BV_TRACK_ID_RE, YT_TRACK_ID_RE, YT_ID_RE, NETEASE_ID_BOUNDED_RE, sanePublishMs } = require('../../shared/predicates.js');
+const { awaitWithSignal } = require('../lib/stream-resolve-cache');
 // 持模块对象而非解构绑定：resolveOriginalInfo 的调用点写成
 // ytLib.resolveOriginalInfo?.() ——测试侧对 lib/youtube 的原位覆写桩
 // （lyric-external.test.mjs 钉 ytLib.resolveOriginalInfo = stub）才能
@@ -36,15 +37,6 @@ const plainTextLines = (lrc) => plainLyricLines(lrc).map((l) => ({ text: l.text 
 const sanitizePrompt = (s) => String(s || '')
   .replace(/[\r\n\[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
 
-// 来源发布日合法性窗（chrono-guard 规格 §3.1 同式——不为 3 行函数建共享
-// 依赖，A/B/C 各消费文件就地实现）：下限 2000-01-01——YT 2005/B 站 2009
-// 上线前不存在真发布日，再早必脏；上限 now+24h 容忍时钟偏差——超界的
-// 「未来发布日」按未知处理不构成证据。isoDay 展示统一 UTC 日粒度
-// （YYYY-MM-DD，不受服务器 TZ 影响，测试可钉）
-const sanePublishMs = (v) => {
-  const ms = Number(v);
-  return Number.isFinite(ms) && ms >= 946684800000 && ms <= Date.now() + 86400e3 ? ms : 0;
-};
 const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 // 候选侧（网易条目 publishTime）只滤明显脏数据——未来上架日是合法证据
 // （首发预售条目对现存视频本就不可能，嫌疑判面天然覆盖），不设业务上限；
@@ -220,14 +212,15 @@ async function judgeLyricLines({ vkey, lines, title, author, candidate, signal, 
   if (signal?.aborted) return null;
   const gate = judgeInflight.get(vkey);
   if (gate) {
-    const shared = await gate;
+    const shared = await awaitWithSignal(gate, signal).catch(() => null);
     // 搭车者用自己的 signal 决定吃不吃结果——返回前复查
     return signal?.aborted ? null : shared;
   }
   const p = judgeInner(vkey, lines, title, author, candidate, declared, publishedAt)
     .finally(() => judgeInflight.delete(vkey));
   judgeInflight.set(vkey, p);
-  return p;
+  const res = await awaitWithSignal(p, signal).catch(() => null);
+  return signal?.aborted ? null : res;
 }
 
 async function judgeInner(vkey, lines, title, author, candidate, declared, publishedAt) {

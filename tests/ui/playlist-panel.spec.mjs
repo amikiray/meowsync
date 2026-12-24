@@ -379,8 +379,23 @@ describe('PlaylistPanel：编辑歌单菜单', () => {
     expect(document.body.querySelector('.playlist-menu')).toBeNull()
   })
 
-  it('数字单、导入壳、mix、队列快照、单曲壳没有「编辑歌单」', async () => {
-    for (const id of [777, 'local_pl_qq_1', 'local_pl_mix_ab', 'saved_queue_1', 'single_song_9']) {
+  it('外部导入壳、mix 与数字网易单也显示「编辑歌单」', async () => {
+    for (const id of [777, 'local_pl_qq_1', 'local_pl_bili_99', 'local_pl_yt_PLabc', 'local_pl_mix_ab']) {
+      wrapper?.unmount()
+      document.body.innerHTML = ''
+      wrapper = mountPanel({ id, name: 'x', trackCount: 0, tracks: [] })
+      await nextTick()
+      await wrapper.get('button[aria-label="更多操作"]').trigger('click')
+      await nextTick()
+      const texts = [...document.body.querySelectorAll('.playlist-menu .pg-menu-item')]
+        .map(el => el.textContent.replace(/\s+/g, ''))
+      expect(texts.includes('编辑歌单')).toBe(true)
+      expect(texts.indexOf('编辑歌单')).toBe(texts.indexOf('播放歌单') + 1)
+    }
+  })
+
+  it('队列快照、单曲壳没有「编辑歌单」', async () => {
+    for (const id of ['saved_queue_1', 'single_song_9']) {
       wrapper?.unmount()
       document.body.innerHTML = ''
       wrapper = mountPanel({ id, name: 'x', trackCount: 0, tracks: [] })
@@ -393,10 +408,10 @@ describe('PlaylistPanel：编辑歌单菜单', () => {
     }
   })
 
-  it('源文本用 isEditableLocalPlaylistId，可编辑分支菜单项数是 7', () => {
+  it('源文本用 isEditablePlaylistId，菜单项数随可编辑与网易云分支叠加', () => {
     const src = readSrc('src/components/PlaylistPanel.vue')
-    expect(src).toContain('isEditableLocalPlaylistId')
-    expect(src).toMatch(/isEditableLocalPlaylistId\([^)]*\)\s*\?\s*7/)
+    expect(src).toContain('isEditablePlaylistId')
+    expect(src).toMatch(/6\s*\+\s*\(isEditablePlaylistId\([^)]*\)\s*\?\s*1\s*:\s*0\)\s*\+\s*\(isNeteasePlaylist\([^)]*\)\s*\?\s*1\s*:\s*0\)/)
   })
 })
 

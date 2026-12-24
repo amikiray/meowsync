@@ -158,7 +158,7 @@
           role="menuitem"
         ><PixelIcon name="play" :size="13" /> 播放歌单</button>
         <button
-          v-if="isEditableLocalPlaylistId(openPlaylist.id)"
+          v-if="isEditablePlaylistId(openPlaylist.id)"
           type="button"
           class="pg-menu-item"
           role="menuitem"
@@ -232,7 +232,7 @@ import { apiErrorMessage } from '../api/http'
 import { shareOrCopy, playlistShareUrl, mixShareIds, isEmptyMixShareUrl } from '../lib/share'
 import { httpsCover as sharedHttpsCover } from '../lib/url'
 import { isLocalPlaylistId, isSingleSongShellId, coverSizeUrl } from '../lib/song'
-import { isEditableLocalPlaylistId, playlistDisplayCover } from '../lib/playlist-edit.js'
+import { isEditablePlaylistId, playlistDisplayCover } from '../lib/playlist-edit.js'
 import { isNeteasePlaylist } from '../shared/predicates.js'
 import { toast, pixelConfirm } from '../lib/feedback'
 import { cycleMenuItems } from '../lib/focus-trap'
@@ -288,9 +288,13 @@ export default {
       const ae = document.activeElement
       closeMenu(null, ae === menuTriggerEl || !!ae?.closest?.('.playlist-menu'))
     }
-    // 滚动监听必须包箭头：直传 closeMenu 会把 Event 对象塞进 playlistId 形参，
-    // 定点判定 String(event) 与任何歌单 id 不等 → 滚动关菜单静默失效
-    const closeOnScroll = () => closeMenu()
+    // 滚动监听必须包箭头：直传 closeMenu 会把 Event 对象塞进 playlistId 形参；
+    // 同时排除菜单自身内部滚动（矮视口下 .pg-menu 开启 overflow-y:auto）
+    const closeOnScroll = (e) => {
+      if (e?.target instanceof Element && e.target.closest('.pg-menu')) return
+      closeMenu()
+    }
+    const closeOnResize = () => closeMenu()
 
     // 列表重排（同步回写/增删）会让 fixed 菜单悬空指错行——
     // 成员或次序真的变了才关（与 DownloadQueueList 同口径）
@@ -301,14 +305,14 @@ export default {
       // 菜单是 fixed 定位，面板滚动后位置脱节——滚动时直接关闭；
       // resize 同理（位置点击时按 innerWidth/Height 算死，视口变即过期）
       window.addEventListener('scroll', closeOnScroll, true)
-      window.addEventListener('resize', closeOnScroll)
+      window.addEventListener('resize', closeOnResize)
       window.addEventListener('keydown', closeOnEscape)
     })
 
     onUnmounted(() => {
       document.removeEventListener('pointerdown', handleClickOutside)
       window.removeEventListener('scroll', closeOnScroll, true)
-      window.removeEventListener('resize', closeOnScroll)
+      window.removeEventListener('resize', closeOnResize)
       window.removeEventListener('keydown', closeOnEscape)
     })
 
@@ -330,11 +334,10 @@ export default {
         // 按全量 7 项翻转会把菜单顶到按钮上方悬空。
         // find miss（点击瞬间列表刷新）兜底按 1 项算——比按 7 项悬空更安全
         const currentPlaylist = props.userPlaylists.find(p => p.id === playlistId)
-        // 分享壳 2；数字网易单 7；可编辑本地单多「编辑歌单」也是 7；其余不可编辑单 6
+        // 分享壳 2；其余基础 6 项 + 可编辑歌单「编辑歌单」1 项 + 网易云单「打开网易云」1 项
         const itemCount = !currentPlaylist ? 1
           : isShareShell(currentPlaylist) ? 2
-          : isNeteasePlaylist(currentPlaylist) ? 7
-          : isEditableLocalPlaylistId(currentPlaylist.id) ? 7 : 6
+          : 6 + (isEditablePlaylistId(currentPlaylist.id) ? 1 : 0) + (isNeteasePlaylist(currentPlaylist) ? 1 : 0)
         const menuHeight = itemCount * 39 + 4 // 实测项高 ≈39（含发丝分隔）
         const vw = window.innerWidth
         const vh = window.innerHeight
@@ -477,7 +480,7 @@ export default {
           downloadLyrics: true,
           downloadCover: true,
           downloadVideo: video === true,
-          concurrentLimit: 3,
+          concurrentLimit: 1,
           // 远端单（纯数字 id）的本地增删只活在 localStorage——随建队下发，
           // 服务端拿 addedTracks 当权威全集对账 playlist_tracks 标记行、拿
           // removedIds 做枚举期过滤。两键无条件发（含空数组）：「清空到零」
@@ -604,7 +607,7 @@ export default {
        deletePlaylistDownloads,
        isShareShell,
        isNeteasePlaylist,
-       isEditableLocalPlaylistId,
+       isEditablePlaylistId,
        onEditPlaylist,
        getMenuPosition,
        cycleMenuItems,

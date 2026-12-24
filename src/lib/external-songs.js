@@ -246,8 +246,17 @@ export const upsertProviderShell = (playlists, { shellId, tracks, name, coverImg
     pl = { id: shellId, name: '', coverImgUrl: '', creator: { nickname: '' }, trackCount: 0, tracks: [], isLocal: true }
     playlists.unshift(pl)
   }
-  pl.name = name
-  pl.coverImgUrl = coverImgUrl
+  // 用户自定义过歌单名/封面时，重复导入不覆盖自定义值；上游最新值记进 origin* 供恢复
+  if (pl.nameCustom === true) {
+    pl.originName = name
+  } else {
+    pl.name = name
+  }
+  if (pl.coverCustom === true) {
+    pl.originCoverImgUrl = coverImgUrl
+  } else {
+    pl.coverImgUrl = coverImgUrl
+  }
   pl.creator = { nickname: creator }
   const newIds = new Set(tracks.map(t => String(t.id)))
   pl.tracks = applyTrackOrder(

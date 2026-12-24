@@ -591,12 +591,17 @@ export default {
       }
       if (e.key === 'Enter') onSearchEnter(e)
       else if (e.key === 'Escape') {
-        if (!suggestOpen.value && searchOpen.value) {
-          // 建议已关时再按 Esc = 收整层展开态（焦点归还触发键）；
-          // 建议开着时 Esc 原位消化只关下拉——两层逐级解散
+        if (suggestOpen.value) {
+          // 建议开着时 Esc 原位消化只关下拉并打 defaultPrevented 戳，
+          // 防止冒泡到 window onMenuKeydown 一键把移动端搜索层也顺手关掉
+          e.preventDefault()
+          suggestOpen.value = false
+          activeIndex.value = -1
+        } else if (searchOpen.value) {
+          // 建议已关时再按 Esc = 收整层展开态（焦点归还触发键）
+          e.preventDefault()
           closeSearch(true)
         } else {
-          suggestOpen.value = false
           activeIndex.value = -1
         }
       }
@@ -728,16 +733,24 @@ export default {
     const onMenuKeydown = (e) => {
       // App onGlobalKeydown（window、setup 同步注册——先于本监听）已消费的
       // Esc 带 defaultPrevented 戳：confirm/弹窗结算的那发按键不再收第二层。
-      // 监听须挂 window 相位——document 相位先于一切 window 监听跑，读不到戳
-      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // IME 合成期（取消候选词）同样放行不误关浮层。
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       const ae = document.activeElement
       // 两菜单互斥不并存——一发 Esc 只收开着的那层，收完即出
       if (srcMenuOpen.value) {
         closeSrcMenu(ae === srcBtn.value || !!ae?.closest?.('#topnav-src-menu'))
         return
       }
-      if (!menuOpen.value) return
-      closeMenu(ae === menuBtn.value || !!ae?.closest?.('#topnav-menu'))
+      if (menuOpen.value) {
+        closeMenu(ae === menuBtn.value || !!ae?.closest?.('#topnav-menu'))
+        return
+      }
+      // 移动端（≤768px）搜索展开层：焦点移出输入框（如 Tab 到返回/来源键或选完源
+      // 焦点回到 srcBtn）后按 Esc 也能正常关闭搜索浮层
+      if (searchOpen.value && !suggestOpen.value) {
+        e.preventDefault()
+        closeSearch(true)
+      }
     }
 
     // 直传 closeMenu 会把 Event 对象塞进 restoreFocus 形参（真事件源→真值

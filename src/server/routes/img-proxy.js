@@ -212,11 +212,21 @@ app.get('/img-proxy', async (c) => {
     }
     clearTimeout(timeout);
 
-    // 304 直通：空体 + 同款 Cache-Control——条件请求的校验结果原样回客户端
+    // 304 直通：空体 + 同款 Cache-Control/CORS/验证头——跨域 crossorigin="anonymous"
+    // 加载图片时缺 ACAO 会让浏览器直接拒收 304
     if (upstream.status === 304) {
       upstream.body?.cancel().catch(() => {});
       closeTempDispatcher();
-      return c.body(null, 304, { 'Cache-Control': CACHE_POLICY });
+      const h304 = {
+        'Cache-Control': CACHE_POLICY,
+        'Access-Control-Allow-Origin': '*',
+        'Referrer-Policy': 'no-referrer',
+      };
+      const etag = upstream.headers.get('etag');
+      const lastMod = upstream.headers.get('last-modified');
+      if (etag) h304['ETag'] = etag;
+      if (lastMod) h304['Last-Modified'] = lastMod;
+      return c.body(null, 304, h304);
     }
 
     const location = upstream.headers.get('location');

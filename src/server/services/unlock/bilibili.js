@@ -8,6 +8,7 @@
 // 下游注入（播放端 /audio-proxy 已注入，routes/proxy.js；下载端
 // file-downloader 按主机名注入），本层只产链。
 const { biliSearchVideos, resolveBiliAudio } = require('../../lib/bilibili');
+const { normalizeOutboundUrl, isProxyAllowedHost } = require('../../lib/net-guard');
 // bvid 形闸唯一真相源在共享谓词层（CJS require(ESM) 直读）——
 // 与路由层 POST /unlock/manual 的 mediaId 严校同一份正则，不养第二份
 const { BVID_RE } = require('../../../shared/predicates.js');
@@ -55,23 +56,28 @@ const isWallErr = (e) => BILI_WALL_RE.test(String(e?.message || e));
 // 普通死候选不抵消「IP 已被拦」这一事实）
 const WALL_EVIDENCE_CAP = 2;
 
+const isProxyableBiliUrl = (u) => {
+  const chk = typeof u === 'string' && u ? normalizeOutboundUrl(u) : null;
+  return Boolean(chk?.ok && isProxyAllowedHost(chk.url.hostname));
+};
+
 // resolveBiliAudio 把全部档（flac/杜比/AAC 多档）摊平成单列表，档界已失。
 // urls 契约 = 同一字节实体的镜像组：同档 baseUrl/backup_url 仅换 CDN
 // 主机、pathname 相同（档位码在文件名里），跨档必不同 path——按「与
-// 首条同 pathname」取前缀组还原该档镜像。镜像 path 漂移时组自动截断，
-// 退化为少镜像甚至单链——宁可少镜像绝不跨档拼实体（组内换档拼的是
-// 不同文件的字节）
+// 首条同 pathname」取前缀组还原该档镜像。同时剔除 :4483 mcdn 等不可代理
+// 边缘节点，确保头链与镜像组可直接过代理与归一化校验
 const pathOf = (u) => { try { return new URL(u).pathname; } catch { return null; } };
 function mirrorGroup(cands) {
-  const urls = [cands[0].url];
+  const raw = [cands[0].url];
   const headPath = pathOf(cands[0].url);
   if (headPath != null) {
     for (let i = 1; i < cands.length; i++) {
       if (pathOf(cands[i].url) !== headPath) break;
-      urls.push(cands[i].url);
+      raw.push(cands[i].url);
     }
   }
-  return urls;
+  const proxyable = raw.filter(isProxyableBiliUrl);
+  return proxyable.length ? proxyable : raw;
 }
 
 // 回链 ext 按选定流的真实容器显式下发：B 站 DASH 音轨是 ISOBMFF 段
@@ -105,15 +111,20 @@ function extOfStream(s) {
 }
 
 // 选档头下标（resolve 逐候选与 resolveById 共用同一判据——两份口径必
-// 漂移）：播放档优先首个 audio/mp4 通用容器轨作头——flac/杜比档（登录态
-// 才下发）经 audio-proxy 喂 <audio>，Safari 与旧浏览器放不了；下载档
-// 保 'best' 首项（无损优先是归档语义）
+// 漂移）：优先选包含合法可代理回链的档位（跳过全为 :4483 mcdn 节点的档）；
+// 播放档优先首个 audio/mp4 通用容器轨作头，下载档保 'best' 首项
 function pickHeadIdx(cands, purpose) {
   if (purpose !== 'download') {
-    const i = cands.findIndex(c => (c?.mimeType || '').startsWith('audio/mp4'));
-    if (i >= 0) return i;
+    const mp4Proxyable = cands.findIndex(c => (c?.mimeType || '').startsWith('audio/mp4') && isProxyableBiliUrl(c?.url));
+    if (mp4Proxyable >= 0) return mp4Proxyable;
+    const anyProxyable = cands.findIndex(c => isProxyableBiliUrl(c?.url));
+    if (anyProxyable >= 0) return anyProxyable;
+    const mp4Any = cands.findIndex(c => (c?.mimeType || '').startsWith('audio/mp4'));
+    if (mp4Any >= 0) return mp4Any;
+    return 0;
   }
-  return 0;
+  const anyProxyable = cands.findIndex(c => isProxyableBiliUrl(c?.url));
+  return anyProxyable >= 0 ? anyProxyable : 0;
 }
 
 // 下游可对账判据：候选自带正时长——编排层 durationSec>0 时 estMs 直接

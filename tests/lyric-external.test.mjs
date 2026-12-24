@@ -2339,19 +2339,19 @@ test('LYRIC_PROXY 闸死回退：连接级失败剥代理直连重发；abort/�
     assert.equal((await lyricProxy.lyricFetch('https://probe.invalid/x', {})).status, 200);
     assert.equal(calls.length, 2);
 
-    // (e) 黑洞面回退：首发被 3s 拨号探针掐（TimeoutError）而调用方伞无恙
-    // → 视作代理不可达剥代理直连。桩 AbortSignal.timeout 立返已 fired 信号
-    // ——AbortSignal.any 的合成信号外部无法手动掐、真等 3s 太慢，桩 timeout
-    // 源头是让探针面可控的扳手；桩 fetch 抛合成信号的 reason（TimeoutError）
-    // 即 undici 以 signal.reason 拒发的同款形态
-    const realTimeout = AbortSignal.timeout;
-    AbortSignal.timeout = () => AbortSignal.abort(new DOMException('', 'TimeoutError'));
-    try {
+    // (e) 黑洞面回退：ProxyAgent connect.timeout (3s) 产出 UND_ERR_CONNECT_TIMEOUT
+    // 而调用方伞无恙 → 视作代理不可达剥代理直连；同时慢响应头/非连接级 TimeoutError
+    // 不被请求级 3s 探针误杀（防止健康代理下慢 TTFB 静默直连泄露本机 IP）
+    {
       const caller = new AbortController();
       const fbInits = [];
       reset([['', (url, init) => {
         fbInits.push(init);
-        if (init.dispatcher) throw init.signal.reason;
+        if (init.dispatcher) {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+          });
+        }
         return J({ ok: 1 });
       }]]);
       const optsIn = {
@@ -2363,7 +2363,7 @@ test('LYRIC_PROXY 闸死回退：连接级失败剥代理直连重发；abort/�
       assert.equal(probeRes.status, 200);
       assert.equal(fbInits.length, 2);
       assert.ok(fbInits[0].dispatcher instanceof ProxyAgent);   // 首发带池
-      assert.equal(fbInits[0].signal.aborted, true);            // 探针合成信号已掐
+      assert.equal(fbInits[0].signal, caller.signal);          // 不再叠请求级 3s AbortSignal 误杀慢 TTFB
       // 回退跳契约：剥 dispatcher 外 init 与首发逐字节同源——redirect/UA
       // 保留、signal 即首发 opts.signal（回退跳吃同一把伞的剩余额度）
       assert.ok(!('dispatcher' in fbInits[1]));
@@ -2371,19 +2371,21 @@ test('LYRIC_PROXY 闸死回退：连接级失败剥代理直连重发；abort/�
       assert.equal(fbInits[1].headers['User-Agent'], 'probe-ua');
       assert.equal(fbInits[1].signal, caller.signal);
       assert.equal(caller.signal.aborted, false);               // 伞无恙才走回退
-      // 调用方伞先掐 + TimeoutError：探针面即便也 fired，时限方优先——不回退
+      // 调用方伞先掐 + UND_ERR_CONNECT_TIMEOUT：时限方优先——不回退
       const ac2 = new AbortController();
       ac2.abort();
       reset([['', (url, init) => {
-        if (init.dispatcher) throw new DOMException('', 'TimeoutError');
+        if (init.dispatcher) {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+          });
+        }
         return J({ ok: 1 });
       }]]);
       await assert.rejects(
         lyricProxy.lyricFetch('https://probe.invalid/x', { signal: ac2.signal }),
-        (e) => e.name === 'TimeoutError');
+        (e) => e instanceof TypeError);
       assert.equal(calls.length, 1);
-    } finally {
-      AbortSignal.timeout = realTimeout;
     }
     // (d) 代理值换新 → warn 按值生命周期再记一次
     process.env.LYRIC_PROXY = 'http://127.0.0.1:2';

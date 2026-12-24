@@ -41,11 +41,10 @@ seed('../src/server/repositories/lyricAi.js', {
   getVerdict: (vkey) => verdictRows[vkey],
   // upsert 同步刷 verdictRows——后续 getVerdict 必须看见刚落的判定（死簿升级否决依赖此）
   upsertVerdict: (vkey, kind, ok, detail) => { verdictWrites.push({ vkey, kind, ok, detail }); verdictRows[vkey] = { ok }; },
-});
-seed('../src/server/db/client.js', {
-  getDb: () => ({
-    prepare: (sql) => ({ run: (...args) => { delCalls.push({ sql, args }); return { changes: 1 }; } }),
-  }),
+  deleteUnlockVerdicts: (songId, keyPrefix = 'yt_') => {
+    delCalls.push({ songId, keyPrefix, glob: `${String(songId)}@${String(keyPrefix)}*` });
+    return 1;
+  },
 });
 const { resolve, aiRankCandidates, forgetSong } = require('../src/server/services/unlock/bilibili.js');
 
@@ -333,8 +332,9 @@ test('forgetSong：死簿/冷却按曲前缀清 + bv_ 前缀 GLOB 删 verdict', 
   assert.deepEqual(ids(r), ['BVb', 'BVa'], '死候选应押尾');
   forgetSong('b16');
   assert.equal(delCalls.length, 1, 'verdict 删除恰一次');
-  assert.match(delCalls[0].sql, /song_ai_verdict/);
-  assert.deepEqual(delCalls[0].args, ['b16@bv_*'], 'GLOB 前缀 <sid>@bv_*');
+  assert.equal(delCalls[0].songId, 'b16');
+  assert.equal(delCalls[0].keyPrefix, 'bv_');
+  assert.equal(delCalls[0].glob, 'b16@bv_*', 'GLOB 前缀 <sid>@bv_*');
   r = await aiRankCandidates(info, [cand('BVa'), cand('BVb')], null);
   assert.deepEqual(ids(r), ['BVa', 'BVb'], '死簿清后回原序');
 });

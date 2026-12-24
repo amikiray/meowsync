@@ -9,24 +9,22 @@ const { fail } = require('../lib/http-error');
 const { rateLimit } = require('../lib/rate-limit');
 const { callNeteaseApi } = require('../services/netease-api');
 const { aiEnabled, aiModel } = require('../lib/ai');
+const { awaitWithSignal } = require('../lib/stream-resolve-cache');
 
 const app = new Hono();
 
-// 词源相关端点只认网易云数字 id、qq_<songmid>（QQ 曲吃自家权威歌词做词源）
-// 与 EXT_LYRIC_ID_RE 外源词源 id（ytm_/lrclib_/kugou_/netease_——下载链
-// 外源兜底与手绑词的词键；netease_ 数字形在 fetchLyricRaw 内有专属直取
-// 支路，余者先查 song_lyric_manual 绑定行直供、无行落
-// lyric-external.fetchByExtId 反查支路）；bv_/yt_ 轨道 id
-// 仍拒——它们没有可翻译词源，放行只会空耗一次上游调用再 404
-// 20 位上限的 bounded 形与共享无界 NETEASE_ID_RE 语义不同——直接用共享名防遮蔽
-const { NETEASE_ID_BOUNDED_RE, QQ_SONG_ID_RE, EXT_LYRIC_ID_RE, YT_TRACK_ID_RE, isLikelyChineseLyric } = require('../../shared/predicates.js');
-// 严格 extId 形态校验：封堵超长/控制符/路径穿越垃圾串污染 SQLite 缓存
-const EXT_LYRIC_ID_SAFE_RE = /^(?:ytm|lrclib|kugou|netease)_[A-Za-z0-9._-]{1,120}$/;
+const {
+  NETEASE_ID_BOUNDED_RE, QQ_SONG_ID_RE, EXT_LYRIC_ID_RE, EXT_LYRIC_ID_STRICT_RE,
+  YT_TRACK_ID_RE, isLikelyChineseLyric, sanePublishMs,
+} = require('../../shared/predicates.js');
+// 严格外源词源 id 形态：复用共享 EXT_LYRIC_ID_STRICT_RE（同 fetchByExtId 契约，
+// 拒绝带点号等非法尾段避免 lrclib_a.b 误入 7 天 skip:no-lyric 缓存；qq_ 走 QQ_SONG_ID_RE）
+const isValidExtLyricId = (id) => EXT_LYRIC_ID_RE.test(id) && EXT_LYRIC_ID_STRICT_RE.test(id);
 const { neteaseLyricBody } = require('../../shared/lrc.js');
 // 翻译业务层（分块/对半拆/时间闸/净化/复贴/哨兵）收敛在 services/lyric-translate——
 // 本路由只留 CSRF/参数/限流/inflight/缓存行编排
 const {
-  MAX_LYRIC_LINES, NON_LYRIC_RE, translateJobTexts, buildTlyric, markSkip,
+  MAX_LYRIC_LINES, NON_LYRIC_RE, cleanText, translateJobTexts, buildTlyric, markSkip,
 } = require('../services/lyric-translate');
 // 「已是中文语境」跳翻判定收敛在共享层 isLikelyChineseLyric——单看汉字占比
 // 会把高汉字密度的日文词（30-50% 是常态）误判 already-zh 跳翻；假名/谚文
@@ -35,15 +33,6 @@ const {
 // 同 id/vkey 在途去重（值只是完成信号，不载数据——见各路由内注释）
 const inflightTranslate = new Map();
 const inflightVerify = new Map();
-
-// 来源发布日合法性窗（chrono-guard 规格 §3.1 同式——不为 3 行函数建共享
-// 依赖，各消费文件就地实现）：下限 2000-01-01（平台上线前不存在真发布日，
-// 再早必脏）；上限 now+24h 容忍时钟偏差——body 回传的超界/非有限数按
-// 「未注」丢弃，脏数据不进证据面
-const sanePublishMs = (v) => {
-  const ms = Number(v);
-  return Number.isFinite(ms) && ms >= 946684800000 && ms <= Date.now() + 86400e3 ? ms : 0;
-};
 
 // GET /ai/status —— 暴露启用态给前端（模型名可回显；key 绝不出口）
 app.get('/ai/status', (c) => {
@@ -121,7 +110,7 @@ app.post('/ai/lyric-translate', async (c) => {
   if (error) return error;
   const id = String(body.id ?? '');
   if (!NETEASE_ID_BOUNDED_RE.test(id) && !QQ_SONG_ID_RE.test(id)
-    && !EXT_LYRIC_ID_SAFE_RE.test(id)) return fail(c, 400, '非法 songId');
+    && !isValidExtLyricId(id)) return fail(c, 400, '非法 songId');
   const signal = c.req.raw.signal;
 
   // 传裸 aiModel() 给 repo，由 getCachedTranslation 单点拼盐键（避免 model@t1@t1 二次加盐失配）
@@ -140,7 +129,10 @@ app.post('/ai/lyric-translate', async (c) => {
   // 多 waiter 同醒场景循环重查——后醒者看到先醒者的新 gate 继续等，
   // 而不是覆盖它造成并行重复扣费
   while (inflightTranslate.has(id)) {
-    await inflightTranslate.get(id).catch(() => {});
+    try {
+      await awaitWithSignal(inflightTranslate.get(id), signal);
+    } catch { /* 等待失败或断连由下方 signal 闸收敛 */ }
+    if (signal?.aborted) return c.body(null, 499);
     const hit = rowOf();
     if (hit) return c.json({ code: 200, tlyric: hit.tlyric || null, cached: true });
   }
@@ -192,8 +184,9 @@ app.post('/ai/lyric-translate', async (c) => {
     const seenTexts = new Set();
     const jobs = [];
     for (const l of lines) {
-      // 输入侧限长与输出侧 500 对齐——巨型 UGC 行整行进 prompt 不经济
-      if (NON_LYRIC_RE.test(l.text) || l.text.length > 500 || seenTexts.has(l.text)) continue;
+      // 输入侧限长与输出侧 500 对齐；同时过滤剥完 [...] 后为空的纯括号注释行
+      // （否则译后被 cleanText 过滤致 translated.size 永远小于 jobs.length）
+      if (NON_LYRIC_RE.test(l.text) || l.text.length > 500 || !cleanText(l.text) || seenTexts.has(l.text)) continue;
       seenTexts.add(l.text);
       jobs.push({ text: l.text });
     }
@@ -203,12 +196,12 @@ app.post('/ai/lyric-translate', async (c) => {
       return c.json({ code: 200, tlyric: null, skipped: 'no-translatable' });
     }
     // 逐块打 AI + 对半拆自愈 + 单调时间闸收敛在 services/lyric-translate
-    const { aborted, translated } = await translateJobTexts(jobs, { signal });
+    const { aborted, complete, translated } = await translateJobTexts(jobs, { signal });
     if (aborted || signal?.aborted) return c.body(null, 499);
     if (!translated.size) return fail(c, 502, 'AI 未返回有效翻译');
     const result = buildTlyric({ lrc, lines, translated });
-    // 截断产出永不写库：只在去重文本全覆盖时落库（Prompt 已要求不可译行保留原文不省略键）
-    if (translated.size === jobs.length) {
+    // 仅在全部块达到完整覆写门槛且未超时截断时落库（允许个别拟声词省略，不再重复扣费）
+    if (complete) {
       lyricAiRepo.upsertTranslation(id, result, lyricAiRepo.translationModelKey(aiModel()));
     }
     return c.json({ code: 200, tlyric: result, lines: translated.size, total: lines.length, source: 'ai' });
@@ -237,7 +230,7 @@ app.post('/ai/lyric-verify', async (c) => {
   if (error) return error;
   const id = String(body.id ?? '');
   // 外源词源 id 同收——严格格式闸防超长垃圾串写入 verdict 缓存
-  if (!NETEASE_ID_BOUNDED_RE.test(id) && !EXT_LYRIC_ID_SAFE_RE.test(id)) return fail(c, 400, '非法 songId');
+  if (!NETEASE_ID_BOUNDED_RE.test(id) && !isValidExtLyricId(id)) return fail(c, 400, '非法 songId');
   const sourceTitle = String(body.sourceTitle || '').trim();
   const sourceAuthor = String(body.sourceAuthor || '').trim();
   if (!sourceTitle) return fail(c, 400, '缺少 sourceTitle');
@@ -312,13 +305,17 @@ app.post('/ai/lyric-verify', async (c) => {
 
   // 同 vkey 在途判定去重（与 translate 同款门）
   while (inflightVerify.has(vkey)) {
-    await inflightVerify.get(vkey).catch(() => {});
+    try {
+      await awaitWithSignal(inflightVerify.get(vkey), signal);
+    } catch { /* 等待失败或断连由下方 signal 闸收敛 */ }
+    if (signal?.aborted) return c.body(null, 499);
     const hit = verdictOf();
     if (hit) {
       // 跟从者命中与缓存早退同口径过署名闸重检——并发同 vkey/异 trackId
       // 携异声明撞同键时，首判落的放行不许绕过闸直透（重检故障同
       // fail-soft 口径透出 hit 判定）
       const ok = await recheckCreditGate(!!hit.ok);
+      if (signal?.aborted) return c.body(null, 499);
       if (hit.ok && !ok) return c.json({ code: 200, ok: false });
       return c.json({ code: 200, ok, cached: true });
     }

@@ -4,10 +4,10 @@
 // POST 校验 Origin（cookie 会话的 CSRF 纵深——SameSite=Lax 之外的兜底）。
 const { Hono } = require('hono');
 const { getCookie, setCookie, deleteCookie } = require('hono/cookie');
-const { fail } = require('../lib/http-error');
+const { fail, handleError } = require('../lib/http-error');
 const { parseJsonBody } = require('../lib/validate');
 const { authCredentialsBody } = require('../../shared/contracts.js');
-const { rateLimit, rateLimitByKey, refundByKey } = require('../lib/rate-limit');
+const { rateLimit, rateLimitByKey, isRateLimitedByKey, refundByKey } = require('../lib/rate-limit');
 const { tokenMatches } = require('../lib/token-eq');
 const { effectiveProto, clientIp } = require('../lib/env');
 const { basePath } = require('../lib/base-path');
@@ -16,9 +16,6 @@ const { getDb } = require('../db/client');
 // authGate 的写请求 Origin 校验不会覆盖 /auth/*，必须各自显式调用；
 // COOKIE_NAME 同源复用防两处字面量漂移
 const { csrfOriginOk, COOKIE_NAME } = require('../lib/auth-gate');
-// 登出吊销钩子：收掉挂在被删会话上的遥控 WS（remote 持连接集——
-// 单向依赖 routes→ws，remote.js 不回引 routes，无环）
-const { revokeConnections } = require('../ws/remote');
 const usersRepo = require('../repositories/users');
 const sessionsRepo = require('../repositories/sessions');
 const { hashPassword, verifyPassword, needsRehash, getDummyHash, argon2Available } = require('../lib/password');
@@ -92,9 +89,12 @@ app.post('/auth/setup', async (c) => {
       if (usersRepo.countUsers() > 0) return null;
       return usersRepo.createUser(body.username.trim(), passwordHash, 'admin');
     })();
-  } catch {
-    // UNIQUE 冲突——并发 setup 的负方
-    return fail(c, 409, '管理员已存在，请直接登录');
+  } catch (err) {
+    // 仅 UNIQUE 冲突按并发 setup 负方 409；其余 DB 故障（磁盘满/只读/IO 错）交 handleError 留痕
+    if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE' || /UNIQUE/i.test(err?.message || '')) {
+      return fail(c, 409, '管理员已存在，请直接登录');
+    }
+    return handleError(c, err, '[auth/setup]');
   }
   if (!user) {
     return fail(c, 409, '管理员已存在，请直接登录');
@@ -123,6 +123,12 @@ app.post('/auth/login', async (c) => {
   const acctKey = `auth-login:acct:${ip}:${normUser}`;
   const globalAcctKey = `auth-login:global-acct:${normUser}`;
   if (!rateLimitByKey(`auth-login:ip:${ip}`, 20, 10 * 60 * 1000)) {
+    return fail(c, 429, '尝试太频繁，请 10 分钟后再试');
+  }
+  // 跨 IP 全局账号桶前置预检：分布式换 IP 喷满 60 次失败后立即挡在 KDF 前，
+  // 阻止无上限 Argon2id/scrypt CPU/RAM 耗尽与分布式撞库（单 IP 8 次失败的
+  // acctKey 仍留给下方失败路径，不因本 IP 偶发输错锁死正确密码）
+  if (isRateLimitedByKey(globalAcctKey, 60, 10 * 60 * 1000)) {
     return fail(c, 429, '尝试太频繁，请 10 分钟后再试');
   }
   const user = usersRepo.findAuthByUsername(body.username.trim());
@@ -173,10 +179,8 @@ app.post('/auth/logout', (c) => {
   }
   const raw = getCookie(c, COOKIE_NAME);
   if (raw) {
+    // deleteSession 通过 sessionsRepo.onRevoke 统一回收挂在该会话上的 WS 与 SSE 连接
     sessionsRepo.deleteSession(raw);
-    // 同步收掉挂在该会话上的遥控 WS——WS 不吃 HTTP 401 语义，不主动收
-    // 会挂着死会话继续收广播/发控制指令（本端重连时握手自然撞 401 收束）
-    revokeConnections({ tokenId: sessionsRepo.tokenId(raw) });
   }
   deleteCookie(c, COOKIE_NAME, { path: cookiePath() });
   c.header('Cache-Control', 'no-store');

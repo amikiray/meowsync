@@ -254,7 +254,7 @@ const pathPresent = (p) => {
 const INTACT_CACHE_TTL_MS = 3000;
 const intactCache = new Map(); // taskId -> { fp, result, at }
 const intactFingerprint = (task) =>
-  `${task.downloadAudio ? 1 : 0}|${task.audioPath}|${task.lyricsPath}|${task.coverPath}|${task.videoPath}`;
+  `${task.downloadAudio ? 1 : 0}|${task.audioPath}|${task.lyricsPath}|${task.coverPath}|${task.videoPath}|${task.updatedAt || ''}|${task.completedAt || ''}`;
 
 function taskFilesIntact(task) {
   if (!task || task.status !== 'completed') return false;

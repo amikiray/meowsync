@@ -16,6 +16,7 @@ const { callNeteaseApi } = require('../services/netease-api');
 const {
   NETEASE_ID_BOUNDED_RE, QQ_SONG_ID_RE, FILE_TRACK_ID_RE,
 } = require('../../shared/predicates.js');
+const { awaitWithSignal } = require('../lib/stream-resolve-cache');
 
 const app = new Hono();
 
@@ -161,7 +162,11 @@ app.post('/lyric-align', async (c) => {
     .update(lines.join('\n'))
     .digest('hex').slice(0, 16);
   while (inflightAlign.has(key)) {
-    const shared = await inflightAlign.get(key);
+    let shared = null;
+    try {
+      shared = await awaitWithSignal(inflightAlign.get(key), signal);
+    } catch { /* 等待取消由下方 signal 闸收敛 */ }
+    if (signal?.aborted) return c.body(null, 499);
     if (shared) return c.json(shared);
     // 首个失败：循环重查——若有新 gate 搭上它的车，否则自行抢 gate
   }

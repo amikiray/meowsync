@@ -3,30 +3,10 @@
 // 替代 unm provider/pyncmd.js——原版即 ~30 行单请求，无保留库的必要。
 // 注意这是第三方服务：回链属「攻击者可影响数据」，调用方的
 // normalizeOutboundUrl + resolvesToPublicIp + 时长对账必须全套生效
+const { readJsonCapped: readJsonCappedShared } = require('../../lib/http-body');
 const PYN_TIMEOUT_MS = 15000;
-// 第三方 API 无合法跳转语义——redirect:'manual' 把 3xx 显式露给上层
-// （res.ok=false → 「源失败换下一源」），不裸 follow 到被劫持的落点。
-// 响应体量闸 2MB：{url,br,size} 合理上限远低于此——上游异常/被劫持回
-// 大体积响应时不让它整坨进内存（lyric-external.js readJsonCapped 同款；
-// 那边未导出故本地留一份最小实现）。无 stream 面（测试桩）退 res.json()
 const PYN_MAX_BODY_BYTES = 2 * 1024 * 1024;
-async function readJsonCapped(res) {
-  const reader = res.body?.getReader?.();
-  if (!reader) return res.json();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value?.byteLength || 0;
-    if (size > PYN_MAX_BODY_BYTES) {
-      try { await reader.cancel(); } catch { /* 拒收尽力而为 */ }
-      throw new Error('pyncmd 响应体超限');
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8'));
-}
+const readJsonCapped = (res) => readJsonCappedShared(res, PYN_MAX_BODY_BYTES, 'pyncmd 响应体超限');
 
 /**
  * @param {{id: number|string}} info

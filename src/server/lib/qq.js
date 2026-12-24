@@ -398,6 +398,8 @@ async function pickStreamUrlInner(mid, { mediaMid = '', ladder = PLAY_LADDER, si
 // 共享 promise 不吃调用方 signal——首调用方断连不该让搭车者陪绑
 // （unlock.js inflightRank 同款先例）；fcg 内部超时已是链内自净上限，
 // 各等待方 await 后用自己的 signal 决定吃不吃结果
+const { awaitWithSignal } = require('./stream-resolve-cache');
+
 const pickStreamInflight = new Map();
 async function pickStreamUrl(mid, { mediaMid = '', ladder = PLAY_LADDER, signal } = {}) {
   // 已 abort 的调用方不该再启动上游扇出（post-await 检查管「在途断连」，
@@ -410,7 +412,7 @@ async function pickStreamUrl(mid, { mediaMid = '', ladder = PLAY_LADDER, signal 
       .finally(() => pickStreamInflight.delete(key));
     pickStreamInflight.set(key, gate);
   }
-  const hit = await gate;
+  const hit = await awaitWithSignal(gate, signal);
   if (signal?.aborted) throw new Error('aborted');
   return hit;
 }
@@ -623,11 +625,17 @@ async function getLyric(mid, extraSignal) {
   // body 缺席（非 JSON/空体）无业务码可读——与传输层错误同归（bizCode
   // 留 undefined），不当「确定无词」固化
   if (body == null) throw new Error('qq 歌词响应体为空');
-  if (body.code !== 0 && body.retcode !== 0) {
+  // QQ fcg_query_lyric_new 常规失败包壳 retcode=0 而业务 code!=0（如 -1000/-1901）；
+  // 任一字段显式非 0（或二者皆非 0）均视为失败并附 bizCode，避免将限流/鉴权/无词误判成
+  // 正常空词污染下游 10min/7d 缓存
+  const badCode = (body.code !== undefined && body.code !== 0)
+    ? body.code
+    : (body.retcode !== undefined && body.retcode !== 0 ? body.retcode : null);
+  if (badCode !== null || (body.code !== 0 && body.retcode !== 0)) {
     // 业务码（-1901/-1301 无词等）打标——下载链据此映射 NO_LYRICS 判缺词跳过，
     // 传输层错误照旧抛走重试
-    const err = new Error(`qq 歌词 code=${body.code ?? body.retcode}`);
-    err.bizCode = body.code ?? body.retcode;
+    const err = new Error(`qq 歌词 code=${badCode ?? body.code ?? body.retcode}`);
+    err.bizCode = badCode ?? body.code ?? body.retcode;
     throw err;
   }
   // Buffer.from(base64) 对畸形输入不抛错（非法字符静默跳过）——

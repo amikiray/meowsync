@@ -5,16 +5,25 @@
 // 'local' 桶
 const { clientIp } = require('./env');
 const rateBuckets = new Map();
-// rateLimitByKey 走独立 Map：与 IP 桶共用一张表时，灌满 5000 触发清扫/全清
-// 会把分钟级登录桶（key 存活窗口不同）提前抹掉——攻击者能用垃圾 key 灌桶
-// 把 per-account 爆破限额冲回零。两张表互不清对方
-const keyBuckets = new Map();
 
 // 满容策略（两表共用语义）：先按各表窗口扫过期键，仍超上限则拒绝为新 key
 // 建桶——灌桶方的每个新 key 都被拒（自食其果），存量桶的限流语义不受洪泛
 // 影响。绝不能用「逐最旧 key」：Map 插入序下受害者桶（先插入）比攻击者的
 // 新鲜 key 先被逐——洪泛反而成了洗限流计数的工具
 const MAX_BUCKETS = 5000;
+
+// 只读预检：不消耗额度、不建新桶——用于令牌/全局账号等失败记账桶在昂贵校验
+// 或 tokenMatches 前先拦已被锁的源，防止单 IP/分布式无限试探回 200 绕过限流
+function isRateLimitedForIp(key, ip, limit) {
+  const hits = rateBuckets.get(`${key}:${ip}`);
+  if (!hits || hits.length < limit) return false;
+  const now = Date.now();
+  return hits.filter(t => now - t < 60000).length >= limit;
+}
+
+function isRateLimited(c, key, limit) {
+  return isRateLimitedForIp(key, clientIp(c), limit);
+}
 
 // 纯函数核心（key+IP → 滑动窗判定）：HTTP 经 rateLimit 包装走 Hono ctx；
 // WS upgrade 没有 ctx，remote.js 用 clientIpFromHeaders 取 IP 后直调本函数——
@@ -40,17 +49,27 @@ function rateLimit(c, key, limit) {
 }
 
 // 按命名空间隔离的按键限流表：避免随机用户名（auth-login:acct:*）灌满 5000 槽后
-// 把合法新 IP 的登录桶（auth-login:ip:*）一并满容拒新锁死 10 分钟
+// 把合法新 IP 的登录桶（auth-login:ip:*）一并满容拒新锁死 10 分钟。
+// 仅 3+ 段复合键（如 auth-login:ip:<v>）取前两段作命名空间；2 段键（feature:<v>）
+// 取首段，防任意动态 2 段键无限膨胀 namespacedKeyBuckets 绕过 MAX_BUCKETS
 const namespacedKeyBuckets = new Map();
 function getKeyBucketMap(key) {
   const parts = String(key).split(':');
-  const ns = parts.length >= 2 ? `${parts[0]}:${parts[1]}` : parts[0];
+  const ns = parts.length >= 3 ? `${parts[0]}:${parts[1]}` : parts[0];
   let map = namespacedKeyBuckets.get(ns);
   if (!map) {
     map = new Map();
     namespacedKeyBuckets.set(ns, map);
   }
   return map;
+}
+
+function isRateLimitedByKey(key, limit, windowMs = 60000) {
+  const map = getKeyBucketMap(key);
+  const entry = map.get(key);
+  if (!entry || entry.hits.length < limit) return false;
+  const now = Date.now();
+  return entry.hits.filter(t => now - t < windowMs).length >= limit;
 }
 
 // 不带 IP 的按键限流：登录接口的 per-account 桶——防「换 IP 轮喷同一账号」
@@ -84,4 +103,7 @@ function refundByKey(key) {
   entry.hits.pop();
 }
 
-module.exports = { rateLimit, rateLimitForIp, rateLimitByKey, refundByKey };
+module.exports = {
+  rateLimit, rateLimitForIp, rateLimitByKey, refundByKey,
+  isRateLimited, isRateLimitedForIp, isRateLimitedByKey,
+};

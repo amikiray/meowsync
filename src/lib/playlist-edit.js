@@ -1,17 +1,45 @@
-// 用户自建空白本地单（createLocalPlaylist 的 id 形状）才能改名和封面。
-// 产品政策留在本文件，不进 src/shared/predicates.js。
+// 歌单编辑策略与展示规则。产品政策留在本文件，不进 src/shared/predicates.js。
 import { songCoverUrl } from './song.js'
 import { isImgProxyHost } from '../shared/img-proxy-hosts.js'
-import { QQ_SONG_ID_RE, BV_TRACK_ID_RE, YT_TRACK_ID_RE } from '../shared/predicates.js'
+import {
+  QQ_SONG_ID_RE, BV_TRACK_ID_RE, YT_TRACK_ID_RE,
+  NETEASE_ID_BOUNDED_RE, parseProviderShellId,
+} from '../shared/predicates.js'
 
-const EDITABLE_LOCAL_PLAYLIST_ID_RE = /^local_pl_\d+$/
+// 用户自建空白本地单（createLocalPlaylist 的 id 形状）：无上游封面，默认跟随第一首。
+const BLANK_LOCAL_PLAYLIST_ID_RE = /^local_pl_\d+$/
+// 分享链导入的 mix 歌单（importMixPlaylist 的 fnv-1a32 壳 id）。
+const MIX_PLAYLIST_ID_RE = /^local_pl_mix_[0-9a-z]+$/
 // 本站 file_ 封面工件。pathname 可以是 /downloads/songs/file_…/file，
-// 也可以在前面加一段非空部署前缀（生产 BASE_URL=/music/ → /music/downloads/…）。
+// 也可以在前面加一段或多段非空部署前缀（生产 BASE_URL=/music/ 或 /app/music/）。
 // 相对路径与带开发端口的绝对地址都认；kind 必须是 cover。主机不收紧。
-const FILE_COVER_PATH_RE = /^(?:\/[^/]+)?\/downloads\/songs\/file_[0-9a-z]{8,40}\/file$/
+const FILE_COVER_PATH_RE = /^(?:\/[^/]+)*\/downloads\/songs\/(file_[0-9a-z]{8,40})\/file$/
 
-export function isEditableLocalPlaylistId(id) {
-  return EDITABLE_LOCAL_PLAYLIST_ID_RE.test(String(id ?? ''))
+const COVER_UPLOAD_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
+export const COVER_UPLOAD_MAX_BYTES = 32 * 1024 * 1024
+
+export function isBlankLocalPlaylistId(id) {
+  return BLANK_LOCAL_PLAYLIST_ID_RE.test(String(id ?? ''))
+}
+
+// 允许编辑名称与封面的歌单：自建空白单 / QQ·B站·YouTube 导入单 / mix 分享导入单 / 网易云数值单。
+// 临时播放上下文（single_song_* / saved_queue_*）与服务端上传锚点（local_uploads）拒编辑。
+export function isEditablePlaylistId(id) {
+  const s = String(id ?? '')
+  return BLANK_LOCAL_PLAYLIST_ID_RE.test(s)
+    || parseProviderShellId(s) !== null
+    || MIX_PLAYLIST_ID_RE.test(s)
+    || (NETEASE_ID_BOUNDED_RE.test(s) && !/^0+$/.test(s))
+}
+
+export function validateCoverUploadFile(file) {
+  if (!file || typeof file !== 'object') return { ok: false, reason: 'empty' }
+  const name = String(file.name || '')
+  const ext = (name.match(/\.([0-9A-Za-z]{1,8})$/)?.[1] || '').toLowerCase()
+  if (!COVER_UPLOAD_EXTS.has(ext)) return { ok: false, reason: 'bad-ext' }
+  if (Number(file.size) <= 0) return { ok: false, reason: 'empty' }
+  if (Number(file.size) > COVER_UPLOAD_MAX_BYTES) return { ok: false, reason: 'too-large' }
+  return { ok: true, ext }
 }
 
 // 与 createLocalPlaylist 同一表达式：trim 后按码点截到 40
@@ -45,6 +73,23 @@ function isLocalFileCover(parsed) {
   return FILE_COVER_PATH_RE.test(parsed.pathname)
     && parsed.searchParams.get('kind') === 'cover'
     && parsed.searchParams.get('playlistId') === 'local_uploads'
+}
+
+// 从歌单封面 URL 提取本地上传封面工件的 file_* songId（非合法本地封面工件返回 null）：
+// 供删除歌单/更换封面自动回收孤儿文件，以及 fileTrackRefCount 计入封面引用防删曲误伤
+export function extractFileCoverSongId(raw) {
+  if (typeof raw !== 'string') return null
+  const url = raw.trim()
+  if (!url || /[\s\\]/.test(url) || url.startsWith('//')) return null
+  const parsed = parseCoverInput(url)
+  if (!parsed) return null
+  const { relative, parsed: u } = parsed
+  if (relative && u.host !== 'cover-parse.invalid') return null
+  if (!relative && u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  if (u.username || u.password) return null
+  if (!isLocalFileCover(u)) return null
+  const m = FILE_COVER_PATH_RE.exec(u.pathname)
+  return m ? m[1] : null
 }
 
 // 绝对地址存规范形。URL 解析器会把协议和主机收成小写，但原串还是 HTTP://
@@ -113,11 +158,11 @@ function nonemptyCover(value) {
   return typeof value === 'string' && value !== '' ? value : ''
 }
 
-// 自建单（local_pl_ + 纯数字）且没有手动封面时，展示跟 tracks[0]。
+// 自建空白单（local_pl_ + 纯数字）且没有手动封面时，展示跟 tracks[0]。
 // 不往后找有图的曲，也不读库里的 coverImgUrl——旧的自动封面不算手动封面。
-// 其余歌单用 coverImgUrl，空了再用 picUrl；都没有就是空串（音符占位）。
+// 其余歌单（外部导入/远端单等）用 coverImgUrl，空了再用 picUrl；都没有就是空串（音符占位）。
 export function playlistDisplayCover(playlist) {
-  if (isEditableLocalPlaylistId(playlist?.id) && playlist?.coverCustom !== true) {
+  if (isBlankLocalPlaylistId(playlist?.id) && playlist?.coverCustom !== true) {
     return songCoverUrl(playlist?.tracks?.[0]) || ''
   }
   return nonemptyCover(playlist?.coverImgUrl) || nonemptyCover(playlist?.picUrl)

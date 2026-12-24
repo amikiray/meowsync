@@ -1,11 +1,12 @@
 const http = require('http');
 const https = require('https');
 const { resolvesToPublicIp, normalizeOutboundUrl, makeGuardedLookup, isProxyAllowedHost } = require('../lib/net-guard');
+const { isYoutubeHost, ytDispatcher } = require('../lib/yt-proxy');
 const streamVault = require('../lib/stream-vault');
 // 外发回链必须拼回部署前缀——entryFetch 剥前缀后 app 按根路径工作，
 // 裸 /audio-proxy/t/… 在 BASE_PATH 子目录部署下回客户端即 404
 const { withBasePath } = require('../lib/base-path');
-const { aiEnabled, askAiJson } = require('../lib/ai');
+const { aiEnabled, askAiJson, aiModel } = require('../lib/ai');
 const { callNeteaseApi, apiModules } = require('./netease');
 const { PROVIDERS, PLAYBACK_SOURCES, DOWNLOAD_SOURCES } = require('./unlock');
 // 源级熔断健康闸——独立路径而非 ./unlock 解构：既有测试对 index.js 的
@@ -204,7 +205,7 @@ async function aiUnlockInfoInner(songRow, signal) {
 }
 
 async function aiUnlockInfo(songRow, signal) {
-  const key = String(songRow.id);
+  const key = `${songRow.id}|${aiModel() || ''}`;
   const hit = unlockInfoCache.get(key);
   if (hit) {
     const ttl = hit.data ? UNLOCK_INFO_TTL_MS : UNLOCK_INFO_NEG_TTL_MS;
@@ -613,7 +614,11 @@ async function resolveTrackUnlock(trackId, {
         for (const u of rawUrls) {
           const chk = typeof u === 'string' && u ? normalizeOutboundUrl(u) : null;
           if (!chk?.ok) continue;
-          if (!(await resolvesToPublicIp(chk.url.hostname))) continue;
+          // YT_PROXY 在位时 googlevideo 经代理出口（Clash TUN fake-IP 198.18.0.0/15
+          // 或本地 DNS 污染下本机 DNS 解析会误杀全部 YouTube 解锁，与 proxy.js /
+          // img-proxy.js / download-io.js 同口径豁免本地公网 IP 校验）
+          const skipDns = isYoutubeHost(chk.url.hostname) && Boolean(ytDispatcher());
+          if (!skipDns && !(await resolvesToPublicIp(chk.url.hostname))) continue;
           if (!checked) checked = chk;
           urls.push(chk.url.toString());
         }
@@ -847,8 +852,9 @@ function forgetSongUnlock(songId) {
   const suffix = `|${id}`;
   for (const k of [...unlockCache.keys()]) if (k.endsWith(suffix)) unlockCache.delete(k);
   for (const k of [...unlockInflight.keys()]) if (k.endsWith(suffix)) unlockInflight.delete(k);
-  unlockInfoCache.delete(id);
-  unlockInfoInflight.delete(id);
+  const infoPrefix = `${id}|`;
+  for (const k of [...unlockInfoCache.keys()]) if (k === id || k.startsWith(infoPrefix)) unlockInfoCache.delete(k);
+  for (const k of [...unlockInfoInflight.keys()]) if (k === id || k.startsWith(infoPrefix)) unlockInfoInflight.delete(k);
   for (const p of Object.values(PROVIDERS)) {
     try { p?.forgetSong?.(id); } catch (e) {
       console.warn(`[unlock] forgetSong(${id}) 清理失败:`, e?.message || e);

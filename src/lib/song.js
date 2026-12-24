@@ -105,11 +105,17 @@ export function proxiedCoverUrl(url) {
   // 幂等：已代理形逐字节原样——宿主闸后只认相对形与本服务前缀绝对形
   if (isProxiedImgParsed(probe, s, base)) return s
   if (base && s.startsWith(base + '/')) return s                     // 本服务工件（file_ 封面等）
-  // 相对 URL（同源 '/...' 或裸相对 'covers/x.jpg'）：用 WHATWG probe 的宿主
+// 相对 URL（同源 '/...' 或裸相对 'covers/x.jpg'）：用 WHATWG probe 的宿主
   // 等价判定而非手写前缀——'/\\t/evil.com' 在浏览器会被剥除 \\t 后升格成外联，
-  // 含反斜杠或控制空白的串一律 fail-closed 归 ''
+  // 含反斜杠或控制空白的串一律 fail-closed 归 ''。
+  // 跨端同步的相对形本地封面工件（/downloads/songs/file_…/file?…）：在开发分端口
+  // 或显式 VITE_API_BASE_URL 环境下补挂 base，使无 origin 相对路径既可跨设备同步又能直连 API
   if (probe.host === IMG_REF_BASE.host && probe.protocol === IMG_REF_BASE.protocol) {
-    return /[\t\r\n\\]/.test(s) ? '' : s
+    if (/[\t\r\n\\]/.test(s)) return ''
+    if (base && s.startsWith('/downloads/songs/file_') && !s.startsWith(base + '/')) {
+      return `${base}${s}`
+    }
+    return s
   }
   // '//host/x' 协议相对引用恒指外联宿主——不再升格白名单，与异 scheme 同拒
   if (s.startsWith('//')) return ''
@@ -152,44 +158,48 @@ const qqCoverBucket = (px) => QQ_COVER_SIZE_BUCKETS.find(b => b >= px)
 // 放行（服务端 file 端点无缩放通道，量也小）。改写产物再经 proxiedCoverUrl
 // 包装——先改写后包装是契约：内嵌进 /img-proxy?url= 的必须是缩放形 URL
 export function coverSizeUrl(url, px = 96) {
-  const s = String(url || '')
+  const s = String(url || '').trim()
   if (!s) return ''
   // 防腐化闸前置：已代理形原样返回——否则 hdslb @WxH 会拼到代理 path 上、
   // 126 param 改写会啃 url= 编码内的明文域名片段，双包装同理拦截
   if (isProxiedImgUrl(s)) return s
-  let sized = s
+  // 剥离 #hash 后再按各站语法改写，避免 ?param= 或 @WxH 被拼进 fragment 内部破坏 URL
+  const hashIdx = s.indexOf('#')
+  const basePart = hashIdx === -1 ? s : s.slice(0, hashIdx)
+  const hashPart = hashIdx === -1 ? '' : s.slice(hashIdx)
+  let sized = basePart
   // 网易云 p*.music.126.net：?param={w}y{h} 服务端裁剪缩放；
   // 上游偶发已带 param 的 URL——重复键是 first-wins 未定义，改写其值而非追加
-  if (/music\.126\.net/i.test(s)) {
-    sized = /[?&]param=\d+y\d+/i.test(s)
-      ? s.replace(/([?&]param=)\d+y\d+/i, `$1${px}y${px}`)
-      : `${s}${s.includes('?') ? '&' : '?'}param=${px}y${px}`
+  if (/music\.126\.net/i.test(basePart)) {
+    sized = /[?&]param=\d+y\d+/i.test(basePart)
+      ? basePart.replace(/([?&]param=)\d+y\d+/i, `$1${px}y${px}`)
+      : `${basePart}${basePart.includes('?') ? '&' : '?'}param=${px}y${px}`
   }
   // B站 i*.hdslb.com：@ 后缀挂在 path 尾（在 query 之前），_1c 居中裁方；
   // .jpg 服务端转码兜底——裸 .webp 在老内核（pre-Big-Sur Safari）直接白图
-  else if (/hdslb\.com/i.test(s)) {
-    if (!/@\d+w_/.test(s)) {
-      const qi = s.indexOf('?')
-      const path = qi === -1 ? s : s.slice(0, qi)
-      sized = `${path}@${px}w_${px}h_1c.jpg${qi === -1 ? '' : s.slice(qi)}`
+  else if (/hdslb\.com/i.test(basePart)) {
+    if (!/@\d+w_/.test(basePart)) {
+      const qi = basePart.indexOf('?')
+      const p = qi === -1 ? basePart : basePart.slice(0, qi)
+      sized = `${p}@${px}w_${px}h_1c.jpg${qi === -1 ? '' : basePart.slice(qi)}`
     }
   }
-  // YouTube i.ytimg.com：default/mq/hq/maxres 是固定档位名，降档到 mq
-  else if (/i\.ytimg\.com/i.test(s)) {
-    sized = s.replace(/(?:maxres|sd|hq)default/i, 'mqdefault')
+  // YouTube i.ytimg.com / i1..i9.ytimg.com：default/mq/hq/maxres 是固定档位名，降档到 mq
+  else if (/i\d?\.ytimg\.com/i.test(basePart)) {
+    sized = basePart.replace(/(?:maxres|sd|hq)default/i, 'mqdefault')
   }
   // QQ y.gtimg.cn：T002R{w}x{h} 尺寸嵌在路径段（p.qpic.cn 无公开缩放通道，
   // 不改写但仍在图床白名单——下游 proxiedCoverUrl 照样给它包代理）。
   // 尺寸值不可任意直写——上游只认 QQ_COVER_SIZE_BUCKETS 离散桶，其余值
   // 404，故 px 先吸附成桶值再落令牌（负值同归最小桶 68；NaN 经 find
   // 全不中、?? 兜底钳到最大桶 800——任意垃圾入参都产合法桶值）
-  else if (/y\.gtimg\.cn/i.test(s)) {
-    if (/T002R\d+x\d+/i.test(s)) {
+  else if (/y\.gtimg\.cn/i.test(basePart)) {
+    if (/T002R\d+x\d+/i.test(basePart)) {
       const bucket = qqCoverBucket(px)
-      sized = s.replace(/T002R\d+x\d+/i, `T002R${bucket}x${bucket}`)
+      sized = basePart.replace(/T002R\d+x\d+/i, `T002R${bucket}x${bucket}`)
     }
   }
-  return proxiedCoverUrl(sized)
+  return proxiedCoverUrl(`${sized}${hashPart}`)
 }
 
 /** 曲封面缩略图：songCoverUrl + coverSizeUrl 的合成，列表行/小卡统一走它 */

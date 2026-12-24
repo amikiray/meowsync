@@ -29,9 +29,9 @@ export function resolveApiBaseUrl() {
   // protocol 也无法复用，只能退回 http://localhost:端口
   const pageIsHttp = /^https?:$/.test(window.location.protocol)
   const devFallback = () => {
-    // https 页面配 http API 会被混合内容拦截——devFallback 分支也要告警
+    // https 页面配 http API 会被混合内容拦截——仅当实际落到 http:// 时告警
     const base = `${pageIsHttp ? window.location.protocol : 'http:'}//${window.location.hostname || 'localhost'}:${fallbackPort}`
-    if (window.location.protocol === 'https:') {
+    if (window.location.protocol === 'https:' && base.startsWith('http://')) {
       console.warn('[api] 页面为 HTTPS，推断的 API 地址是 HTTP，浏览器将拦截混合内容请求:', base)
     }
     return base

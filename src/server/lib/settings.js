@@ -59,7 +59,7 @@ function normalizeOverride(key, raw) {
     return { error: `${key} 含非 ASCII 字符——本字段只能纯 ASCII` };
   }
   const normed = def.norm ? def.norm(v) : v;
-  if (key === 'ai_timeout_ms' && !/^\d+$/.test(normed)) {
+  if (key === 'ai_timeout_ms' && (!/^\d+$/.test(normed) || Number(normed) <= 0)) {
     return { error: 'ai_timeout_ms 须为正整数毫秒' };
   }
   // 写时验 scheme——javascript:/file: 类值落库后 aiEnabled 照亮、

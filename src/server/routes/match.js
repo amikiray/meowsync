@@ -7,6 +7,7 @@ const { readJsonBody } = require('../lib/http-body');
 const { callNeteaseApi } = require('../services/netease-api');
 const { aiEnabled, aiModel } = require('../lib/ai');
 const songMatchRepo = require('../repositories/songMatch');
+const { NETEASE_ID_BOUNDED_RE, sanePublishMs } = require('../../shared/predicates.js');
 
 const app = new Hono();
 
@@ -31,15 +32,6 @@ const TRACK_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const strList = (v, count, max) => (Array.isArray(v) ? v : [])
   .map(x => str(x, max)).filter(Boolean).slice(0, count);
-
-// 来源侧日期合法性窗（规格要求各文件就地实现同一公式）：
-//   下限 2000-01-01（YT 2005/B 站 2009 上线前不存在真发布日，再早必脏）；
-//   上限 now+24h（容忍时钟偏差；真实未来首播/预售超出此界按未知处理——
-//   发布日尚在未来极罕见的视频此刻也播不了，损失可忽略）
-const sanePublishMs = (v) => {
-  const ms = Number(v);
-  return Number.isFinite(ms) && ms >= 946684800000 && ms <= Date.now() + 86400e3 ? ms : 0;
-};
 
 app.get('/match/state', async (c) => {
   // 只读也要限流：客户端每轨首播都会问，裸奔可被批量轨道 id 刷成
@@ -108,9 +100,12 @@ app.post('/match/retry', async (c) => {
   const candidates = [...new Set(strList(body?.candidates, 5, 200))];
   const durationSec = Number.isFinite(body?.durationSec)
     ? Math.min(Math.max(body.durationSec, 0), 86400) : 0;
+  // 仅放行合法网易云数值 id（防超长任意字符串经 excludeIds 写入 SQLite vetoed_json）
   const excludeIds = (Array.isArray(body?.excludeIds) ? body.excludeIds : [])
     .filter(x => ['string', 'number'].includes(typeof x))
-    .slice(0, 50).map(String);
+    .map(x => String(x).trim())
+    .filter(x => NETEASE_ID_BOUNDED_RE.test(x))
+    .slice(0, 50);
   // 源媒体发布日（epoch ms，可选）：客户端拿持久化 provider 字段回喂——
   // 重建 sourceInfo 不回源重取（同下行注释口径，纠错不被上游可用性绑架）；
   // 字符串/负数/超未来窗等脏值一律按未注（0），fail-soft

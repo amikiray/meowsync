@@ -55,6 +55,10 @@ function isNeteasePlaylistDeleting(neteaseId) {
   return false;
 }
 
+function hasInflightNeteaseImport(neteaseId) {
+  return (inflightNeteaseImports.get(String(neteaseId)) || 0) > 0;
+}
+
 function beginNeteasePlaylistImport(neteaseId) {
   const key = String(neteaseId);
   inflightNeteaseImports.set(key, (inflightNeteaseImports.get(key) || 0) + 1);
@@ -107,5 +111,6 @@ module.exports = {
   beginNeteasePlaylistCascade,
   endNeteasePlaylistCascade,
   beginNeteasePlaylistImport,
-  endNeteasePlaylistImport
+  endNeteasePlaylistImport,
+  hasInflightNeteaseImport
 };

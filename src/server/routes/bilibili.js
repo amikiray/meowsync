@@ -10,7 +10,7 @@ const { rateLimit } = require('../lib/rate-limit');
 const { matchWithBudget, matchTracksPool, toMatchedJson } = require('../services/netease-match');
 const { tokenMatches } = require('../lib/token-eq');
 const { createTtlCache, awaitWithSignal } = require('../lib/stream-resolve-cache');
-const { BVID_RE } = require('../../shared/predicates.js');
+const { BVID_RE, sanePublishMs } = require('../../shared/predicates.js');
 // 手选媒体源绑定消费步：自有源腿败亡时绑定点名媒体顶替——只闸
 // kind==='audio'（绑定语义是音源顶替，resolveById 只产音频流，视频模式
 // 恒为自有媒体）；绑媒体 mint 裸 urls 不蹭播过路缓存键
@@ -21,15 +21,6 @@ const { biliFetch, pickStreamList, playbackHeightTier, pickStreams, pickPagePara
   biliSearchVideos, biliSuggest, biliRelated, musicZoneOf } = require('../lib/bilibili');
 
 const app = new Hono();
-
-// 来源侧日期合法性窗（规格要求各文件就地实现同一公式）：
-//   下限 2000-01-01（YT 2005/B 站 2009 上线前不存在真发布日，再早必脏）；
-//   上限 now+24h（容忍时钟偏差；真实未来首播/预售超出此界按未知处理——
-//   发布日尚在未来极罕见的视频此刻也播不了，损失可忽略）
-const sanePublishMs = (v) => {
-  const ms = Number(v);
-  return Number.isFinite(ms) && ms >= 946684800000 && ms <= Date.now() + 86400e3 ? ms : 0;
-};
 
 // 歌名提取：标签优先——B 站音乐识别标签形如「发现《歌名》」/「发现歌名」；
 // 其次《歌名》式样标签；最后落到清洗后的标题（去【UP主】前缀、- 后缀、常见修饰词）
@@ -409,7 +400,10 @@ const resolveStreamSetShared = ({ bvid, cidParam, pageWanted, kind, prefer, skip
   // 决定（?p 是死参数）——?cid=X 与 ?cid=X&p=9 产物本就相同理应共键，
   // 裸双段拆键会让复访永不命中。prefer 用令牌门之后的终值——best 与
   // 常规档是不同字节实体，绝不共键
-  const fold = `${bvid}|${cidParam ? `c${cidParam}` : `p${pageWanted}`}|${kind}|${prefer || ''}`;
+  // 纳入当前 cookie 登录态位：设置页热更新 BILI_COOKIE 后立即切换缓存分片，
+  // 避免匿名 480p 缓存档遮蔽刚配置的 VIP/登录高画质档 10 分钟
+  const authBit = hasBiliCookie() ? 1 : 0;
+  const fold = `${bvid}|${cidParam ? `c${cidParam}` : `p${pageWanted}`}|${kind}|${prefer || ''}|a${authBit}`;
   // retry 位进 inflight 键尾保键面语义（重试不搭常规链便车——yt 同构），
   // 不进 cacheKey：写钉死常规段治愈写——重试解出的新产物落在常规键上
   // 才能治好可能已死的旧档；写进 |1 段是死写（retry 永不读缓存）
@@ -452,11 +446,13 @@ async function resolveStreamSet({ bvid, cidParam, pageWanted, kind, prefer }) {
   } catch (e) {
     // cid 过期自愈：稿件被 UP 主换源/调 P 后库存 cid 失效——按 p 重查对应分P
     // 的 cid（不能回落 view.cid——那是 P1，会把分P导入的曲静默拉回第一P）。
-    // 仅对「调用方传了合法数字 cid」自愈——刚查来的 cid 失败重试无意义。
-    // 新 cid 必须赋回——下方 durl 探测要复用同一 cid
-    if (!cidExplicit) throw e;
+    // 仅对「调用方传了合法数字 cid」自愈，且跳过 WAF 风控码（-352/-412/-799）
+    // 防放大；查回的 cid 与原值相同时直接短路抛原错
+    if (!cidExplicit || [-352, -412, -799].includes(e?.bizCode)) throw e;
     const view = await biliFetch(`/x/web-interface/view?bvid=${bvid}`);
-    cid = pickCidFromView(view, pageWanted);
+    const freshCid = pickCidFromView(view, pageWanted);
+    if (!freshCid || String(freshCid) === String(cid)) throw e;
+    cid = freshCid;
     cidExplicit = false; // 自愈后内容跟分P 序走——键段回到 p<pageWanted>
     playurl = await biliFetch(`/x/player/playurl?bvid=${bvid}&cid=${cid}&fnval=4048&fourk=1&qn=127`);
   }

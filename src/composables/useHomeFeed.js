@@ -2,6 +2,7 @@ import { ref, onBeforeUnmount } from 'vue'
 import { readJSON, writeJSON, LS_KEYS } from '../lib/storage.js'
 import { onRemoteApply } from '../lib/sync.js'
 import { isSingleSongShellId, slimTrack } from '../lib/song.js'
+import { playlistDisplayCover } from '../lib/playlist-edit.js'
 
 const PLAY_HISTORY_STORAGE_KEY = LS_KEYS.PLAY_HISTORY
 const PLAYLIST_HISTORY_STORAGE_KEY = LS_KEYS.PLAYLIST_HISTORY
@@ -49,7 +50,7 @@ export function useHomeFeed({ userPlaylists, selectedPlaylist, playingPlaylistId
     if (!pl) return
     const entry = {
       id: pl.id, name: pl.name,
-      coverImgUrl: pl.coverImgUrl || pl.picUrl || '',
+      coverImgUrl: playlistDisplayCover(pl) || '',
       trackCount: pl.trackCount ?? pl.tracks?.length
     }
     playlistHistory.value = [entry, ...playlistHistory.value.filter(p => String(p.id) !== String(pid))].slice(0, 20)

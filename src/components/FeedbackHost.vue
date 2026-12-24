@@ -29,7 +29,7 @@
       v-if="state.confirm"
       class="fb-overlay"
       @click.self="answer(false)"
-      @mousedown.prevent
+      @mousedown.self.prevent
       @keydown.esc="answer(false)"
       @keydown="cycleFocus"
     >

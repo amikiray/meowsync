@@ -277,13 +277,13 @@ export function useSearchNav({
   // provider==='qq' 的卡 disstid 不在网易云 id 空间——selectPlaylist 的
   // /playlist_detail 链不认它，走 QQ 导入链（/qq/playlist 拉全量曲目 →
   // local_pl_qq_ 幂等壳 → 选中），与顶栏 QQ 歌单链同一落点
-  const openSearchPlaylist = async (playlist) => {
+  const openSearchPlaylist = async (playlist, opts) => {
     if (playlist?.provider === 'qq' && playlist?.disstid != null) {
       return openQqPlaylistCard(playlist)
     }
     centerView.value = 'songs'
     pushNavState(playlist)
-    await selectPlaylist(playlist)
+    await (opts ? selectPlaylist(playlist, opts) : selectPlaylist(playlist))
   }
 
   // QQ 歌单卡打开：与 useExternalImport.importQQPlaylist 同款行为
@@ -674,7 +674,7 @@ export function useSearchNav({
       const lib = userPlaylists.value.find(p => String(p.id) === String(id))
       if (lib) {
         await selectPlaylistAndShow(lib)
-        if (!rawQuery || searchQuery.value.trim() === rawQuery.trim()) searchQuery.value = ''
+        if (rawQuery && searchQuery.value.trim() === rawQuery.trim()) searchQuery.value = ''
         return
       }
       const playlist = await musicApi.getPlaylistDetail(id)
@@ -682,9 +682,10 @@ export function useSearchNav({
       if (!gates.preview.isCurrent(myReq)) return
       // 接口对不存在的歌单返回无 id 的空壳对象（{ tracks: [] }），须校验后再打开
       if (playlist && playlist.id != null) {
-        await openSearchPlaylist(playlist)
-        // 只在框里还是本次提交的输入时才清——预览途中用户新敲的字不抹
-        if (!rawQuery || searchQuery.value.trim() === rawQuery.trim()) searchQuery.value = ''
+        await openSearchPlaylist(playlist, { prefetched: playlist })
+        // 只在确有提交输入且框里仍是本次输入时才清——popstate/深链（rawQuery 空）
+        // 或预览途中用户新敲的字不抹
+        if (rawQuery && searchQuery.value.trim() === rawQuery.trim()) searchQuery.value = ''
       } else {
         toast('未找到该歌单', 'info')
         recoverFailedPreview()

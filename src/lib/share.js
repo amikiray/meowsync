@@ -1,4 +1,7 @@
-import { isLocalPlaylistId, isResolvableTrackId, parseProviderShellId } from './url.js'
+import {
+  isLocalPlaylistId, isResolvableTrackId, parseProviderShellId,
+  BV_TRACK_ID_RE, YT_TRACK_ID_RE, QQ_SONG_ID_RE,
+} from './url.js'
 
 // 子目录部署（VITE_BASE_PATH=/music/ → BASE_URL）：分享链与页面同前缀，
 // 服务端负责剥离。BASE_URL 恒以 / 收尾——/music/ 拼成 origin/music/?song=
@@ -40,16 +43,23 @@ export async function copyText(text) {
  */
 export function songShareUrl(song) {
   const origin = window.location.origin
+  const sid = String(song?.id ?? '')
   // 各 id 过 encodeURIComponent：provider 字段是上游外链数据，带 &/#/=
-  // 会截断参数或注入额外 query 键——编码保参数边界完整
-  if (song?.bilibili?.bvid) {
-    return `${origin}${BASE}?bili=${encodeURIComponent(song.bilibili.bvid)}${song.bilibili.page > 1 ? `&p=${song.bilibili.page}` : ''}&view=watch`
+  // 会截断参数或注入额外 query 键——编码保参数边界完整；缺 provider 块时
+  // 按轨道 id 前缀兜底（与 songSourceUrl / relatedSourceOf 同口径）
+  const bvM = BV_TRACK_ID_RE.exec(sid)
+  const bvid = song?.bilibili?.bvid || bvM?.[1]
+  if (bvid) {
+    const rawPage = song?.bilibili?.page ?? (bvM?.[2] ? Number(bvM[2]) : 1)
+    const page = Number.isInteger(rawPage) && rawPage > 1 ? rawPage : 1
+    return `${origin}${BASE}?bili=${encodeURIComponent(bvid)}${page > 1 ? `&p=${page}` : ''}&view=watch`
   }
-  if (song?.youtube?.videoId) return `${origin}${BASE}?yt=${encodeURIComponent(song.youtube.videoId)}&view=watch`
-  if (song?.qq?.mid) return `${origin}${BASE}?qq=${encodeURIComponent(song.qq.mid)}&view=watch`
+  const ytId = song?.youtube?.videoId || YT_TRACK_ID_RE.exec(sid)?.[1]
+  if (ytId) return `${origin}${BASE}?yt=${encodeURIComponent(ytId)}&view=watch`
+  const qqMid = song?.qq?.mid || QQ_SONG_ID_RE.exec(sid)?.[1]
+  if (qqMid) return `${origin}${BASE}?qq=${encodeURIComponent(qqMid)}&view=watch`
   // 无可用 id 不产 ?song=undefined 死链——接收端 ?song= 只收数字 id，
   // 返回 null 让 shareOrCopy 回落复制文本而非分享坏链
-  const sid = String(song?.id ?? '')
   if (!/^\d+$/.test(sid)) return null
   return `${origin}${BASE}?song=${encodeURIComponent(sid)}&view=watch`
 }

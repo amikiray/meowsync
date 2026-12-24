@@ -153,6 +153,7 @@ import { formatTime } from '../lib/format'
 import { httpsCover } from '../lib/url'
 import { songCoverUrl, proxiedCoverUrl } from '../lib/song'
 import { useStageCover } from '../composables/useStageCover.js'
+import { useSeekSlider } from '../composables/useSeekSlider.js'
 import { trapTabKeydown } from '../lib/focus-trap'
 import { isConfirmOpen } from '../lib/feedback'
 
@@ -203,75 +204,22 @@ export default {
 
     const injectedCurrentTime = inject('playerCurrentTime', null)
     const activeCurrentTime = computed(() => props.currentTime ?? injectedCurrentTime?.value ?? 0)
+    const durationRef = computed(() => props.duration)
 
-    // 进度条拖拽状态：按下期间 UI 播放在这里走，不跟随 activeCurrentTime 抢
-    // （与 BottomPlayer 同口径——滑杆组件间行为对齐，seek 契约=归一化比例）
-    const dragActive = ref(false)
-    const dragProgress = ref(0)
-    // 多指隔离：第二指 pointerdown 不得覆写进行中的拖拽
-    const dragPointerId = ref(null)
-
-    const seekProgress = computed(() => {
-      if (dragActive.value) return dragProgress.value * 100
-      // seek 漂移/duration 修正会让 currentTime 短暂越过 duration——钳制
-      return props.duration > 0
-        ? Math.max(0, Math.min(100, (activeCurrentTime.value / props.duration) * 100))
-        : 0
+    const {
+      seekProgress,
+      seekToPosition,
+      nudgeSeek,
+      onProgressPointerDown,
+      onProgressPointerMove,
+      onProgressPointerUp,
+      onProgressLostCapture,
+      onProgressPointerCancel,
+    } = useSeekSlider({
+      activeCurrentTime,
+      duration: durationRef,
+      onSeek: (pos) => emit('seek-to', pos),
     })
-
-    const positionFromEvent = (e, bar) => {
-      const rect = bar.getBoundingClientRect()
-      if (!rect.width) return dragProgress.value
-      const x = e.clientX - rect.left
-      return Math.min(1, Math.max(0, x / rect.width))
-    }
-
-    // seek 契约：emit 归一化比例 0-1（父组件 seekTo 换算秒）
-    const seekToPosition = (pos) => {
-      emit('seek-to', pos)
-    }
-
-    const nudgeSeek = (sec) => {
-      const target = Math.max(0, Math.min(props.duration || 0, activeCurrentTime.value + sec))
-      emit('seek-to', props.duration ? target / props.duration : 0)
-    }
-
-    const onProgressPointerDown = (e) => {
-      if (e.button !== 0 || dragActive.value) return
-      const bar = e.currentTarget
-      bar.setPointerCapture?.(e.pointerId)
-      dragActive.value = true
-      dragPointerId.value = e.pointerId
-      dragProgress.value = positionFromEvent(e, bar)
-    }
-
-    const onProgressPointerMove = (e) => {
-      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
-      dragProgress.value = positionFromEvent(e, e.currentTarget)
-    }
-
-    const onProgressPointerUp = (e) => {
-      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
-      dragActive.value = false
-      dragPointerId.value = null
-      // 发 up 点实况而非末次 move 值——coalesced events 下甩动松手不滞后
-      emit('seek-to', positionFromEvent(e, e.currentTarget))
-    }
-
-    const onProgressLostCapture = (e) => {
-      if (!dragActive.value || e.pointerId !== dragPointerId.value) return
-      dragActive.value = false
-      dragPointerId.value = null
-      emit('seek-to', dragProgress.value)
-    }
-
-    /* 浏览器接管手势（pan-y 竖滑起步）时只收拖拽态不 emit——
-       用户本意是滚动页面，按触点位置 seek 是误操作 */
-    const onProgressPointerCancel = (e) => {
-      if (e.pointerId !== dragPointerId.value) return
-      dragActive.value = false
-      dragPointerId.value = null
-    }
 
     // 封面大位 HD 升档：与 WatchView 舞台位同协议——占位铺位→实探顶替→
     // stale 闸收 src/composables/useStageCover.js 单点；coverBaseUrl 先铺

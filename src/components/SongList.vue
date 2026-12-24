@@ -79,6 +79,15 @@
             class="ink-btn ink-btn--ghost"
             title="下载队列与任务管理"
           ><PixelIcon name="download" :size="15" /> 下载管理</button>
+          <!-- 歌单编辑：已入库的可编辑歌单（自建/外部导入/网易云）页头直达改名与换封面 -->
+          <button
+            v-if="canEditPlaylist && !reorderMode"
+            type="button"
+            @click="$emit('edit-playlist', selectedPlaylist.id, $event.currentTarget)"
+            class="ink-btn ink-btn--ghost"
+            :disabled="loadingSongs"
+            title="编辑歌单名称与封面"
+          ><PixelIcon name="edit" :size="14" /> 编辑</button>
           <!-- 排序模式入口：本地单重排 tracks 本序，已入库远端单落 trackOrder
                覆盖层；未入库预览单无持久化落点（与 applyTrackEdit 同口径）不出入口 -->
           <button
@@ -911,7 +920,7 @@ import PixelIcon from './PixelIcon.vue'
 import GlitchText from './GlitchText.vue'
 import { formatDuration } from '../lib/format'
 import { isVipSong, visibleSongs, isLocalPlaylistId, isSingleSongShellId, isFileTrackId, songSourceTag, songSourceName, songSourceUrl, songCoverUrl, songThumbUrl, coverSizeUrl } from '../lib/song'
-import { playlistDisplayCover } from '../lib/playlist-edit.js'
+import { isEditablePlaylistId, playlistDisplayCover } from '../lib/playlist-edit.js'
 import { serverCaps } from '../lib/caps'
 import { shareOrCopy, songShareUrl } from '../lib/share'
 import { toast, pixelConfirm } from '../lib/feedback'
@@ -962,7 +971,7 @@ export default {
       default: true
     }
   },
-  emits: ['play-song', 'play-all', 'play-shuffle', 'play-next', 'add-to-queue', 'add-to-playlist', 'add-songs', 'edit-song', 'collect-playlist', 'remove-from-playlist', 'sync-playlist', 'toggle-vip-songs', 'move-song', 'open-downloads', 'group-by-artist', 'song-meta-updated'],
+  emits: ['play-song', 'play-all', 'play-shuffle', 'play-next', 'add-to-queue', 'add-to-playlist', 'add-songs', 'edit-song', 'edit-playlist', 'collect-playlist', 'remove-from-playlist', 'sync-playlist', 'toggle-vip-songs', 'move-song', 'open-downloads', 'group-by-artist', 'song-meta-updated'],
   setup(props, { emit }) {
     const showDownloadMenu = ref(null)
     const menuPositions = ref({})
@@ -1265,26 +1274,19 @@ export default {
         })
         if (matched?.id) {
           // retryMatch 回包已把同层诊断字段并进 matched 返回（matchedBy/
-          // score，见 music.js）——extras 直接喂修复器落 provider 块
+          // score，见 music.js）——extras 直接喂修复器落 provider 块。
+          // 持久化通知不受 unmounted 拦截：/match/retry 可跑数十秒，期间切页仍须落盘
           applyMatchResult(song, matched, { matchedBy: matched.matchedBy, matchScore: matched.score })
-          if (!unmounted) emit('song-meta-updated', song)
+          emit('song-meta-updated', song)
           if (!unmounted) toast(`词源已重匹配为《${matched.name || matched.id}》`, 'success')
-          // 菜单侧对象与正播对象不一定是同一引用（搜索/快照来源不同）——
-          // 通知捎上新词源 id 与 matched 本体，播放器侧对正播对象整组
-          // applyMatchResult 幂等重建（name/al 随 matched 走，只补
-          // neteaseId 会留脏）；prevId 同捎记否（换绑即对旧词源的
-          // 否决）——自动首配兜底不得把它复活送回
           notifyLyricRematch(song.id, matched.id, prevId, matched)
         } else {
           // 用户显式否决后的空回包按解绑处理而非「没找到」败象：词源与
           // 派生字段回 provider 态——「这不是」是强信号，留错绑不如没绑
           const hadBinding = prevId != null
           applyMatchResult(song, null)
-          if (!unmounted) emit('song-meta-updated', song)
+          emit('song-meta-updated', song)
           if (!unmounted) toast(hadBinding ? '已解除错配，暂无更准的词源' : '没找到更准的匹配', 'info')
-          // 解绑信号：正播曲清绑+热重载词；prevId 进否决簿——否则外源
-          // 兜底触发的自动首配会把刚否决的确定性高分原样送回，反噬纠正。
-          // 第 4 参 null=无新词源可重建，播放器侧走清绑路径
           notifyLyricRematch(song.id, null, prevId, null)
         }
       } catch (e) {
@@ -1322,7 +1324,13 @@ export default {
     // fixed 菜单不随滚动移动——滚动/翻页时直接关，避免菜单悬空指错歌；
     // resize 同理（菜单位置点击时算死，视口变了即过期）；Escape 同关
     if (typeof window !== 'undefined') {
-      const closeOnScroll = () => { closeDownloadMenu() }
+      // 捕获阶段滚动监听排除菜单自身滚动：矮视口下 .pg-menu 内部可滚，
+      // 滚动菜单项不应把菜单当场关闭
+      const closeOnScroll = (e) => {
+        if (e?.target instanceof Element && e.target.closest('.pg-menu')) return
+        closeDownloadMenu()
+      }
+      const closeOnResize = () => { closeDownloadMenu() }
       const closeOnEscape = (e) => {
         // App onGlobalKeydown（window、setup 同步注册——先于本监听）已消费的
         // Esc 带 defaultPrevented 戳：confirm/弹窗结算的那发按键不再收第二层
@@ -1338,11 +1346,11 @@ export default {
         if (reorderMode.value) exitReorderMode()
       }
       window.addEventListener('scroll', closeOnScroll, true)
-      window.addEventListener('resize', closeOnScroll)
+      window.addEventListener('resize', closeOnResize)
       window.addEventListener('keydown', closeOnEscape)
       onBeforeUnmount(() => {
         window.removeEventListener('scroll', closeOnScroll, true)
-        window.removeEventListener('resize', closeOnScroll)
+        window.removeEventListener('resize', closeOnResize)
         window.removeEventListener('keydown', closeOnEscape)
       })
     }
@@ -1362,6 +1370,11 @@ export default {
       !isShareShell.value
       && (isLocalPlaylist.value || props.playlistInLibrary)
       && props.songs.length > 1
+    )
+    const canEditPlaylist = computed(() =>
+      !!props.selectedPlaylist
+      && props.playlistInLibrary
+      && isEditablePlaylistId(props.selectedPlaylist.id)
     )
     // displayRows 是行渲染的唯一入口——排序态绕过 filteredSongs/虚拟窗
     // （排序需要全量行在位：隐藏曲被排除会错落 trackOrder 尾部，且拖放
@@ -1469,6 +1482,7 @@ export default {
       rowNumber,
       reorderMode,
       canReorder,
+      canEditPlaylist,
       dragIndex,
       dragOverIndex,
       sortBtn,

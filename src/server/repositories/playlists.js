@@ -50,9 +50,9 @@ function upsertPlaylist(input) {
   }
   db.prepare(`
     INSERT INTO playlists (
-      netease_playlist_id, name, cover_img_url, creator_nickname, track_count, source, is_default, updated_at, last_synced_at
+      netease_playlist_id, name, cover_img_url, creator_nickname, track_count, source, is_default, created_at, updated_at, last_synced_at
     ) VALUES (
-      @netease_playlist_id, @name, @cover_img_url, @creator_nickname, @track_count, @source, @is_default, @updated_at, @last_synced_at
+      @netease_playlist_id, @name, @cover_img_url, @creator_nickname, @track_count, @source, @is_default, @created_at, @updated_at, @last_synced_at
     )
     ON CONFLICT(netease_playlist_id) DO UPDATE SET
       name = excluded.name,
@@ -72,6 +72,7 @@ function upsertPlaylist(input) {
     track_count: input.trackCount || 0,
     source: input.source || 'netease',
     is_default: input.isDefault ? 1 : 0,
+    created_at: now,
     updated_at: now,
     last_synced_at: now
   });

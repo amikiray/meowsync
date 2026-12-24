@@ -116,7 +116,7 @@
           <template v-else-if="loadFailed">
             <p role="listitem" class="sp-state"><span role="alert">媒体源检索失败：{{ loadFailed }}</span></p>
             <div role="listitem" class="sp-retry">
-              <button type="button" class="ink-btn ink-btn--sm" @click="retry">重试</button>
+              <button type="button" class="ink-btn ink-btn--sm" :disabled="busy" @click="retry">重试</button>
             </div>
           </template>
           <template v-else>

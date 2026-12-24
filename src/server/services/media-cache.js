@@ -488,16 +488,24 @@ function sweep() {
   };
   const liveKeys = new Set();
   const live = [];
+  let activeBytes = 0;
   let expired = 0;
   let orphans = 0;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const key = name.slice(0, -'.json'.length);
-    const meta = readMeta(key);
     let binSize = null;
     try {
       binSize = fs.statSync(binPath(key)).size;
     } catch { /* bin 缺席 */ }
+    // 正在活跃捕获的条目（旧 .json 仍在，正在续写/重写 .bin）：跳过过期/损坏清扫，
+    // 也不加入 LRU 驱逐池，但计入总占用字节避免旁路挤爆预算
+    if (activeCaptureKeys.has(key)) {
+      liveKeys.add(key);
+      if (binSize !== null) activeBytes += binSize;
+      continue;
+    }
+    const meta = readMeta(key);
     if (!meta || binSize === null) {
       // meta 损坏/bin 孤儿：成对清（留着永远读不出）
       drop(key);
@@ -536,7 +544,7 @@ function sweep() {
     } catch { /* 已不在 */ }
   }
   let evicted = 0;
-  let total = live.reduce((s, l) => s + l.bytes, 0);
+  let total = activeBytes + live.reduce((s, l) => s + l.bytes, 0);
   if (total > MAX_BYTES) {
     live.sort((a, b) => (a.meta.lastAccessAt || 0) - (b.meta.lastAccessAt || 0));
     for (const l of live) {

@@ -468,6 +468,8 @@ async function resolveOriginalInfoOnce({ videoId, description, signal }) {
 // （短窗防「一次抽风固化失败」）；cap 500 FIFO 挤出（Map 键序=插入序）。
 // 调用方带 description 时绕过读缓存、算完写回——import 期短描述是一手
 // 新料，不让旧缓存挡住当日解析。signal 不进键：结果是 videoId 级事实
+const { sanePublishMs } = require('../../shared/predicates.js');
+
 const ORIG_MEMO_OK_MS = 6 * 3600e3;
 const ORIG_MEMO_NULL_MS = 10 * 60e3;
 const ORIG_MEMO_CAP = 500;
@@ -479,7 +481,8 @@ async function resolveOriginalInfo({ videoId, description, signal }) {
   if (typeof description !== 'string') {
     const hit = origMemo.get(videoId);
     if (hit) {
-      const res = await hit.p.catch(() => undefined);
+      const res = await awaitWithSignal(hit.p, signal).catch(() => undefined);
+      if (signal?.aborted) return null;
       // 命中即单飞——在途与落地同一条 promise；过期/异常即弃不占位
       if (res !== undefined
         && Date.now() - hit.at < (res ? ORIG_MEMO_OK_MS : ORIG_MEMO_NULL_MS)) {
@@ -490,19 +493,12 @@ async function resolveOriginalInfo({ videoId, description, signal }) {
       if (origMemo.get(videoId) === hit) origMemo.delete(videoId);
     }
   }
-  // 共享计算不吃调用方 signal——首调用方的 8s 闸（lyric-verify）/55s
-  // 预算（match）/级联 deadline 烙进共享 promise 会让搭车者陪绑，且任一方
-  // abort 经 Once catch 归 null 会被 ORIG_MEMO_NULL_MS 固化成 10min 伪
-  // null（声明挑战旁路病灶放大）。链内各跳本有 timedSignal 自净超时；
-  // 带 description 的写穿路同口径。等待方 await 后自查自己的 signal 再
-  // 消费结果——getVisitorData(:95-102) 与 routes/youtube.js
-  // ytStreamInflight(:30-46) 同款先例
   const p = resolveOriginalInfoOnce({ videoId, description, signal: null });
   if (origMemo.size >= ORIG_MEMO_CAP && !origMemo.has(videoId)) {
     origMemo.delete(origMemo.keys().next().value);   // 写前挤最旧（FIFO）
   }
   origMemo.set(videoId, { p, at: Date.now() });
-  const res = await p;   // Once fail-soft 归 null 不抛——await 安全
+  const res = await awaitWithSignal(p, signal).catch(() => null);
   // 等待期间本调用方断连：abort 归 null 的原契约只落在消费侧——结果真值
   // 已落簿（videoId 级事实），后续调用方照吃不浪费这趟回源
   if (signal?.aborted) return null;
@@ -529,14 +525,7 @@ const _clearOriginalMemo = () => { origMemo.clear(); basicsMemo.clear(); };
 // publishDate 优先于 uploadDate：定时首播/预售稿的「公开日」是
 // publishDate（uploadDate 可远早），倒挂判据吃的是公开日。
 
-// 来源侧日期合法性窗（规格要求各文件就地实现同一公式）：
-//   下限 2000-01-01（YT 2005/B 站 2009 上线前不存在真发布日，再早必脏）；
-//   上限 now+24h（容忍时钟偏差；真实未来首播/预售超出此界按未知处理——
-//   发布日尚在未来极罕见的视频此刻也播不了，损失可忽略）
-const sanePublishMs = (v) => {
-  const ms = Number(v);
-  return Number.isFinite(ms) && ms >= 946684800000 && ms <= Date.now() + 86400e3 ? ms : 0;
-};
+// 来源侧日期合法性窗统一来自 shared/predicates.js:sanePublishMs
 
 // memo 纪律与 origMemo（见上「进程级 memo」段）逐条对齐：存 promise 不存
 // 落地值（并发首调天然单飞去重）；共享计算不吃调用方 signal（首调用方
@@ -580,7 +569,8 @@ async function fetchVideoBasics(videoId, signal) {
   if (signal?.aborted) return null;
   const hit = basicsMemo.get(videoId);
   if (hit) {
-    const res = await hit.p.catch(() => undefined);
+    const res = await awaitWithSignal(hit.p, signal).catch(() => undefined);
+    if (signal?.aborted) return null;
     // 命中即单飞——在途与落地同一条 promise；过期/异常即弃不占位
     if (res !== undefined
       && Date.now() - hit.at < (res?.publishedAt ? BASICS_MEMO_OK_MS : BASICS_MEMO_NULL_MS)) {
@@ -595,7 +585,7 @@ async function fetchVideoBasics(videoId, signal) {
     basicsMemo.delete(basicsMemo.keys().next().value);   // 写前挤最旧（FIFO）
   }
   basicsMemo.set(videoId, { p, at: Date.now() });
-  const res = await p;   // Once fail-soft 归 null 不抛——await 安全
+  const res = await awaitWithSignal(p, signal).catch(() => null);
   // 等待期间本调用方断连：结果真值已落簿（videoId 级事实），后续调用方
   // 照吃不浪费这趟回源——abort 只落在消费侧
   if (signal?.aborted) return null;
@@ -1036,6 +1026,7 @@ async function fetchYtPlaylistPage({ listId, continuation, extraSignal }) {
         ...ytFetchOpts(),
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         const err = new Error(`innertube browse HTTP ${res.status}`);
         if (res.status === 401 || res.status === 403) err.authRejected = true;
         throw err;
