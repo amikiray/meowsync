@@ -85,6 +85,10 @@ function pickProgressiveMp4(sd) {
  *   不能混排换档），死链押尾让首链恒是最优活档。
  */
 async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', signal, skipCache = false } = {}) {
+  // 在首跳 fetchPlayer 前捕获代理与 Cookie 指纹：防止 fetchPlayer 在途时热切代理，
+  // 导致用旧出口 IP 签出的流被拿去新代理探 403 并毒化新代理的 30 分钟 SABR 闸控缓存
+  const currentEnvFp = () => `${ytProxyFingerprint?.() ?? '0'}:${ytCookieFingerprint?.() ?? '0'}`;
+  const startEnvFp = currentEnvFp();
   let sd = (await fetchPlayer(videoId, signal)).streamingData;
   let adaptive = pickStreamList(sd, kind, prefer, kind === 'video' ? { maxHeight: PLAYBACK_MAX_HEIGHT } : undefined);
   // progressive 合流档是闸控视频的保底命——无条件拼链尾；audio kind
@@ -123,9 +127,9 @@ async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', sig
         return chk.ok && isAllowedHost(chk.url.hostname);
       });
   };
-  // 键不含 prefer，但含代理与 Cookie 指纹：热切 yt_proxy/YT_COOKIE 后旧出口 IP 的
-  // SABR 闸控结论立即失效，不再拖延 30 分钟
-  const gateKey = `${videoId}:${kind}:${ytProxyFingerprint?.() ?? '0'}:${ytCookieFingerprint?.() ?? '0'}`;
+  // 键不含 prefer，但含首跳前捕获的代理与 Cookie 指纹：热切 yt_proxy/YT_COOKIE 后
+  // 旧出口 IP 的 SABR 闸控结论立即隔离，且在途漂移的旧结果不写进新分片
+  const gateKey = `${videoId}:${kind}:${startEnvFp}`;
   const gate = skipCache ? null : gateCache.get(gateKey);
   let gated = null;
   if (gate && Date.now() - gate.ts <= GATE_TTL_MS) {
@@ -143,7 +147,7 @@ async function resolveYoutubeStreams(videoId, { kind = 'audio', prefer = '', sig
       if (!probeInflight.has(gateKey)) {
         probeInflight.set(gateKey, (async () => {
           const g = await probeGated(target.url, target.contentLength, null);
-          if (g !== null) {
+          if (g !== null && currentEnvFp() === startEnvFp) {
             // 陈旧键覆盖前先删——Map.set 对已存在 key 保留原插入位，不删
             // 会让刷新后的热判定仍排在旧位置被满容淘汰先挤掉
             gateCache.delete(gateKey);

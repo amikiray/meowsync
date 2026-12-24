@@ -1585,11 +1585,8 @@ async function probeCandLyrics(pool, probe, signal = null) {
     queue.push({ i, cand, key, ck: cand.extId });
   }
   for (let b = 0; b < queue.length; b += CAND_PROBE_BATCH) {
-    if (signal?.aborted) {
-      const err = new Error('aborted');
-      err.aborted = true;
-      throw err;
-    }
+    // 伞信号（15s 单源预算）或调用方中止时提前收批次，保留前序已命中缓存与已探出的候选
+    if (signal?.aborted) break;
     await Promise.all(queue.slice(b, b + CAND_PROBE_BATCH).map(async (s) => {
       // 词文后处理与缓存写全收进 try——parseLrcLines/candPreview/
       // cacheWrite 的同步抛与异步拒包同归「故障保留」，不再灭整源
@@ -1609,9 +1606,9 @@ async function probeCandLyrics(pool, probe, signal = null) {
         });
         out[s.i] = s.cand;
       } catch (e) {
-        if (signal?.aborted || e?.aborted || e?.name === 'AbortError') return;
+        if (signal?.aborted) return;
         // bizCode===-1901 是 QQ 实测「该曲无词」码——确定无词滤出+负窗
-        // 固化；其余 bizCode（风控/权限/未知码）、传输错、伞 abort 全归
+        // 固化；其余 bizCode（风控/权限/未知码）、传输错全归
         // 传输故障——保留条目不写缓存（故障不固化）
         if (e?.bizCode === -1901) {
           try { candProbeWrite(s.ck, null); } catch { /* 负窗写入尽力而为 */ }
@@ -1621,11 +1618,6 @@ async function probeCandLyrics(pool, probe, signal = null) {
         out[s.i] = s.cand;
       }
     }));
-  }
-  if (signal?.aborted) {
-    const err = new Error('aborted');
-    err.aborted = true;
-    throw err;
   }
   return out.filter(Boolean);
 }
@@ -1771,16 +1763,13 @@ async function searchLyricCandidates({ songId, title, artist, durationSec, signa
     try {
       return await p;
     } catch (e) {
-      // 穿透判定只凭调用方信号——不看 e.aborted：源内部走的是伞信号
-      // （timedSignal 合成），伞时限自裁或源内 Retry-After 睡眠被伞掐醒
-      // 都产带 .aborted 的 abortErr；误穿透会让路由对仍连接的客户端回
-      // 499。调用方断连才穿透（整池响应已无人接收）；源自身故障/伞超时
-      // 都只灭自己一角——warn 留痕可回放
       if (signal?.aborted) throw abortErr();
       console.warn(`[lyric-ext] 候选池 ${name} 源失败：${e?.message || e}`);
       return [];
     }
   }));
+  // 各源退化收口返回部分池时，若调用方自身已断连仍须按 abort 穿透（路由回 499）
+  if (signal?.aborted) throw abortErr();
   const all = pools.flat();
   // 形态序 _form 先决（0=最严形态——降轮命中是不同曲的可能性高，时长差
   // 贴近不翻案特异性）→ 时长差升序（null 殿后）→ 源序；同键内保上游

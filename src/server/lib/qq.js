@@ -415,7 +415,8 @@ async function pickStreamUrl(mid, { mediaMid = '', ladder = PLAY_LADDER, signal 
   // 已 abort 的调用方不该再启动上游扇出（post-await 检查管「在途断连」，
   // 这里管「出发前已死」）
   if (signal?.aborted) throw new Error('aborted');
-  const key = `${mid}|${mediaMid}|${ladder.join(',')}`;
+  // 单飞键纳入 Cookie 指纹：防热换 VIP Cookie 时搭车旧匿名在途请求并把低档流写入新缓存分片
+  const key = `${mid}|${mediaMid}|${ladder.join(',')}|a${qqCookieFingerprint()}`;
   let gate = pickStreamInflight.get(key);
   if (!gate) {
     gate = pickStreamUrlInner(mid, { mediaMid, ladder })

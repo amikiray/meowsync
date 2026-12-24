@@ -205,6 +205,8 @@ describe('PR2: sources, unlock cache isolation, abort safety & lyrics hardening'
 
   it('M8b: canonicalizeTrackId and /lyric/manual normalize leading zeros, bv_ casing, and _p1 consistently', async () => {
     assert.equal(canonicalizeTrackId('000123'), '123');
+    assert.equal(canonicalizeTrackId('00012345678901234567'), '12345678901234567');
+    assert.equal(canonicalizeTrackId('12345678901234567890'), '12345678901234567890');
     assert.equal(canonicalizeTrackId('bv_bv1ab411c7mD_p1'), 'bv_BV1ab411c7mD');
     assert.equal(canonicalizeTrackId('bv_bv1ab411c7mD_P03'), 'bv_BV1ab411c7mD_p3');
     assert.equal(canonicalizeTrackId('file_abc12345', { allowFile: false }), null);

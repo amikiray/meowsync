@@ -532,12 +532,13 @@ async function resolveTrackUnlock(trackId, {
   throwIfAborted();
   const allSources = sources ?? (purpose === 'download' ? DOWNLOAD_SOURCES : PLAYBACK_SOURCES);
 
+  const cacheOpts = { sources: allSources, includeManual };
   // 单键解锁链本体：检索 info → 逐源 resolve → 回链校验/白名单预筛/时长
   // 对账 → 写缓存，产出 {resolved, errors}。产出经 unlockInflight 键共享给
   // 并发搭车者，故本段不消费调用方 signal（自净上限靠每次 provider 调用的
   // UNBLOCK_TIMEOUT_MS）；并发等待方在 await 共享 promise 后自查自己的
   // signal 决定吃不吃结果
-  const produce = async () => {
+  const produce = async (expectedGateKey) => {
     const startGen = getUnlockGen(trackId);
     // 逐源失败归因——产出经 unlockInflight 键共享给并发搭车者，errors
     // 必须随共享结果 {resolved, errors} 一起走，否则搭车调用方无归因（L1）
@@ -737,8 +738,9 @@ async function resolveTrackUnlock(trackId, {
           // mint cacheKey 去重消费）：在场直通，缺席不编
           ...(unblocked.mediaId ? { mediaId: unblocked.mediaId } : {}),
         };
-        if (getUnlockGen(trackId) === startGen) {
-          unlockCacheSet(purpose, trackId, proxied, resolved, { sources: allSources, includeManual });
+        if (getUnlockGen(trackId) === startGen
+          && unlockCacheKey(purpose, trackId, proxied, cacheOpts) === expectedGateKey) {
+          unlockCacheSet(purpose, trackId, proxied, resolved, cacheOpts);
         }
         // 源一次成功 = 凭据面回春——连败清零（已盖章的不撤，窗内仍跳过）
         sourceHealth.noteSourceOk(source);
@@ -768,7 +770,6 @@ async function resolveTrackUnlock(trackId, {
   // 外壳：unlockCache 正档读 + unlockInflight 合流 + 身份守卫 finally
   //（skipCache 仅旁路正档读——retry=1 的意图是绕已死的签名链，
   // 写/合流照旧：治愈写照常落、同键并发搭车不变）
-  const cacheOpts = { sources: allSources, includeManual };
   let resolved = skipCache ? null : unlockCacheGet(purpose, trackId, proxied, cacheOpts);
   const cached = Boolean(resolved);
   let shared = false;
@@ -781,7 +782,7 @@ async function resolveTrackUnlock(trackId, {
     const gateKey = unlockCacheKey(purpose, trackId, proxied, cacheOpts);
     let gate = unlockInflight.get(gateKey);
     if (!gate) {
-      gate = produce()
+      gate = produce(gateKey)
         // 身份守卫：forgetSongUnlock 会在旧链在途时清键——旧 gate 的
         // finally 无条件删会把后注册的新 gate 误逐（同键双链破坏单飞）
         .finally(() => { if (unlockInflight.get(gateKey) === gate) unlockInflight.delete(gateKey); });

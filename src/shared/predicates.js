@@ -367,7 +367,7 @@ export function extractNeteaseSongId(input) {
 export function canonicalizeTrackId(id, { allowFile = false } = {}) {
   const s = String(id ?? '').trim();
   if (!s || s.length > 120) return null;
-  if (NETEASE_ID_BOUNDED_RE.test(s)) return String(Number(s));
+  if (NETEASE_ID_BOUNDED_RE.test(s)) return s.replace(/^0+(?=\d)/, '');
   const bvM = s.match(BV_TRACK_ID_RE);
   if (bvM) {
     const p = bvM[2] ? parseInt(bvM[2], 10) : 0;
