@@ -182,6 +182,7 @@ export function useRemoteControl(deps) {
   // host_disconnected 自愈回接管——顶替事件不再永久杀死本端遥控
   function connectRemoteHost(asRole = 'host') {
     if (remoteMode.value !== 'host') return
+    hostStopped = false
     // 幂等：重进（手动调用/降级/晋升/重连定时器叠加）先清挂单再关旧
     // socket——旧 socket 的 onclose 置空，迟到的 close 不会再抢重连权；
     // 心跳 interval 同样要清——重进时旧 socket 的 onopen 已起的
@@ -294,9 +295,13 @@ export function useRemoteControl(deps) {
     if (remoteMode.value === 'host') sendRemoteState()
   })
 
-  // 网络恢复时自愈重连：断网期间用尽重连次数后，恢复在线即可重新连回
+  // 初始为停机态（connectRemoteHost 显式开启后置 false）：防冷启 /auth/status 未落定时
+  // window online 事件抢跑建连；AuthGate 弹门/卸载调 disconnectRemoteHost 重新置 true
+  let hostStopped = true
+  // 网络恢复时自愈重连：断网期间用尽重连次数后，恢复在线即可重新连回；
+  // 主动断开（AuthGate 弹门/卸载）后置 hostStopped=true，禁止 online 偷偷门后重连
   const onOnline = () => {
-    if (remoteMode.value !== 'host' || remoteWs || remoteReconnectTimer) return
+    if (hostStopped || remoteMode.value !== 'host' || remoteWs || remoteReconnectTimer) return
     remoteRetries = 0
     connectRemoteHost(remoteWsRole)
   }
@@ -306,6 +311,7 @@ export function useRemoteControl(deps) {
   // 不摘 onclose 的话主动 close 会走 isCurrent 分支触发重连/降级链。
   // 会话过期弹门（App 的 authRequired watcher）与组件卸载共用这一份
   function disconnectRemoteHost() {
+    hostStopped = true
     remoteReconnectTimer && clearTimeout(remoteReconnectTimer)
     remoteReconnectTimer = null
     // onclose 被置 null 后不会再清 remoteStateTimer，这里必须手动清，否则 interval 泄漏

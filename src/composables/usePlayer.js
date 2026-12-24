@@ -1289,7 +1289,7 @@ export function usePlayer({
     // 语义（切断 signal + 曲 id 换号 + 加载代次失配）；postProcess 的
     // ownsLyric 用的是 lyricProcSeq 另一张账，刻意不共用
     const makeLyricStale = (song, signal, seq) => () =>
-      signal?.aborted || currentPlayingId !== song.id || seq !== lyricLoadSeq
+      disposed || signal?.aborted || currentPlayingId !== song.id || seq !== lyricLoadSeq
     // 「词文本 → 行集 + 是否滚动」单份口径：滚动解析（parseLyrics）出空集
     // 则纯文本剥戳落成 time:Infinity 静态行（同步循环恒不匹配、渲染层照常
     // 显行——「有字无轴」仍是可读词稿不是无词；补轴入口也靠这批非有限戳
@@ -1908,21 +1908,18 @@ export function usePlayer({
         if (!vetoed) matchVetoedIds.set(key, (vetoed = new Set()))
         vetoed.add(String(vetoedId)) // 簿内 String 记账——数字 neteaseId 与字符串词源 id 同键域
       }
-      if (!currentSong.value || String(currentSong.value.id) !== String(trackId)) return
-      // neteaseId=null 是菜单侧解绑信号（用户显式否决错配且无更准替代）：
-      // 清绑与换绑同一收口。本侧对象与菜单侧写过的对象不一定是同一引用
-      // ——补写后显式落盘（同 rematchLyricSource：savePlaylistsToStorage
-      // 是显式调用制，只变异不落盘会丢「关页前最后一次换绑/解绑」）。
-      // matched 为对象（菜单侧换绑命中回包捎来——matchedBy/score 是同层
-      // 平铺字段）时经 applyMatchResult 整组重建 name/al/证据，而非只补
-      // neteaseId：异引用对象的错配元信息残留要连根修，与菜单侧口径齐；
-      // matched 缺席（解绑或旧调用方不捎第 4 参）维持裸写原口径
+      const isCurrent = Boolean(currentSong.value && String(currentSong.value.id) === String(trackId))
+      // 无论是否当前正播曲，一律把行菜单换绑/解绑同步写回活的 userPlaylists 全部同曲条目再落盘：
+      // 避免 SongList 捕获的是 applyTrackOverrides 拷贝或 SSE 刷新前旧引用导致持久化静默丢失，
+      // 同时联动更新跨歌单同曲
+      const targetAnchor = isCurrent ? currentSong.value : { id: trackId }
       if (matched && typeof matched === 'object') {
-        syncMatchToLibrary(currentSong.value, matched,
+        syncMatchToLibrary(targetAnchor, matched,
           { matchedBy: matched.matchedBy, matchScore: matched.score })
       } else {
-        syncMatchToLibrary(currentSong.value, neteaseId ?? null)
+        syncMatchToLibrary(targetAnchor, neteaseId ?? null)
       }
+      if (!isCurrent) return
       void loadLyrics(currentSong.value)
     }
     lyricRematchHandler = onLyricRematch
@@ -2020,16 +2017,16 @@ export function usePlayer({
           } catch { ok = true /* 核验通道故障放行——AI 是增强不是门禁 */ }
         }
         if (!ok) {
-          if (ownsLyric()) {
-            lyrics.value = []
-            currentLyricIndex.value = 0
-            lyricOwnerKey.value = null
-            if (fresh) toast('歌词与歌曲疑似不匹配，已隐藏', 'info')
-          }
+          // 手动获取/换词已接管歌词时（!ownsLyric()），过时的 verifyLyric 判否不得再触发
+          // rematchLyricSource 覆写用户刚选的新词与元数据
+          if (!ownsLyric() || signal?.aborted) return
+          lyrics.value = []
+          currentLyricIndex.value = 0
+          lyricOwnerKey.value = null
+          if (fresh) toast('歌词与歌曲疑似不匹配，已隐藏', 'info')
           // 判否是词源错配信号——外源曲把当前 neteaseId 否进 excludeIds
           // 重跑服务端匹配链，命中即换绑+热重载（每曲每会话限一次，见
           // rematchLyricSource）。词已藏才发：不在判否原地等匹配 RTT
-          if (signal?.aborted) return
           await rematchLyricSource(song, lyricId, signal)
           return // 词源错了就不必再翻译错词
         }
@@ -2086,7 +2083,7 @@ export function usePlayer({
 
     const startLyricSync = () => {
       stopLyricSync()
-      if (!isPlaying.value || !lyricsSyncable()) return
+      if (disposed || !howl || !isPlaying.value || !lyricsSyncable()) return
 
       lyricTimer = setInterval(() => {
         if (!howl || !isPlaying.value || lyrics.value.length === 0) return
@@ -2765,9 +2762,36 @@ export function usePlayer({
       currentTime.value = t
       savePlaybackTimeIfNeeded(true)
     }
+    // 会话失效（401 弹 AuthGate）全量停播：升 playSeq、中止在途请求与下载轮询、
+    // 清看门狗并直接 stop+unload（防止 loading 态 Howl 在 onload 里继续 autoplay 门后出声）
+    const stopForAuthLoss = () => {
+      playSeq++
+      lyricLoadSeq++
+      lyricProcSeq++
+      if (currentAbortController) {
+        currentAbortController.abort()
+        currentAbortController = null
+      }
+      if (progressRafId !== null) {
+        cancelAnimationFrame(progressRafId)
+        progressRafId = null
+      }
+      stopLyricSync()
+      clearHowlWatchdog()
+      isPlaying.value = false
+      songSwitching.value = false
+      if (howl) {
+        howl.pause()
+        howl.stop()
+        howl.unload()
+        howl = null
+      }
+    }
+
     // 组件卸载：清理定时器/rAF/音频，避免泄漏与卸载后重连
     onBeforeUnmount(() => {
       disposed = true
+      isPlaying.value = false
       unsubRemotePlayerState?.()
       if (currentAbortController) {
         currentAbortController.abort()
@@ -2777,6 +2801,8 @@ export function usePlayer({
       // fetch，sleep+查状态循环不断；升号让兜底链各处 seq 闸认本代已旧，
       // 轮询走完也不会递归 playSong 在卸载后出声
       playSeq++
+      lyricLoadSeq++
+      lyricProcSeq++
       if (progressRafId !== null) {
         cancelAnimationFrame(progressRafId)
         progressRafId = null
@@ -2789,6 +2815,7 @@ export function usePlayer({
       window.removeEventListener('pagehide', onPageHide)
       teardownMediaSession()
       if (howl) {
+        howl.pause()
         howl.stop()
         howl.unload()
         howl = null
@@ -2858,6 +2885,6 @@ export function usePlayer({
       savePlayerStateToStorage, loadPlayerStateFromStorage,
       restoreUiState, restorePlaybackState, savePlaybackTimeIfNeeded,
       setPlayerPersistSuspended,
-      setupMediaSessionHandlers, teardownMediaSession, getHowl,
+      setupMediaSessionHandlers, teardownMediaSession, getHowl, stopForAuthLoss,
     }
 }

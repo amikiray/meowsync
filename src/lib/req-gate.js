@@ -11,10 +11,21 @@
 //   gate.invalidate()                    // 作废一切在途（含未认领的下一次）
 export function createReqGate() {
   let seq = 0
+  const listeners = new Set()
   return {
     claim: () => ++seq,
-    invalidate: () => { seq++ },
+    invalidate: () => {
+      seq++
+      for (const fn of listeners) {
+        try { fn() } catch { /* 清理回调不阻断主流程 */ }
+      }
+    },
     isCurrent: (t) => t === seq,
     current: () => seq, // 不认领的快照——「期间有没有新认领」的比对基线
+    onInvalidate: (fn) => {
+      if (typeof fn !== 'function') return () => {}
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
   }
 }
