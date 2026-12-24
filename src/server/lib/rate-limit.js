@@ -4,7 +4,9 @@
 // 真实地址——不信客户端自带 XFF（可伪造轮换绕过），也不让 LAN 全员挤
 // 'local' 桶
 const { clientIp } = require('./env');
-const rateBuckets = new Map();
+// 按路由 key 分桶：避免公开端点（healthz/audio-proxy/dl-token/remote-upgrade）被
+// 多 IP / IPv6 /64 灌满 MAX_BUCKETS 后饿死其他鉴权端点或容器健康检查
+const ipBucketsByKey = new Map();
 
 // 满容策略（两表共用语义）：先按各表窗口扫过期键，仍超上限则拒绝为新 key
 // 建桶——灌桶方的每个新 key 都被拒（自食其果），存量桶的限流语义不受洪泛
@@ -12,10 +14,21 @@ const rateBuckets = new Map();
 // 新鲜 key 先被逐——洪泛反而成了洗限流计数的工具
 const MAX_BUCKETS = 5000;
 
+function getIpBucketMap(key) {
+  const k = String(key);
+  let map = ipBucketsByKey.get(k);
+  if (!map) {
+    map = new Map();
+    ipBucketsByKey.set(k, map);
+  }
+  return map;
+}
+
 // 只读预检：不消耗额度、不建新桶——用于令牌/全局账号等失败记账桶在昂贵校验
 // 或 tokenMatches 前先拦已被锁的源，防止单 IP/分布式无限试探回 200 绕过限流
 function isRateLimitedForIp(key, ip, limit) {
-  const hits = rateBuckets.get(`${key}:${ip}`);
+  const map = ipBucketsByKey.get(String(key));
+  const hits = map?.get(String(ip));
   if (!hits || hits.length < limit) return false;
   const now = Date.now();
   return hits.filter(t => now - t < 60000).length >= limit;
@@ -29,18 +42,19 @@ function isRateLimited(c, key, limit) {
 // WS upgrade 没有 ctx，remote.js 用 clientIpFromHeaders 取 IP 后直调本函数——
 // 两侧桶表/满容策略/TRUST_PROXY 取 IP 语义完全同源
 function rateLimitForIp(key, ip, limit) {
-  const bucketKey = `${key}:${ip}`;
+  const map = getIpBucketMap(key);
+  const ipKey = String(ip);
   const now = Date.now();
-  const hits = (rateBuckets.get(bucketKey) || []).filter(t => now - t < 60000);
+  const hits = (map.get(ipKey) || []).filter(t => now - t < 60000);
   if (hits.length >= limit) return false;
   hits.push(now);
-  if (!rateBuckets.has(bucketKey) && rateBuckets.size >= MAX_BUCKETS) {
-    for (const [k, v] of rateBuckets) {
-      if (!v.some(t => now - t < 60000)) rateBuckets.delete(k);
+  if (!map.has(ipKey) && map.size >= MAX_BUCKETS) {
+    for (const [k, v] of map) {
+      if (!v.some(t => now - t < 60000)) map.delete(k);
     }
-    if (rateBuckets.size >= MAX_BUCKETS) return false; // 满容拒新——存量桶不受影响
+    if (map.size >= MAX_BUCKETS) return false; // 满容拒新——存量桶不受影响
   }
-  rateBuckets.set(bucketKey, hits);
+  map.set(ipKey, hits);
   return true;
 }
 

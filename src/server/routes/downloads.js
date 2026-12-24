@@ -302,6 +302,8 @@ const ARTIFACT_MIME = {
 };
 app.get('/downloads/songs/:songId/file', async (c) => {
   try {
+    const reqSignal = c.req.raw?.signal;
+    if (reqSignal?.aborted) return c.body(null, 499);
     const songId = c.req.param('songId');
     const { playlistId, kind } = c.req.query();
     if (!playlistId) return fail(c, 400, '缺少 playlistId 参数');
@@ -432,6 +434,15 @@ app.get('/downloads/songs/:songId/file', async (c) => {
       // Web ReadableStream.cancel 立刻触发 stream.destroy() 释放 fd（裸 Node
       // ReadStream 交 Hono c.body 在早取消时不会建 asyncIterator 致 fd 泄漏）
       stream = fs.createReadStream(filePath, { fd, start, end, autoClose: true });
+      if (reqSignal) {
+        const onAbort = () => stream.destroy();
+        if (reqSignal.aborted) {
+          stream.destroy();
+          return c.body(null, 499);
+        }
+        reqSignal.addEventListener('abort', onAbort, { once: true });
+        stream.once('close', () => reqSignal.removeEventListener('abort', onAbort));
+      }
     } catch (e) {
       closeFd();
       throw e;

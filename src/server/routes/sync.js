@@ -12,6 +12,7 @@
 const { Hono } = require('hono');
 const { streamSSE } = require('hono/streaming');
 const { csrfOriginOk, sessionTokenFromCookie } = require('../lib/auth-gate');
+const { tokenMatches } = require('../lib/token-eq');
 const { rateLimit } = require('../lib/rate-limit');
 const { readJsonBody } = require('../lib/http-body');
 const { fail, handleError } = require('../lib/http-error');
@@ -85,11 +86,12 @@ function broadcastChanged(userId, seq) {
 }
 
 // 会话吊销时关闭关联的常驻 SSE 连接（与 WS revokeConnections 对齐）
-function revokeSseConnections({ userId, tokenId } = {}) {
+function revokeSseConnections({ userId, tokenId, anonymous } = {}) {
   for (const [uid, subs] of sseSubscribers) {
     for (const s of [...subs]) {
       if ((tokenId && s._msSessionTokenId === tokenId)
-        || (userId != null && String(userId) === uid && s._msSessionUserId != null)) {
+        || (userId != null && String(userId) === uid && s._msSessionUserId != null)
+        || (anonymous && s._msAuthMode === 'anonymous')) {
         try { s._msRevoke?.(); } catch { /* 已关闭 */ }
       }
     }
@@ -164,13 +166,32 @@ app.get('/sync/events', (c) => {
   if (!rateLimit(c, 'sync-events', 30)) {
     return fail(c, 429, '请求太频繁，稍后再试');
   }
+  // HEAD 探活直接返头不建流：Hono 对 HEAD 丢弃 stream.responseReadable 而不调
+  // cancel()，进 streamSSE 会把订阅者与 25s 定时器永久留在内存直到占满槽位
+  if (c.req.method === 'HEAD') {
+    return c.body(null, 200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    });
+  }
+  const reqSignal = c.req.raw?.signal;
+  if (reqSignal?.aborted) {
+    return c.body(null, 499);
+  }
   const rawToken = sessionTokenFromCookie(c.req.header('cookie'));
   const sess = c.get('user') || sessionsRepo.peekSession(rawToken);
   const uid = sess ? String(sess.userId) : 'default';
   const sessTokenId = (sess && rawToken) ? sessionsRepo.tokenId(rawToken) : null;
   const sessUserId = sess ? sess.userId : null;
+  const hasValidDownloadToken = Boolean(
+    process.env.DOWNLOAD_TOKEN
+    && tokenMatches(c.req.header('x-download-token'), process.env.DOWNLOAD_TOKEN)
+  );
+  const authMode = sess ? 'session' : (hasValidDownloadToken ? 'token' : 'anonymous');
   c.header('X-Accel-Buffering', 'no');
   return streamSSE(c, async (stream) => {
+    if (reqSignal?.aborted) return;
     // 桶满软拒：此处连接已 200 建立（不能走 fail()——非 2xx 会 fail
     // the connection 永不重试）。裸写 retry: 行把浏览器重连退避刷成
     // 30s，随后直接 return 让 run() 的 finally 关流：EOF 触发
@@ -190,17 +211,32 @@ app.get('/sync/events', (c) => {
     }
     stream._msSessionTokenId = sessTokenId;
     stream._msSessionUserId = sessUserId;
+    stream._msAuthMode = authMode;
     set.add(stream);
     // timer 声明提前到 finally 可见处——配合下面「onAbort 先注册、
     // clearInterval 收口 finally」的加固（注释见 promise 内）
     let timer;
+    let onReqAbort;
     try {
       await new Promise((resolve) => {
-        if (stream.aborted || stream.closed) { resolve(); return; }
+        if (stream.aborted || stream.closed || reqSignal?.aborted) { resolve(); return; }
         stream._msRevoke = () => resolve();
         stream.onAbort(() => resolve());
+        if (reqSignal) {
+          onReqAbort = () => resolve();
+          reqSignal.addEventListener('abort', onReqAbort, { once: true });
+        }
         timer = setInterval(() => {
-          if (stream.aborted || stream.closed) { resolve(); return; }
+          if (stream.aborted || stream.closed || reqSignal?.aborted) { resolve(); return; }
+          // 心跳顺带核验跨进程吊销（CLI reset-password.mjs），session 失效即收流
+          if (sessTokenId) {
+            try {
+              if (!sessionsRepo.findValidTokenIds([sessTokenId]).has(sessTokenId)) {
+                resolve();
+                return;
+              }
+            } catch { /* DB 瞬态异常不误断 */ }
+          }
           void stream.write(': ping\n\n');
         }, SSE_HEARTBEAT_MS);
         timer.unref?.();
@@ -208,6 +244,7 @@ app.get('/sync/events', (c) => {
     } finally {
       // 双保险：abort-resolve/revoke/异常/将来新增 return 路殊途同归
       clearInterval(timer);
+      if (reqSignal && onReqAbort) reqSignal.removeEventListener('abort', onReqAbort);
       stream._msRevoke = null;
       set.delete(stream);
       // 跨 await 后仅当 Map 中仍是本 set 时才删键——防 broadcastChanged 摘空后

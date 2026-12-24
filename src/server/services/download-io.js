@@ -118,11 +118,15 @@ function describeError(error) {
 // 已知盲区：写端背压（慢盘）与上游停滞都会停发 'data'，极端慢盘会被误判停滞
 const STALL_MS = 30000;
 function watchStall(stream, stallMs = STALL_MS, maxTotalMs = 0) {
+  if (!stream || stream.destroyed || stream.closed) return;
   let lastData = Date.now();
   const started = Date.now();
   const onData = () => { lastData = Date.now(); };
   const timer = setInterval(() => {
-    if (stream.destroyed) return;
+    if (stream.destroyed || stream.closed) {
+      clearInterval(timer);
+      return;
+    }
     if (Date.now() - lastData > stallMs) {
       stream.destroy(new Error('下载流停滞超时'));
       return;
@@ -149,7 +153,7 @@ function hasNonIdentityEncoding(headers) {
 
 // 手动逐跳跟随重定向：axios maxRedirects 内部跟随、每跳不再过校验，
 // 302→http://169.254.169.254 之类的重定向投毒必须逐跳拦截
-async function fetchStream(rawUrl, { timeout, signal, headers, allowedHost }) {
+async function fetchStream(rawUrl, { timeout, signal, headers, allowedHost, retryable4xx = null }) {
   let url = rawUrl;
   // 整次请求（含全部重定向跳）共享一张 pin 表：URL 阶段 checkHostPublic 与
   // 实际建连是两次独立解析（TOCTOU），socket 层 lookup 强制每次建连只能落
@@ -224,12 +228,16 @@ async function fetchStream(rawUrl, { timeout, signal, headers, allowedHost }) {
     } catch (error) {
       // 4xx/5xx 的响应流无人消费会悬挂 keep-alive socket——显式销毁
       error.response?.data?.destroy?.();
-      // 4xx（除 429）对该 URL 是确定性失败：重试三次白打上游。5xx/429/超时保留可重试
+      // 4xx（除 429 及调用方显式允许重试的状态码如签名 URL 403/410）对该 URL 是确定性失败：
+      // 重试三次白打上游。5xx/429/超时保留可重试
       const status = error.response?.status;
       if (status >= 400 && status < 500 && status !== 429) {
+        const isRetryable = Array.isArray(retryable4xx) && retryable4xx.includes(status);
         // upstreamStatus 挂状态码——跨模块消费者（services/youtube-resolve
-        // 的闸控探测）按码判定，不耦合 message 文案
-        const err = fatalError(`上游返回 ${status}`);
+        // 的闸控探测、file-downloader 的解锁缓存驱逐）按码判定，不耦合 message 文案
+        const err = isRetryable
+          ? new Error(`上游返回 ${status}`)
+          : fatalError(`上游返回 ${status}`);
         err.upstreamStatus = status;
         throw err;
       }
@@ -552,6 +560,7 @@ module.exports = {
   penetratesCandidates,
   throwIfAborted,
   describeError,
+  watchStall,
   fetchStream,
   removePartial,
   streamToFile,

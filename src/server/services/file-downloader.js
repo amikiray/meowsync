@@ -2,7 +2,9 @@ const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
 const { spawn, spawnSync } = require('child_process');
-const { callNeteaseApi, resolveSongUrls, resolveTrackUnlock, qqUnlockInfo } = require('./netease-api');
+const {
+  callNeteaseApi, resolveSongUrls, resolveTrackUnlock, qqUnlockInfo, forgetSongUnlock
+} = require('./netease-api');
 // qq_ 外源解锁源集（恒 ['youtube','bilibili']——pyncmd 是网易数值 id
 // 直解器对 qq_<mid> 无语义，[canonical:QQ-UNLOCK-ORDER]）
 const { QQ_UNLOCK_SOURCES } = require('./unlock');
@@ -118,10 +120,34 @@ const isBiliCdnHost = (h) => BILI_CDN_HOSTS.some(x => h === x || h.endsWith('.' 
 // （崩溃不留半截最终工件）。.part 写与 streamToFile 同闸 O_NOFOLLOW：
 // 预埋的符号链接不能把拷贝引到下载树外——ELOOP 落下方共享 catch；
 // copyFile 只收路径表达不了 O_NOFOLLOW，FICLONE 瞬时克隆随之放弃
-async function copyCachedFile(src, dest, signal) {
+// 缓存复用拷贝：以单次 openSync + fstatSync 锁住源 inode 并校验 size/ino，
+// 防止 findComplete→open 窗口内 sweep 驱逐后并发重建 0 字节/半截新档被当完整档落盘
+async function copyCachedFile(src, dest, signal, { expectedIno = 0, expectedSize = 0 } = {}) {
   const partPath = `${dest}.part`;
+  let srcFd = -1;
+  let reader = null;
+  const closeSrcFd = () => {
+    if (srcFd < 0) return;
+    const cur = srcFd;
+    srcFd = -1;
+    try { fs.closeSync(cur); } catch { /* already closed */ }
+  };
   try {
     throwIfAborted(signal);
+    srcFd = fs.openSync(src, fs.constants.O_RDONLY);
+    const srcStat = fs.fstatSync(srcFd);
+    if (!srcStat.isFile() || srcStat.size <= 0
+      || (expectedIno && srcStat.ino !== expectedIno)
+      || (expectedSize > 0 && srcStat.size !== expectedSize)) {
+      throw new Error('媒体缓存文件已变更或截断');
+    }
+    try {
+      reader = fs.createReadStream(src, { fd: srcFd, autoClose: true });
+      srcFd = -1; // fd 交由 reader 持有
+    } catch (e) {
+      closeSrcFd();
+      throw e;
+    }
     const partFd = fs.openSync(partPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW);
     // fd 是裸数字无 GC——createWriteStream 构造期抛错要手动收
@@ -133,9 +159,15 @@ async function copyCachedFile(src, dest, signal) {
       throw e;
     }
     // pipeline 透传 signal：取消/停机时立即中断 GB 级缓存搬运
-    await pipeline(fs.createReadStream(src), writer, signal ? { signal } : {});
+    await pipeline(reader, writer, signal ? { signal } : {});
+    const writtenSize = fs.statSync(partPath).size;
+    if (writtenSize !== srcStat.size) {
+      throw new Error(`缓存拷贝字节不完整（${writtenSize}/${srcStat.size}）`);
+    }
     fs.renameSync(partPath, dest);
   } catch (e) {
+    if (reader && !reader.destroyed) reader.destroy();
+    closeSrcFd();
     removePartial(partPath);
     throw e;
   }
@@ -196,7 +228,10 @@ async function downloadExternalAudio(bvM, ytM, outputPath, bitrate, onProgress, 
         ? 'mp4'
         : (mimeExt && AUDIO_EXTS.has(mimeExt) ? mimeExt : 'm4a');
       const finalPath = pathWithExt(outputPath, ext);
-      await copyCachedFile(hit.binPath, finalPath, signal);
+      await copyCachedFile(hit.binPath, finalPath, signal, {
+        expectedIno: hit.meta.ino || 0,
+        expectedSize: hit.meta.size || 0,
+      });
       onProgress && onProgress(100); // 复用无下载进度段——直报满档
       console.info(`[media-cache] 命中缓存 ${hit.meta.key}（${(hit.meta.size / 1048576).toFixed(1)} MB）`);
       return {
@@ -667,7 +702,10 @@ async function downloadExternalVideo(bvM, ytM, outputPath, onProgress, signal, p
     if (vHit && vHit.meta.muxed === true) {
       throwIfAborted(signal);
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      await copyCachedFile(vHit.binPath, outputPath, signal);
+      await copyCachedFile(vHit.binPath, outputPath, signal, {
+        expectedIno: vHit.meta.ino || 0,
+        expectedSize: vHit.meta.size || 0,
+      });
       const size = fs.statSync(outputPath).size;
       onProgress && onProgress(100);
       console.info(`[media-cache] 命中缓存 ${vHit.meta.key}（${(vHit.meta.size / 1048576).toFixed(1)} MB，合流整段直落）`);
@@ -846,7 +884,10 @@ async function downloadExternalVideo(bvM, ytM, outputPath, onProgress, signal, p
             let vcodec;
             let vMeta;
             if (v === null) {
-              await copyCachedFile(cachedSrc.binPath, videoTmp, signal);
+              await copyCachedFile(cachedSrc.binPath, videoTmp, signal, {
+                expectedIno: cachedSrc.meta.ino || 0,
+                expectedSize: cachedSrc.meta.size || 0,
+              });
               console.info(`[media-cache] 命中缓存 ${cachedSrc.meta.key}（作合流视频轨）`);
               onProgress && onProgress(75);
               vcodec = cachedSrc.meta.codec || codecOf(cachedSrc.meta.contentType);
@@ -984,7 +1025,7 @@ async function downloadVideo(songId, outputPath, onProgress, signal, providerDat
 // urls[] 是同字节镜像组（与代理侧 mint 逐试同语义——首链死掉自动换镜像，
 // abort/本地确定性 errno 不陪跑）；数值域调用方只传单 url 零行为差。
 // 委托面：downloadNeteaseAudio 尾段、qq 外源腿、qq 升级腿三用。
-async function persistResolvedItem(item, outputPath, onProgress, signal) {
+async function persistResolvedItem(item, outputPath, onProgress, signal, { songId = null } = {}) {
   throwIfAborted(signal);
   // 扩展名按真实来源修正（youtube→m4a 等）：路径互斥锁仍挂在占位 .mp3 键上，
   // 互斥语义不变（同一歌单同曲永远同键），只是落盘文件名更诚实。
@@ -997,9 +1038,11 @@ async function persistResolvedItem(item, outputPath, onProgress, signal) {
       AUDIO_EXTS.has(item.type) ? item.type : 'mp3'));
   fs.mkdirSync(path.dirname(finalPath), { recursive: true });
   const mirrors = Array.isArray(item.urls) && item.urls.length ? item.urls : [item.url];
-  let audioResponse = null;
+  let saved = null;
   let usedUrl = item.url;
   let lastErr = null;
+  let sawAuthExpired = false;
+  let sawRetryable = false;
   for (const u of mirrors) {
     // googlevideo 签名 URL 按请求形态记账：裸 GET 既可能 403 又会毒化该
     // URL 的后续 Range 请求——解锁链产出 googlevideo（youtube provider）
@@ -1015,30 +1058,48 @@ async function persistResolvedItem(item, outputPath, onProgress, signal) {
       }
     } catch { /* 非法 URL 按非 bili */ }
     try {
-      const resp = await fetchStream(u, { timeout: 300000, signal, headers: audioHeaders });
-      if (resp.status === 200 || resp.status === 206) {
-        audioResponse = resp;
-        usedUrl = u;
-        break;
+      // 签名/解锁 CDN 的 403/410 常见于缓存签名过期或边缘节点拒绝——保持可重试，
+      // 并在全镜像失败后驱逐 unlockCache 使下次重试拿到新鲜签名 URL
+      const resp = await fetchStream(u, {
+        timeout: 300000,
+        signal,
+        headers: audioHeaders,
+        retryable4xx: [403, 410],
+      });
+      if (resp.status !== 200 && resp.status !== 206) {
+        resp.data.destroy();
+        lastErr = fatalError(`上游返回 ${resp.status}`);
+        continue;
       }
-      resp.data.destroy();
-      lastErr = fatalError(`上游返回 ${resp.status}`);
+      // streamToFile 留在镜像循环内：首条镜像 200 后中途断流/停滞/截断时自动切备用镜像
+      saved = await streamToFile(resp, finalPath, {
+        maxBytes: MAX_AUDIO_BYTES,
+        onProgress,
+        maxTotalMs: 300000 // 总时长与头超时对齐 5min
+      });
+      usedUrl = u;
+      break;
     } catch (e) {
       throwIfAborted(signal);   // abort 不陪跑剩余镜像——与代理侧 halt 同语义
       // 本地确定性病（fatal errno——ENOSPC 等）换镜像也救不了，穿透；
-      // ERR_DNS_GUARD_BLOCKED 等 URL 级拦截/上游 4xx 只死本条镜像照常逐试
+      // ERR_DNS_GUARD_BLOCKED 等 URL 级拦截/上游 4xx/中段断流只死本条镜像照常逐试
       if (penetratesCandidates(e)) throw e;
+      if (e?.upstreamStatus === 403 || e?.upstreamStatus === 410) sawAuthExpired = true;
+      if (!e?.fatal) sawRetryable = true;
       lastErr = e;
     }
   }
-  if (!audioResponse) {
+  if (!saved) {
+    if (songId != null && sawAuthExpired) {
+      try { forgetSongUnlock(songId); } catch { /* 清缓存失败不影响错误抛出 */ }
+    }
+    if (lastErr?.fatal && sawRetryable) {
+      const retryErr = new Error(lastErr.message);
+      if (lastErr.upstreamStatus !== undefined) retryErr.upstreamStatus = lastErr.upstreamStatus;
+      throw retryErr;
+    }
     throw lastErr || fatalError('上游无可用镜像');
   }
-  const saved = await streamToFile(audioResponse, finalPath, {
-    maxBytes: MAX_AUDIO_BYTES,
-    onProgress,
-    maxTotalMs: 300000 // 总时长与头超时对齐 5min
-  });
   return {
     path: saved.path,
     size: saved.size,
@@ -1130,7 +1191,7 @@ async function downloadNeteaseAudio(neteaseId, outputPath, bitrate, onProgress, 
     unblockedBr: songData.unblockedBr,
     unblockedSource: songData.unblockedSource,
     timeMs: songData.time,
-  }, outputPath, onProgress, signal);
+  }, outputPath, onProgress, signal, { songId: neteaseId });
 }
 
 // providerData：任务行快照的源私有字段（{qq:{mediaMid}}/{bilibili:{bvid,cid,page}}/
@@ -1214,10 +1275,36 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
           signal
         });
       } catch (e) {
-        // 非匿名拒答形态（瞬断/风控/abort）不进解锁判定——照旧穿透：
-        // 任务级 ≤3 重试是瞬时毛刺的正解，不为它烧解锁链
-        if (!e?.qqAnonDenied) throw e;
+        // 匿名拒答与过期 Cookie 导致的凭证拒答（retcode=104009 / nodeCode=1000）
+        // 均走手动绑定→外源解锁兜底（与播放侧 /qq/stream 同口径）；其余网络瞬断照旧穿透重试
+        const qqAuthDenied = Boolean(e?.qqAnonDenied || e?.retcode === 104009 || e?.nodeCode === 1000);
+        if (!qqAuthDenied) throw e;
         qqErr = e;
+      }
+      // 拿到 QQ 直链 URL 后先尝试拉流落盘：若 QQ CDN 返回 4xx/空流/不可用，
+      // 降级为无 hit 落入下方手动绑定→外源解锁兜底链，避免死在单条直链上
+      let saved = null;
+      if (hit) {
+        try {
+          throwIfAborted(signal);
+          const finalPath = pathWithExt(outputPath, qq.QUALITY_TIERS[hit.tier]?.ext || 'm4a');
+          fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+          const resp = await fetchStream(hit.url, { timeout: 300000, signal });
+          if (resp.status !== 200 && resp.status !== 206) {
+            resp.data.destroy();
+            throw fatalError(`上游返回 ${resp.status}`);
+          }
+          saved = await streamToFile(resp, finalPath, {
+            maxBytes: MAX_AUDIO_BYTES, onProgress, maxTotalMs: 300000
+          });
+        } catch (e) {
+          throwIfAborted(signal);
+          errnoToFatal(e);
+          if (e?.aborted || penetratesCandidates(e)) throw e;
+          console.warn(`[download] ${trackId} QQ 直链拉流失败，回落手动绑定/外源解锁: ${describeError(e)}`);
+          qqErr = e;
+          hit = null;
+        }
       }
       // unlockErr/manualErr 挂外侧：几腿全灭时终错要拼上各腿死因，不再只留
       // console.warn
@@ -1271,7 +1358,7 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
             const unblockedItem = await persistResolvedItem({
               url: r.resolved.url, urls: r.resolved.urls, type: r.resolved.ext,
               unblockedBr: r.resolved.br, timeMs: r.resolved.timeMs,
-            }, outputPath, onProgress, signal);
+            }, outputPath, onProgress, signal, { songId: trackId });
             console.info(`[download] ${trackId} 自有源败亡——外源解锁 ${r.resolved.source} 成功`);
             return {
               ...unblockedItem, br: r.resolved.br ?? null, unblocked: true,
@@ -1298,10 +1385,12 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
           + `${manualErr ? `（manual=${describeError(manualErr)}）` : ''}`
           + `${unlockErr ? `（unlock=${describeError(unlockErr)}）` : ''}`);
         if (qqErr.qqAnonDenied) combined.qqAnonDenied = true;
-        // fatal 分档与下方 !hit 全灭同权：任一腿瞬时死保 ≤3 重试权，全腿
-        // 窗内确定性归 fatal——匿名主流败亡（qqAnonDenied+全源确定性败）
-        // 丢 fatal 会让每次任务级重试白烧整条解锁链
-        if (unlockErr?.fatal && (!manualErr || manualErr.fatal)) combined.fatal = true;
+        // fatal 分档与下方 !hit 全灭同权：仅当 QQ 自身为确定性失败且外源/手动腿皆确定性失败时
+        // 才判 fatal；若 QQ 直链仅遇瞬态网络/CDN 抖动，即使外源无候选也必须保留任务级重试权
+        const qqDeterministic = Boolean(
+          qqErr.fatal || qqErr.qqAnonDenied || qqErr.retcode === 104009 || qqErr.nodeCode === 1000
+        );
+        if (qqDeterministic && unlockErr?.fatal && (!manualErr || manualErr.fatal)) combined.fatal = true;
         throw combined;
       }
       if (!hit) {
@@ -1319,17 +1408,6 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
         if ((unlockErr && !unlockErr.fatal) || (manualErr && !manualErr.fatal)) throw new Error(msg);
         throw fatalError(msg);
       }
-      throwIfAborted(signal);
-      const finalPath = pathWithExt(outputPath, qq.QUALITY_TIERS[hit.tier]?.ext || 'm4a');
-      fs.mkdirSync(path.dirname(finalPath), { recursive: true });
-      const resp = await fetchStream(hit.url, { timeout: 300000, signal });
-      if (resp.status !== 200 && resp.status !== 206) {
-        resp.data.destroy();
-        throw fatalError(`上游返回 ${resp.status}`);
-      }
-      const saved = await streamToFile(resp, finalPath, {
-        maxBytes: MAX_AUDIO_BYTES, onProgress, maxTotalMs: 300000
-      });
       // bv-only 升级腿：到手档低于请求档时借外源解锁再试一脚——只解
       // bilibili（裁决 D2：yt ~130-160k opus 对 M500 128k ×1.25 margin 永不
       // 胜；bv 匿名 AAC 132/192k+cookie flac 是唯一真升级通道）。判据是
@@ -1637,11 +1715,37 @@ async function downloadLyrics(songId, outputPath, signal, providerData) {
       text = `[re:MeowSync ${hit.extId || hit.source}]`
         + `${alignedBy ? `\n[ve:align-${alignedBy}]` : ''}\n${text}`;
       // AI 译文缓存键同样挂 extId——ai.js 词源白名单扩展后下载链零改动受益。
-      // 手录行 extId=null：song_id = NULL 恒无行 → ?.tlyric → || '' 安全
-      // （'manual' 本不在 /ai 词源白名单，有键也读不出——null 是更诚实的
-      // 「无缓存键」形态）
-      const extTrans = lyricAiRepo.getCachedTranslation(hit.extId)?.tlyric || '';
-      const written = writeLrcFile(mergeLrcTrans(text, extTrans));
+      // 手选 netease_<id> / qq_<mid> 绑定行：落库仅存主 lrc，下载侧与播放侧
+      // （routes/ai.js:49-88）对齐，补拉官方 tlyric/romalrc 或 QQ trans 合并入工件
+      let extTrans = lyricAiRepo.getCachedTranslation(hit.extId)?.tlyric || '';
+      let extRoma = '';
+      if (hit.source === 'netease' && typeof hit.extId === 'string') {
+        const nm = /^netease_(\d+)$/.exec(hit.extId);
+        if (nm) {
+          if (!extTrans) extTrans = lyricAiRepo.getCachedTranslation(nm[1])?.tlyric || '';
+          try {
+            const nr = await callNeteaseApi('lyric', { id: nm[1] }, { signal });
+            if (nr?.body?.code === 200) {
+              const officialTrans = nr.body.tlyric?.lyric || '';
+              if (officialTrans) extTrans = officialTrans;
+              extRoma = nr.body.romalrc?.lyric || '';
+            }
+          } catch (e) {
+            throwIfAborted(signal);
+          }
+        }
+      } else if (hit.source === 'qq' && typeof hit.extId === 'string') {
+        const qm = /^qq_([A-Za-z0-9]{1,32})$/.exec(hit.extId);
+        if (qm) {
+          try {
+            const qr = await qq.getLyric(qm[1], signal);
+            if (qr?.trans) extTrans = qr.trans;
+          } catch (e) {
+            throwIfAborted(signal);
+          }
+        }
+      }
+      const written = writeLrcFile(mergeLrcLayers(text, extRoma, extTrans));
       // 补轴产物的质量档透出给调用方/日志（alignedBy='llm'|'heuristic'）
       if (alignedBy) written.alignedBy = alignedBy;
       return written;

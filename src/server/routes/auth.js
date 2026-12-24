@@ -100,6 +100,8 @@ app.post('/auth/setup', async (c) => {
     return fail(c, 409, '管理员已存在，请直接登录');
   }
   console.log(`[auth] 管理员 '${user.username}' 已创建（首个用户，登录体系启用）`);
+  // 建号即切换进登录态：踢掉启用认证前建立的匿名 WS/SSE 长连接，防预初始化残留旁路
+  sessionsRepo.notifyRevoke({ anonymous: true });
   const raw = sessionsRepo.createSession(user.id, {
     ip: clientIp(c), userAgent: c.req.header('user-agent') || ''
   });
@@ -176,6 +178,9 @@ app.post('/auth/logout', (c) => {
   // 强制登出骚扰：响应里的 Set-Cookie 清 cookie 对跨站表单也生效）
   if (!csrfOriginOk(c)) {
     return fail(c, 403, '非法请求来源');
+  }
+  if (!rateLimit(c, 'auth-logout', 30)) {
+    return fail(c, 429, '请求太频繁，稍后再试');
   }
   const raw = getCookie(c, COOKIE_NAME);
   if (raw) {

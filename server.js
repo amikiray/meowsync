@@ -82,8 +82,13 @@ app.use('*', compress());
 app.get('/ping', (c) => c.json({ ok: true }));
 app.get('/healthz', (c) => {
   // 未认证的写探测端点必须限流——每调一次就是一趟 WAL fsync，
-  // 裸奔会被刷成 IO 放大型 DoS（SD 卡/廉价 VPS 盘上真实）
-  if (!rateLimit(c, 'healthz', 30)) {
+  // 裸奔会被刷成 IO 放大型 DoS（SD 卡/廉价 VPS 盘上真实）；
+  // 仅当真实 TCP 对端是 loopback 且无 X-Forwarded-For 头时（本机 Docker HEALTHCHECK / launchd 直连）
+  // 豁免外部限流桶，防 TRUST_PROXY 下客户端伪造 X-Forwarded-For: 127.0.0.1 绕过限流
+  const remoteAddr = c.env?.incoming?.socket?.remoteAddress || '';
+  const isLoopback = (remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1')
+    && !c.req.header('x-forwarded-for');
+  if (!isLoopback && !rateLimit(c, 'healthz', 30)) {
     return c.json({ ok: false, message: 'rate limited' }, 429);
   }
   try {

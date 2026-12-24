@@ -67,7 +67,7 @@ async function authGate(c, next) {
   // tokenMatches（防 429/200 差值构成无上限单 IP 爆破面）；合法客户端从不
   // 消耗失败桶，无头请求不进此闸仍走正常 401 面
   const providedToken = c.req.header('x-download-token');
-  if (providedToken !== undefined) {
+  if (providedToken !== undefined && process.env.DOWNLOAD_TOKEN) {
     if (isRateLimited(c, 'dl-token', 30)) {
       return fail(c, 429, 'Too Many Requests');
     }

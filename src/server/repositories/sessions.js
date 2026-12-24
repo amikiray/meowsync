@@ -96,8 +96,28 @@ function notifyRevoke(scope) {
 function deleteSession(rawToken) {
   if (!rawToken) return;
   const tid = tokenId(rawToken);
-  getDb().prepare('DELETE FROM sessions WHERE id = ?').run(tid);
-  notifyRevoke({ tokenId: tid });
+  const res = getDb().prepare('DELETE FROM sessions WHERE id = ?').run(tid);
+  if (res.changes > 0) notifyRevoke({ tokenId: tid });
+}
+
+// 批量存在性检查：供长连接（WS / SSE）周期性核对跨进程吊销（如 CLI reset-password.mjs），
+// 返回仍在有效期内的 tokenId 集合
+function findValidTokenIds(tokenIds) {
+  const unique = [...new Set((Array.isArray(tokenIds) ? tokenIds : []).filter(Boolean))];
+  const valid = new Set();
+  if (!unique.length) return valid;
+  const db = getDb();
+  const now = Date.now();
+  // SQLite 单语句参数上限保守按 200 分片
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db.prepare(
+      `SELECT id FROM sessions WHERE id IN (${placeholders}) AND expires_at > ? AND not_after > ?`
+    ).all(...chunk, now, now);
+    for (const r of rows) valid.add(r.id);
+  }
+  return valid;
 }
 
 // 改密/「登出所有设备」用
@@ -117,7 +137,7 @@ function sweepExpired() {
 
 module.exports = {
   createSession, resolveSession, peekSession, deleteSession, deleteAllForUser,
-  onRevoke, sweepExpired, IDLE_TTL_MS, ABSOLUTE_TTL_MS,
+  onRevoke, notifyRevoke, findValidTokenIds, sweepExpired, IDLE_TTL_MS, ABSOLUTE_TTL_MS,
   // WS 侧按它给连接钉会话身份（remote.js 的 revokeConnections 对照键）
   tokenId
 };
