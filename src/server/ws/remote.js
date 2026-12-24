@@ -64,6 +64,17 @@ function send(ws, msg) {
   }
 }
 
+// 优雅关连 + 强拆兜底：对端不回 Close 帧时 ws 默认 closeTimeout 长达 30s，
+// 统一挂短定时强拆（.unref 不拦退出），防止慢消费者/超频/被顶替/吊销连接长期占槽占缓冲
+function closeWithFallback(ws, code, reason, ms = 3000) {
+  try { ws.close(code, reason); } catch { /* 已在关闭中 */ }
+  setTimeout(() => {
+    if (ws.readyState !== ws.CLOSED) {
+      try { ws.terminate(); } catch { /* 已断 */ }
+    }
+  }, ms).unref();
+}
+
 function broadcastStr(str) {
   for (const ctrl of controllers) {
     if (ctrl.readyState !== ctrl.OPEN) continue;
@@ -73,7 +84,7 @@ function broadcastStr(str) {
       ctrl.overBudgetFrames = (ctrl.overBudgetFrames || 0) + 1;
       if (ctrl.overBudgetFrames >= SLOW_CONSUMER_FRAMES) {
         ctrl.overBudgetFrames = 0;
-        ctrl.close(1013, 'slow consumer');
+        closeWithFallback(ctrl, 1013, 'slow consumer', 3000);
       }
       continue;
     }
@@ -304,21 +315,25 @@ function attachRemoteControl(server, options = {}) {
     // logout/deleteAllForUser 吊销会话时按它收掉已建连接——WS 不吃
     // HTTP 401 语义，不主动收会一直挂着死会话收发控制面消息
     let wsSession = null;
+    let wsAuthMode = 'anonymous';
     try {
       // 鉴权级联：session cookie（浏览器登录态，同源握手天然携带）→
       // REMOTE_TOKEN 子协议/?token=（非浏览器客户端旁路，不落 URL 日志优先）。
       // 先于容量检查——未认证客户端不应能经 401/503 差异探测连接数状态。
-      // 两者皆未配置时保持开放（局域网自用兼容；公网部署必须启用登录或配 token）
+      // 两者皆未配置且未设 SETUP_TOKEN 时保持开放（局域网自用兼容；设了 SETUP_TOKEN
+      // 说明正处于公网首启保护窗，同样拒匿名升级防止 /auth/setup 前占位旁路）
       const sess = sessionFromCookieHeader(req.headers.cookie || '');
       if (sess) {
         wsSession = {
           userId: sess.userId,
           tokenId: sessionsRepo.tokenId(sessionTokenFromCookie(req.headers.cookie || ''))
         };
+        wsAuthMode = 'session';
       }
       if (!sess) {
         const provided = tokenFromProtocols(req) ?? url.searchParams.get('token');
-        const needsCheck = Boolean(token) || authEnabled();
+        const setupGated = Boolean(process.env.SETUP_TOKEN) && !authEnabled();
+        const needsCheck = Boolean(token) || authEnabled() || setupGated;
         if (needsCheck) {
           const ip = clientIpFromHeaders(req.headers, req.socket?.remoteAddress);
           // 先预检失败桶再走 tokenMatches：单 IP 错满 20/min 后窗内直接 429，
@@ -327,9 +342,8 @@ function attachRemoteControl(server, options = {}) {
             rejectUpgrade(socket, 429, 'Too Many Requests');
             return;
           }
-          // 启用登录后 REMOTE_TOKEN 未配也必须拒——否则「登录开着、WS 裸奔」
-          // 形成旁路洞（旧逻辑只在 token 非空时才校验）
-          if (token ? !tokenMatches(provided, token) : authEnabled()) {
+          // 启用登录后 REMOTE_TOKEN 未配也必须拒；SETUP_TOKEN 保护窗内未配 REMOTE_TOKEN 同理
+          if (token ? !tokenMatches(provided, token) : (authEnabled() || setupGated)) {
             if (!rateLimitForIp('remote-upgrade', ip, UPGRADE_LIMIT_PER_MIN)) {
               rejectUpgrade(socket, 429, 'Too Many Requests');
               return;
@@ -337,6 +351,7 @@ function attachRemoteControl(server, options = {}) {
             rejectUpgrade(socket, 401, 'Unauthorized');
             return;
           }
+          wsAuthMode = 'token';
         }
       }
 
@@ -362,6 +377,7 @@ function attachRemoteControl(server, options = {}) {
     wss.handleUpgrade(req, socket, head, (ws) => {
       // 握手完成——握手前的 error 兜底摘除，之后由 ws 自身的 error/close 接管
       socket.removeListener('error', onPreUpgradeError);
+      ws.authMode = wsAuthMode;
       if (wsSession) {
         ws.sessionUserId = wsSession.userId;
         ws.sessionTokenId = wsSession.tokenId;
@@ -381,9 +397,22 @@ function attachRemoteControl(server, options = {}) {
   // 冒泡成 uncaughtException，挂个日志兜底
   wss.on('error', (err) => console.error('[remote] WebSocketServer error:', err));
 
-  // 心跳：每 30s ping 一次，清理半开连接（手机休眠/断网导致的僵尸 socket）
+  // 心跳：每 30s ping 一次，清理半开连接（手机休眠/断网导致的僵尸 socket）；
+  // 同时批量回查 SQLite sessions，收掉跨进程吊销（如 CLI reset-password.mjs）的死会话
   const heartbeat = setInterval(() => {
+    const tokenIds = [];
     for (const ws of wss.clients) {
+      if (ws.sessionTokenId) tokenIds.push(ws.sessionTokenId);
+    }
+    let validIds = null;
+    if (tokenIds.length > 0) {
+      try { validIds = sessionsRepo.findValidTokenIds(tokenIds); } catch { validIds = null; }
+    }
+    for (const ws of wss.clients) {
+      if (validIds && ws.sessionTokenId && !validIds.has(ws.sessionTokenId)) {
+        closeWithFallback(ws, 1008, 'session revoked', 3000);
+        continue;
+      }
       if (ws.isAlive === false) {
         ws.terminate();
         continue;
@@ -435,15 +464,7 @@ function attachRemoteControl(server, options = {}) {
       // 老 host 正处 CLOSING 时跳过顶替逻辑会让它按时序"正常关闭→触发重连"
       // 把新 host 反踢，形成踢皮球循环
       if (hostSocket && hostSocket !== ws && hostSocket.readyState !== hostSocket.CLOSED) {
-        hostSocket.close(4000, 'replaced by new host');
-        // 优雅 close 依赖对端配合：旧 host 若不按约定断开（恶意/卡死客户端），
-        // 连接会堆在 CLOSING 态绕过 controller 上限——5s 兜底强拆
-        const stale = hostSocket;
-        setTimeout(() => {
-          if (stale.readyState !== stale.CLOSED) {
-            try { stale.terminate(); } catch { /* 已断 */ }
-          }
-        }, 5000).unref();
+        closeWithFallback(hostSocket, 4000, 'replaced by new host', 5000);
       }
       hostSocket = ws;
       console.log('[remote] host connected');
@@ -456,7 +477,7 @@ function attachRemoteControl(server, options = {}) {
         // 被顶替或正在 CLOSING 的旧 host 不得再处理消息（防 5s/30s CLOSING 窗覆写 lastState）
         if (ws !== hostSocket || ws.readyState !== ws.OPEN) return;
         if (!allowMessage(ws, HOST_MSG_PER_SEC)) {
-          ws.close(1008, 'rate limited');
+          closeWithFallback(ws, 1008, 'rate limited', 3000);
           return;
         }
         const msg = parseMessage(data);
@@ -523,7 +544,7 @@ function attachRemoteControl(server, options = {}) {
         // 已吊销/正在关闭的 controller 在 CLOSING 窗口内不再转发控制指令
         if (ws.readyState !== ws.OPEN) return;
         if (!allowMessage(ws, CONTROLLER_MSG_PER_SEC)) {
-          ws.close(1008, 'rate limited');
+          closeWithFallback(ws, 1008, 'rate limited', 3000);
           return;
         }
         // 控制帧小顶：合法指令 ≤ ~200B——超限帧在解析前丢（大载荷丢进
@@ -559,20 +580,15 @@ function attachRemoteControl(server, options = {}) {
  * close(1008) 而非 terminate：对端走正常 close→重连，握手自然撞 401 收束；
  * 仍赖着的半截连接交给心跳 isAlive 兜底 terminate
  */
-function revokeConnections({ userId, tokenId } = {}) {
+function revokeConnections({ userId, tokenId, anonymous } = {}) {
   // 覆盖全部活跃/排空中的 hostSockets 与 controllers，避免仅扫单个 hostSocket 漏掉候补连接
   const all = new Set([...hostSockets, ...controllers]);
   if (hostSocket) all.add(hostSocket);
   for (const ws of all) {
     if ((tokenId && ws.sessionTokenId === tokenId)
-      || (userId != null && ws.sessionUserId === userId)) {
-      try { ws.close(1008, 'session revoked'); } catch { /* 已在关闭中 */ }
-      // 对端不回 Close 帧时 ws 内部 closeTimeout 长达 30s；挂 3s 强拆兜底
-      setTimeout(() => {
-        if (ws.readyState !== ws.CLOSED) {
-          try { ws.terminate(); } catch { /* 已断 */ }
-        }
-      }, 3000).unref();
+      || (userId != null && ws.sessionUserId === userId)
+      || (anonymous && ws.authMode === 'anonymous')) {
+      closeWithFallback(ws, 1008, 'session revoked', 3000);
     }
   }
 }

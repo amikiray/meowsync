@@ -1783,10 +1783,13 @@ async function downloadSingleSong(playlistId, songId, options = {}) {
         errorMessage: null,
         completedAt: null,
         downloadVideo: true,
+        providerData: providerDataOf(track),
         // retryCount 相位级预算归零——老行打满 3 次后补视频首个瞬态错误
         // 直接判死（与摘出分支同口径）
         retryCount: 0
       });
+      // 补视频分支保留既有 audio/lyrics/cover flag，不可落穿到下方全量 flag 覆盖分支
+      return dispatchStandalone(task);
     } else {
       return task;
     }
@@ -2068,6 +2071,15 @@ async function deletePlaylistDownloadedFiles(playlistId) {
     const tasks = downloadTasksRepo.listTasksByPlaylist(resolvedPlaylistId);
     if (tasks.some(t => t.queueId && deletingQueues.has(t.queueId))) {
       throw httpError(409, '该歌单下有队列正在删除中');
+    }
+    // 若该歌单仍有活跃队列控制器或运行中独立任务，拒批量清空：
+    // 否则同步删行清空重名碰撞记录后，在跑队列派发的同名新曲会在 deleteFilesAsync
+    // 异步 unlink 窗口落到同一路径并被误删（与 deleteTask 要求先停队列同口径）
+    const hasLiveWork = tasks.some(
+      t => standaloneRunning.has(t.id) || (t.queueId && queueHasLiveController(t.queueId))
+    );
+    if (hasLiveWork) {
+      throw httpError(409, '该歌单存在进行中的下载任务，请先取消后再清空');
     }
     const downloadedTasks = tasks.filter(
       task => !standaloneRunning.has(task.id)

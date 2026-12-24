@@ -306,6 +306,15 @@ async function fetchCandidate(c, firstUrl, cacheKey, cacheMeta, byteCap) {
     const status = (encoded || injectedCoversFull) && upstream.status === 206 ? 200 : upstream.status;
     return { kind: 'ok', send: () => {
       let body = upstream.body;
+      const reqSignal = c.req.raw?.signal;
+      // 客户端在等待上游头或交回前已断连：立即取消上游并关池，绝不调用
+      // beginCapture（@hono/node-server 在 writable.destroyed 时直接丢弃
+      // body 不调 cancel()，会泄漏 fd 与永久钉死 activeCaptureKeys）
+      if (reqSignal?.aborted) {
+        body?.cancel().catch(() => {});
+        if (!viaYtProxy) closeTempDispatcher();
+        return c.body(null, 499);
+      }
       // headAsGet 的 HEAD 翻译探测只要响应头——body 立即 cancel 释放
       // socket，整段音频字节不回拉；body=null 同时天然跳过下方 tee 捕获
       if (headAsGet) {
@@ -332,7 +341,7 @@ async function fetchCandidate(c, firstUrl, cacheKey, cacheMeta, byteCap) {
           startOffset,
           ...(cacheMeta || {}),
         });
-        if (capture) body = mediaCache.teeStream(body, capture);
+        if (capture) body = mediaCache.teeStream(body, capture, reqSignal);
       }
       // 出站字节上限（byteCap 只由裸 ?url= 入口携带，vault 无此闸）收在
       // 最外层（tee 之下）：cap 计数在 tee 外——触发时越界块已被 tee 落盘

@@ -4,7 +4,7 @@ const { NETEASE_ID_RE } = require('../../shared/predicates.js');
 // 流式限长读取：Content-Length 只是声明值，chunked 请求必须读流按字节截断
 const { readParamsBody } = require('../lib/http-body');
 const { stripAbsolutePaths } = require('../lib/sanitize');
-const { trustProxyEnabled } = require('../lib/env');
+const { effectiveProto, effectiveHost } = require('../lib/env');
 const { rateLimit } = require('../lib/rate-limit');
 const { csrfOriginOk } = require('../lib/auth-gate');
 
@@ -62,16 +62,17 @@ const UPSTREAM_COOKIE_ALLOW_RE = /^(?:MUSIC_[UA](?:_[A-Z]+)?|__csrf|__remember_m
 const MAX_SET_COOKIE_VALUE_LEN = 4096;
 const MAX_SET_COOKIE_COUNT = 20;
 
-// 由请求推导对外访问源
-// x-forwarded-* 头仅在 TRUST_PROXY=1/true 时采信——否则客户端可伪造该头，污染下发给前端的 audio-proxy 地址
-// c.req.url 由 @hono/node-server 基于 Host 头与 socket 加密状态构建（Host 是客户端实际拨号的地址）
+// 由请求推导对外访问源：复用 env.js 的右起第 N 跳 X-Forwarded-* 解析与校验，
+// 防止多级追加反代下客户端伪造最左侧 X-Forwarded-Proto/Host 污染 audio-proxy URL
 function requestOrigin(c) {
   const url = new URL(c.req.url);
-  const trustProxy = trustProxyEnabled();
-  const fwdProto = trustProxy ? c.req.header('x-forwarded-proto') : null;
-  const fwdHost = trustProxy ? c.req.header('x-forwarded-host') : null;
-  const proto = (fwdProto || url.protocol.replace(':', '')).split(',')[0].trim();
-  const host = (fwdHost || url.host).split(',')[0].trim();
+  const rawProto = effectiveProto(c);
+  const proto = (rawProto === 'http' || rawProto === 'https')
+    ? rawProto
+    : (url.protocol === 'https:' ? 'https' : 'http');
+  const rawHost = effectiveHost(c);
+  // 仅允许合法 host[:port] 字符集（防 CR/LF、空格、userinfo @、路径 / 注入）
+  const host = (rawHost && /^[a-z0-9.\-:\[\]]+$/i.test(rawHost)) ? rawHost : url.host;
   return `${proto}://${host}`;
 }
 

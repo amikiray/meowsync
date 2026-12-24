@@ -33,6 +33,21 @@ const decCaptureKey = (key) => {
   if (next <= 0) activeCaptureKeys.delete(key);
   else activeCaptureKeys.set(key, next);
 };
+// 写侧近似总字节账本与节流 sweep：防止每小时一次定时扫之间把 DATA_DIR 写满
+let approxCachedBytes = 0;
+let lastSweepAt = 0;
+let sweepScheduled = false;
+const WRITE_SWEEP_COOLDOWN_MS = 30_000;
+function maybeScheduleSweep() {
+  if (MAX_BYTES === 0 || sweepScheduled) return;
+  if (approxCachedBytes <= MAX_BYTES) return;
+  if (Date.now() - lastSweepAt < WRITE_SWEEP_COOLDOWN_MS) return;
+  sweepScheduled = true;
+  setImmediate(() => {
+    sweepScheduled = false;
+    try { sweep(); } catch { /* 缓存清扫不致命 */ }
+  });
+}
 // 原子写 meta：先写同目录临时档再 rename，避免崩溃/ENOSPC 留截断 .json 拖累整档被 sweep 误杀
 function writeMetaAtomic(key, meta) {
   const target = metaPath(key);
@@ -223,6 +238,17 @@ function beginCapture(key, opts = {}) {
   // （sweep 删 bin 后他人重建）说明本次字节喂给了死文件，不能落账
   let ino = 0;
   try { ino = fs.fstatSync(fd).ino; } catch { /* 取不到按未知——close 只做单向丢弃 */ }
+  // 写前前置校验 size 漂移：若盘上同 inode 已有不同声明长度的 meta，必须在任何
+  // tap() 落盘前放弃捕获，否则原地覆写旧字节再在 close() 放弃更新会静默毒化旧区间
+  if (ino) {
+    const existingMeta = readMeta(key);
+    if (existingMeta && existingMeta.ino === ino && existingMeta.size > 0 && existingMeta.size !== size) {
+      closeFd();
+      releaseCapture();
+      console.warn(`[media-cache] 写前检测到 size 漂移（${existingMeta.size} vs ${size}），放弃捕获 ${key}`);
+      return null;
+    }
+  }
   let pos = startOffset;
   let dead = false;
   let closed = false;
@@ -230,7 +256,15 @@ function beginCapture(key, opts = {}) {
   const tap = (buf) => {
     if (dead || closed || !buf || !buf.length) return writeChain;
     const at = pos;
-    pos += buf.length;
+    const nextPos = pos + buf.length;
+    // 上游低报 Content-Length 持续吐字节时不得越过声明长度或缓存上限
+    if (nextPos > size || nextPos > MAX_BYTES) {
+      dead = true;
+      closeFd();
+      console.warn(`[media-cache] 捕获写入越界（pos=${nextPos} size=${size} max=${MAX_BYTES}），弃档 ${key}`);
+      return writeChain;
+    }
+    pos = nextPos;
     const step = writeChain.then(async () => {
       if (dead || fd < 0) return;
       try {
@@ -287,6 +321,8 @@ function beginCapture(key, opts = {}) {
         meta.lastAccessAt = meta.updatedAt;
         try {
           writeMetaAtomic(key, meta);
+          approxCachedBytes += Math.max(0, pos - startOffset);
+          maybeScheduleSweep();
         } catch (e) {
           console.warn(`[media-cache] meta 写失败 ${key}:`, e?.message || e);
         }
@@ -300,16 +336,34 @@ function beginCapture(key, opts = {}) {
 }
 
 // 代理响应流的旁路落盘：逐 chunk 先写盘再放行给客户端。客户端断连/
-// 流中止经 cancel/error 路径触发 close()——已写区间照常落 meta 续补用。
+// 流中止经 cancel/error/signal-abort 路径触发 close()——已写区间照常落 meta 续补用。
+// 额外挂 signal 监听兜底 @hono/node-server 在 writable.destroyed 时丢弃流而不调 cancel() 的场景，
+// 防止 FD 泄漏、上游悬挂及 activeCaptureKeys 永久钉死。
 // meta 写完再 controller.close()：消费方读尽时捕获已落账（测试可依赖）
-function teeStream(body, capture) {
+function teeStream(body, capture, signal) {
   const reader = body.getReader();
   let finished = false;
+  let onSignalAbort = null;
   const finish = () => {
     if (finished) return Promise.resolve();
     finished = true;
+    if (signal && onSignalAbort) {
+      signal.removeEventListener('abort', onSignalAbort);
+      onSignalAbort = null;
+    }
     return Promise.resolve(capture.close()).catch(() => {});
   };
+  if (signal) {
+    onSignalAbort = () => {
+      reader.cancel().catch(() => {});
+      void finish();
+    };
+    if (signal.aborted) {
+      onSignalAbort();
+    } else {
+      signal.addEventListener('abort', onSignalAbort, { once: true });
+    }
+  }
   return new ReadableStream({
     async pull(controller) {
       try {
@@ -339,6 +393,8 @@ function teeStream(body, capture) {
 // Accept-Ranges/ACAO:*）；防护头对齐 proxy 透传链。
 // 命中返回 Response（truthy——调用方直接回），不完整/不存在/盘故障回 false
 async function serveComplete(c, key) {
+  const reqSignal = c.req.raw?.signal;
+  if (reqSignal?.aborted) return c.body(null, 499);
   const meta = lookup(key);
   if (!meta || !meta.complete) return false;
   let fd;
@@ -413,6 +469,15 @@ async function serveComplete(c, key) {
     // fd 交给流持有（autoClose）——stat→stream 同一 inode 锁定，
     // sweep/淘汰并发删文件时 body 仍是完整字节
     stream = fs.createReadStream(binPath(key), { fd, start, end, autoClose: true });
+    if (reqSignal) {
+      const onAbort = () => stream.destroy();
+      if (reqSignal.aborted) {
+        stream.destroy();
+        return c.body(null, 499);
+      }
+      reqSignal.addEventListener('abort', onAbort, { once: true });
+      stream.once('close', () => reqSignal.removeEventListener('abort', onAbort));
+    }
   } catch (e) {
     closeFd();
     console.warn(`[media-cache] 命中响应构造失败 ${key}:`, e?.message || e);
@@ -554,6 +619,8 @@ function sweep() {
       evicted++;
     }
   }
+  approxCachedBytes = Math.max(0, total);
+  lastSweepAt = Date.now();
   if (expired || evicted || orphans) {
     console.info(`[media-cache] sweep：过期 ${expired} / LRU 挤兑 ${evicted} / 孤儿 ${orphans}`);
   }
