@@ -257,10 +257,11 @@ function beginCapture(key, opts = {}) {
     if (dead || closed || !buf || !buf.length) return writeChain;
     const at = pos;
     const nextPos = pos + buf.length;
-    // 上游低报 Content-Length 持续吐字节时不得越过声明长度或缓存上限
+    // 上游低报 Content-Length 持续吐字节时不得越过声明长度或缓存上限；
+    // 经 writeChain 串行关 fd，避免与前序仍在途的异步 writeAt(fd, ...) 竞态关闭复用 FD
     if (nextPos > size || nextPos > MAX_BYTES) {
       dead = true;
-      closeFd();
+      writeChain = writeChain.then(() => { closeFd(); });
       console.warn(`[media-cache] 捕获写入越界（pos=${nextPos} size=${size} max=${MAX_BYTES}），弃档 ${key}`);
       return writeChain;
     }

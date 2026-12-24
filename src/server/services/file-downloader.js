@@ -125,6 +125,7 @@ const isBiliCdnHost = (h) => BILI_CDN_HOSTS.some(x => h === x || h.endsWith('.' 
 async function copyCachedFile(src, dest, signal, { expectedIno = 0, expectedSize = 0 } = {}) {
   const partPath = `${dest}.part`;
   let srcFd = -1;
+  let reader = null;
   const closeSrcFd = () => {
     if (srcFd < 0) return;
     const cur = srcFd;
@@ -140,7 +141,6 @@ async function copyCachedFile(src, dest, signal, { expectedIno = 0, expectedSize
       || (expectedSize > 0 && srcStat.size !== expectedSize)) {
       throw new Error('媒体缓存文件已变更或截断');
     }
-    let reader;
     try {
       reader = fs.createReadStream(src, { fd: srcFd, autoClose: true });
       srcFd = -1; // fd 交由 reader 持有
@@ -155,7 +155,6 @@ async function copyCachedFile(src, dest, signal, { expectedIno = 0, expectedSize
     try {
       writer = fs.createWriteStream(partPath, { fd: partFd, autoClose: true });
     } catch (e) {
-      reader.destroy();
       try { fs.closeSync(partFd); } catch { /* already closed */ }
       throw e;
     }
@@ -167,6 +166,7 @@ async function copyCachedFile(src, dest, signal, { expectedIno = 0, expectedSize
     }
     fs.renameSync(partPath, dest);
   } catch (e) {
+    if (reader && !reader.destroyed) reader.destroy();
     closeSrcFd();
     removePartial(partPath);
     throw e;
@@ -1041,6 +1041,8 @@ async function persistResolvedItem(item, outputPath, onProgress, signal, { songI
   let saved = null;
   let usedUrl = item.url;
   let lastErr = null;
+  let sawAuthExpired = false;
+  let sawRetryable = false;
   for (const u of mirrors) {
     // googlevideo 签名 URL 按请求形态记账：裸 GET 既可能 403 又会毒化该
     // URL 的后续 Range 请求——解锁链产出 googlevideo（youtube provider）
@@ -1082,12 +1084,19 @@ async function persistResolvedItem(item, outputPath, onProgress, signal, { songI
       // 本地确定性病（fatal errno——ENOSPC 等）换镜像也救不了，穿透；
       // ERR_DNS_GUARD_BLOCKED 等 URL 级拦截/上游 4xx/中段断流只死本条镜像照常逐试
       if (penetratesCandidates(e)) throw e;
+      if (e?.upstreamStatus === 403 || e?.upstreamStatus === 410) sawAuthExpired = true;
+      if (!e?.fatal) sawRetryable = true;
       lastErr = e;
     }
   }
   if (!saved) {
-    if (songId != null && (lastErr?.upstreamStatus === 403 || lastErr?.upstreamStatus === 410)) {
+    if (songId != null && sawAuthExpired) {
       try { forgetSongUnlock(songId); } catch { /* 清缓存失败不影响错误抛出 */ }
+    }
+    if (lastErr?.fatal && sawRetryable) {
+      const retryErr = new Error(lastErr.message);
+      if (lastErr.upstreamStatus !== undefined) retryErr.upstreamStatus = lastErr.upstreamStatus;
+      throw retryErr;
     }
     throw lastErr || fatalError('上游无可用镜像');
   }
@@ -1376,10 +1385,12 @@ async function downloadAudio(songId, outputPath, bitrate = 320000, onProgress, s
           + `${manualErr ? `（manual=${describeError(manualErr)}）` : ''}`
           + `${unlockErr ? `（unlock=${describeError(unlockErr)}）` : ''}`);
         if (qqErr.qqAnonDenied) combined.qqAnonDenied = true;
-        // fatal 分档与下方 !hit 全灭同权：任一腿瞬时死保 ≤3 重试权，全腿
-        // 窗内确定性归 fatal——匿名主流败亡（qqAnonDenied+全源确定性败）
-        // 丢 fatal 会让每次任务级重试白烧整条解锁链
-        if (unlockErr?.fatal && (!manualErr || manualErr.fatal)) combined.fatal = true;
+        // fatal 分档与下方 !hit 全灭同权：仅当 QQ 自身为确定性失败且外源/手动腿皆确定性失败时
+        // 才判 fatal；若 QQ 直链仅遇瞬态网络/CDN 抖动，即使外源无候选也必须保留任务级重试权
+        const qqDeterministic = Boolean(
+          qqErr.fatal || qqErr.qqAnonDenied || qqErr.retcode === 104009 || qqErr.nodeCode === 1000
+        );
+        if (qqDeterministic && unlockErr?.fatal && (!manualErr || manualErr.fatal)) combined.fatal = true;
         throw combined;
       }
       if (!hit) {

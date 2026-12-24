@@ -33,7 +33,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 // CORS 白名单收敛进 lib/env.js（HTTP cors / WS Origin / auth CSRF 三处共用）。
 // 两处消费方都懒读（每请求/每握手重解析）而非启动快照——auth-gate 的
 // csrfOriginOk 就是每请求懒读，快照会让 CORS_ORIGINS 运行期改动在三方间漂移
-const { corsOrigins: corsOriginsFn, clientIp } = require('./src/server/lib/env');
+const { corsOrigins: corsOriginsFn } = require('./src/server/lib/env');
 // 「这是 API 请求吗」唯一判定源——serveStatic Range 剥离与 SPA 兜底共用
 const { isApiPath } = require('./src/server/lib/api-path');
 
@@ -83,9 +83,11 @@ app.get('/ping', (c) => c.json({ ok: true }));
 app.get('/healthz', (c) => {
   // 未认证的写探测端点必须限流——每调一次就是一趟 WAL fsync，
   // 裸奔会被刷成 IO 放大型 DoS（SD 卡/廉价 VPS 盘上真实）；
-  // 本机 loopback（Docker HEALTHCHECK / launchd 探活）豁免外部桶压力，防被外网多 IP 饿死误重启
-  const ip = clientIp(c);
-  const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  // 仅当真实 TCP 对端是 loopback 且无 X-Forwarded-For 头时（本机 Docker HEALTHCHECK / launchd 直连）
+  // 豁免外部限流桶，防 TRUST_PROXY 下客户端伪造 X-Forwarded-For: 127.0.0.1 绕过限流
+  const remoteAddr = c.env?.incoming?.socket?.remoteAddress || '';
+  const isLoopback = (remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1')
+    && !c.req.header('x-forwarded-for');
   if (!isLoopback && !rateLimit(c, 'healthz', 30)) {
     return c.json({ ok: false, message: 'rate limited' }, 429);
   }

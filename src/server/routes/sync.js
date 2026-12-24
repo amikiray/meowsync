@@ -12,6 +12,7 @@
 const { Hono } = require('hono');
 const { streamSSE } = require('hono/streaming');
 const { csrfOriginOk, sessionTokenFromCookie } = require('../lib/auth-gate');
+const { tokenMatches } = require('../lib/token-eq');
 const { rateLimit } = require('../lib/rate-limit');
 const { readJsonBody } = require('../lib/http-body');
 const { fail, handleError } = require('../lib/http-error');
@@ -183,8 +184,11 @@ app.get('/sync/events', (c) => {
   const uid = sess ? String(sess.userId) : 'default';
   const sessTokenId = (sess && rawToken) ? sessionsRepo.tokenId(rawToken) : null;
   const sessUserId = sess ? sess.userId : null;
-  const authMode = sess ? 'session'
-    : (c.req.header('x-download-token') !== undefined ? 'token' : 'anonymous');
+  const hasValidDownloadToken = Boolean(
+    process.env.DOWNLOAD_TOKEN
+    && tokenMatches(c.req.header('x-download-token'), process.env.DOWNLOAD_TOKEN)
+  );
+  const authMode = sess ? 'session' : (hasValidDownloadToken ? 'token' : 'anonymous');
   c.header('X-Accel-Buffering', 'no');
   return streamSSE(c, async (stream) => {
     if (reqSignal?.aborted) return;
